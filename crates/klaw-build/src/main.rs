@@ -19455,7 +19455,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 15] = [
+        let pos_pairs: &[(&str, &str)] = &[
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -19531,6 +19531,214 @@ fn main() {
                 "mod inner { pub fn real_h() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
                 "mod inner { pub fn real_h() -> u32 { 2 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
             ),
+            // 16. #1076 BLK-1a: 안쪽 블록 글로브(`use crate::a::*;`)가 바깥 명시 외부 별칭(`use std::mem::size_of as helper;`)보다 우선한다.
+            (
+                "pub mod a { pub fn helper() -> u32 { 1 } } #[allow(unused_imports)] use std::mem::size_of as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub mod a { pub fn helper() -> u32 { 2 } } #[allow(unused_imports)] use std::mem::size_of as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 17. #1076 BLK-1b: 안쪽 블록 글로브(`use crate::a::*;` -> `pub use crate::real_h as helper;`)가 바깥 자유 `fn helper` 보다 우선한다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod a { pub use crate::real_h as helper; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } pub mod a { pub use crate::real_h as helper; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 18. #1076 BLK-1 fallthrough: 안쪽 블록 글로브 모듈이 해당 이름을 내보내지 않으면 바깥 로컬 별칭으로 정상 폴백한다.
+            (
+                "pub mod empty { #[allow(dead_code)] pub fn other() -> u32 { 0 } } mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::empty::*; helper() } }",
+                "pub mod empty { #[allow(dead_code)] pub fn other() -> u32 { 0 } } mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::empty::*; helper() } }",
+            ),
+            // 19. #1076 BLK-1 same-scope: 같은 스코프에서는 명시 로컬 별칭이 글로브 외부 별칭을 이긴다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::ext::*; use real::real_h as helper; helper() }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::ext::*; use real::real_h as helper; helper() }",
+            ),
+            // 20. #1076 BLK-2a: `pub use super::*;` 글로브 재수출을 거친 이름 변경 별칭(`real_h -> helper -> a::helper`)을 끝까지 추적한다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> u32 { helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 21. #1076 BLK-2b: 다단 글로브 재수출(`m1::mid_h -> m2::* -> m3::* -> b::helper`) 경유 이름 변경 별칭도 추적한다.
+            (
+                "mod m0 { pub fn real_h() -> u32 { 1 } } pub mod m1 { pub use crate::m0::real_h as mid_h; } pub mod m2 { pub use crate::m1::*; } pub mod m3 { pub use crate::m2::*; } pub mod b { use crate::m3::mid_h as helper; pub fn main_fn() -> u32 { helper() } }",
+                "mod m0 { pub fn real_h() -> u32 { 2 } } pub mod m1 { pub use crate::m0::real_h as mid_h; } pub mod m2 { pub use crate::m1::*; } pub mod m3 { pub use crate::m2::*; } pub mod b { use crate::m3::mid_h as helper; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 22. #1076 BLK-3: 깊이 8을 넘는 10단 이름 변경 재수출 체인(`real_h -> h1 -> ... -> h9 -> helper`)을 침묵 절단 없이 끝까지 추적한다.
+            (
+                "mod m0 { pub fn real_h() -> u32 { 1 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
+                "mod m0 { pub fn real_h() -> u32 { 2 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
+            ),
+            // 23. #1125 BLK-1a: 타입 전용 별칭(`Thing as helper`)이 같은 모듈 글로브 값 재수출을 가리지 않는다.
+            (
+                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 24. #1125 BLK-1b: 중괄호 구조체 명시 수입이 같은 스코프 글로브 값 `helper` 를 가리지 않는다.
+            (
+                "pub struct helper { pub x: u32 } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::helper; use crate::real::*; helper() }",
+                "pub struct helper { pub x: u32 } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::helper; use crate::real::*; helper() }",
+            ),
+            // 25. #1125 BLK-1c: 모듈 안 중괄호 구조체 재수출 별칭도 글로브 값 재수출을 가리지 않는다.
+            (
+                "pub struct helper { pub x: u32 } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { pub use crate::helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+                "pub struct helper { pub x: u32 } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { pub use crate::helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+            ),
+            // 26. #1125 BLK-2a: 모듈 별칭(`use a as m;`) 경유 명시 수입의 이름 변경 대상을 추적한다.
+            (
+                "mod inner { pub fn real_h() -> u32 { 1 } } use inner::real_h as helper; pub mod a { pub use super::*; } use a as m; pub mod b { use super::m::helper; pub fn main_fn() -> u32 { helper() } }",
+                "mod inner { pub fn real_h() -> u32 { 2 } } use inner::real_h as helper; pub mod a { pub use super::*; } use a as m; pub mod b { use super::m::helper; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 27. #1125 BLK-2b: 모듈 별칭 경유 글로브(`use crate::a::b::*;`)의 이름 변경 대상을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+            // 28. #1125 BLK-2c: 블록 로컬 모듈 별칭 경유 글로브(`use m::*;`)도 이름 변경 대상을 추적한다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod a { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::a as m; use m::*; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod a { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::a as m; use m::*; helper() }",
+            ),
+            // 29. #1125 재검증 B BLK-1: 타입 전용 글로브와 해석 불가 글로브(`std::mem::*`)가
+            // 같은 안쪽 스코프에 공존해도 바깥 이름 변경 별칭(`real_h as helper`) 탐색을 멈추지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } use real_h as helper; pub mod a { pub type helper = u32; } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } use real_h as helper; pub mod a { pub type helper = u32; } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }",
+            ),
+            // 30. #1125 재검증 B BLK-1 모듈 경유 변형: 해석 불가 글로브 재수출(`pub use std::mem::*;`)을
+            // 품은 모듈의 타입 전용 글로브 수입도 바깥 이름 변경 별칭 탐색을 멈추지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 31. #1125 blk1 회귀(리뷰 6436986942 재현 1): 모듈 내 비공개 `fn helper` 는
+            // 크레이트 루트 글로브(`use crate::a::*;`)로 수입되지 않으므로 바깥 별칭
+            // `real_h as helper` 의 실제 피호출 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+            ),
+            // 32. #1125 blk1 회귀(리뷰 6436986942 재현 2): 모듈 내 비공개 `use ... as helper`
+            // 재수출은 크레이트 루트 글로브로 수입되지 않으므로 바깥 별칭 피호출 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 1 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+            ),
+            // 33. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 1): 공개 타입 `pub type helper` 와
+            // 비공개 `fn helper` 가 공존하는 모듈의 `pub use` 재수출은 보이는 타입만 들여오고
+            // 비공개 값 `helper` 는 들여오지 않는다. 글로브 수입 후 호출은 바깥 별칭 `real_h`
+            // 이므로 `real_h` 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 34. #1125 blk1 재검증 BLK-1 재현 1 명시 수입 변형: 같은 재수출을 `use self::mod_y::helper;`
+            // 로 명시 수입해도 비공개 값 `helper` 는 보이지 않아 바깥 별칭 `real_h` 가 피호출이다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper() }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper() }",
+            ),
+            // 35. #1125 blk1 재검증 BLK-1 재현 1 `const` 변형: 비공개 `const helper` 도 재수출되지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] const helper: u32 = 10; } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] const helper: u32 = 10; } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 36. #1125 blk1 재검증 BLK-1 재현 1 `pub(super) fn` 변형: `outer_m::mod_x` 안의
+            // `pub(super) fn helper` 는 `outer_m` 밖 `mod_y` 에서 재수출되지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; pub(super) fn helper() -> u32 { 10 } } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; pub(super) fn helper() -> u32 { 10 } } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 37. #1125 blk1 재검증 BLK-1 재현 1 같은 스코프 명시 import + 값 글로브 공존:
+            // 타입 전용 명시 수입이 같은 스코프 값 글로브(`real::*` → `real_h`)를 가리지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper() }",
+                "pub fn real_h() -> u32 { 42 } pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper() }",
+            ),
+            // 38. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 2): `pub struct helper(u32);` 는
+            // 타입만 공개이고 비공개 필드 때문에 값 생성자가 비공개다. 재수출 글로브 수입 후
+            // `helper(7)` 은 바깥 별칭 `real_h(7)` 이므로 `real_h` 변경에 회전해야 한다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+            ),
+            // 39. #1125 blk1 재검증 BLK-1 재현 2 `pub(super)` 필드 변형: `outer_m` 밖에서는
+            // 생성자가 보이지 않아 바깥 별칭 `real_h` 가 피호출이다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { pub struct helper(pub(super) u32); } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { pub struct helper(pub(super) u32); } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+            ),
+            // 40. #1125 blk1 재검증 BLK-1 재현 2 명시 수입 변형: `use self::mod_y::helper;`
+            // 는 타입만 들여오고 비공개 생성자는 들여오지 않는다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper(7) }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper(7) }",
+            ),
+            // 41. #1125 blk1 재검증 BLK-1 재현 2 같은 스코프 명시 수입 + 값 글로브 공존:
+            // 타입 명시 수입이 같은 스코프 값 글로브(`real::*` → `real_h`)를 가리지 않는다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } pub mod mod_x { pub struct helper(u32); } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper(7) }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } pub mod mod_x { pub struct helper(u32); } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper(7) }",
+            ),
+            // 42. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 3): `pub(in super) use ... as helper`
+            // 불확실 값 별칭의 명시 수입은 후보로 남되, 바깥 별칭 `real_h` 탐색을 조기 단락하지 않아야 한다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use real_h as helper; { #[allow(unused_imports)] use self::outer_m::mod_x::helper; helper() } }",
+                "pub fn real_h() -> u32 { 42 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use real_h as helper; { #[allow(unused_imports)] use self::outer_m::mod_x::helper; helper() } }",
+            ),
+            // 43. #1125 blk1 재검증 BLK-1 재현 3 같은 스코프 값 글로브 공존 변형: 불확실 명시 별칭이
+            // 같은 스코프 값 글로브(`real::*` → `real_h`)도 조기 단락하지 않아야 한다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::outer_m::mod_x::helper; use self::real::*; helper() }",
+                "pub fn real_h() -> u32 { 42 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::outer_m::mod_x::helper; use self::real::*; helper() }",
+            ),
+            // 44. #1125 리뷰 6439000676 BLK-1a 재현 1: 부모 `outer_m` 의 글로브 재수출
+            // `pub use self::mod_x::*;` 는 `mod_x` 의 `pub(super) fn helper` 를 `outer_m` 밖으로
+            // 내보내지 않으므로 바깥 `real_h` 본문 변경에 회전해야 한다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } #[allow(unused_imports)] pub use self::mod_x::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } #[allow(unused_imports)] pub use self::mod_x::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }",
+            ),
+            // 45. #1125 리뷰 6439000676 BLK-1a 재현 2: 하위 `outer_m::child` 의 `pub use super::*;`
+            // 글로브 재수출은 `outer_m` 의 비공개 `fn helper` 를 `outer_m` 밖으로 내보내지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { #[allow(dead_code)] fn helper() -> u32 { 10 } pub mod child { #[allow(unused_imports)] pub use super::*; } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::child::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { #[allow(dead_code)] fn helper() -> u32 { 10 } pub mod child { #[allow(unused_imports)] pub use super::*; } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::child::*; helper() } }",
+            ),
+            // 46. #1125 리뷰 6439000676 BLK-1a 재현 3a: `mod_x` 에 `pub type helper` 와
+            // `pub(super) fn helper` 가 공존할 때 부모 `outer_m` 의 명시 `pub use self::mod_x::helper;`
+            // 는 외부에 타입만 노출하므로 글로브 수입 `use self::outer_m::*;` 시 바깥 `real_h` 가 피호출이다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }",
+            ),
+            // 47. #1125 리뷰 6439000676 BLK-1a 재현 3b: 동일 구조에서 명시 수입 `use self::outer_m::helper;`
+            // 도 외부에서 타입만 들여오고 값은 바깥 `real_h` 를 호출한다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::helper; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::helper; helper() } }",
+            ),
+            // 48. #1125 리뷰 6439000676 BLK-1a 재현 3c: `outer_m` 에 `pub type helper` 와 비공개
+            // `fn helper` 가 공존할 때 하위 `child` 의 명시 `pub use super::helper;` 도 외부에는 타입만 노출한다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } pub mod child { pub use super::helper; } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::child::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } pub mod child { pub use super::helper; } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::child::*; helper() } }",
+            ),
+            // 49. #1125 리뷰 6439000676 BLK-1a 다단 부메랑 재수출: 최종 수입자 `outer_m::sib_m` 은
+            // `outer_m` 안이지만 중간 외부 `bridge` 를 거치면서 값 바인딩 가시성이 끊겨 타입만 수입된다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; pub mod sib_m { #[allow(unused_imports)] use crate::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::bridge::helper; helper() } } } } pub mod bridge { pub use crate::outer_m::helper; }",
+                "pub fn real_h() -> u32 { 42 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] pub(super) fn helper() -> u32 { 10 } } pub use self::mod_x::helper; pub mod sib_m { #[allow(unused_imports)] use crate::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::bridge::helper; helper() } } } } pub mod bridge { pub use crate::outer_m::helper; }",
+            ),
+            // 50. #1125 리뷰 6439000676 BLK-1b 재현 1a: 앞선 `pub` 튜플 필드 제네릭 내부의 배열 길이
+            // 괄호 비교식 `(1 < 2)` 이 각괄호 깊이를 오염시켜 뒤따르는 비공개 필드 `u32` 를 삼키면 안 된다.
+            (
+                "pub fn real_h(a: Option<[u8; 1]>, b: u32) -> u32 { let _ = a; b + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub Option<[u8; (1 < 2) as usize]>, u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(None, 7) } }",
+                "pub fn real_h(a: Option<[u8; 1]>, b: u32) -> u32 { let _ = a; b + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub Option<[u8; (1 < 2) as usize]>, u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(None, 7) } }",
+            ),
+            // 51. #1125 리뷰 6439000676 BLK-1b 재현 1b: 앞선 `pub` 튜플 필드 상수 제네릭 중괄호 블록
+            // `{ 1 < 2 }` 내부의 `<` 도 차폐하여 뒤따르는 비공개 필드 `u32` 로 생성자를 비공개 판정해야 한다.
+            (
+                "pub struct Const<const B: bool>; pub fn real_h(a: Const<true>, b: u32) -> u32 { let _ = a; b + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub super::Const<{ 1 < 2 }>, u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(Const::<true>, 7) } }",
+                "pub struct Const<const B: bool>; pub fn real_h(a: Const<true>, b: u32) -> u32 { let _ = a; b + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub super::Const<{ 1 < 2 }>, u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(Const::<true>, 7) } }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -19554,7 +19762,7 @@ fn main() {
             "same-scope external alias must stay unresolved: {neg_root_out}"
         );
 
-        let neg_pairs: [(&str, &str); 4] = [
+        let neg_pairs: &[(&str, &str)] = &[
             // 1. 함수 블록 앞쪽 외부 `use` 가 바깥 `fn helper` 를 가린다.
             (
                 "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
@@ -19575,6 +19783,36 @@ fn main() {
                 "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
                 "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
             ),
+            // 5. #1076 BLK-1 음성 대조 1: 안쪽 블록 글로브(`use crate::a::*;`)가 외부 별칭을 들여오면 바깥 자유 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
+            ),
+            // 6. #1076 BLK-1 음성 대조 2: 안쪽 블록 글로브 외부 별칭은 바깥 명시 로컬 별칭(`use real::real_h as helper;`)도 가린다.
+            (
+                "#[allow(dead_code)] mod real { pub fn real_h() -> u32 { 1 } } #[allow(unused_imports)] use real::real_h as helper; pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
+                "#[allow(dead_code)] mod real { pub fn real_h() -> u32 { 2 } } #[allow(unused_imports)] use real::real_h as helper; pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
+            ),
+            // 7. #1076 BLK-1 음성 대조 3: 같은 스코프에서는 명시 외부 별칭이 글로브 로컬 `fn` 을 가린다.
+            (
+                "pub mod loc { #[allow(dead_code)] pub fn helper() -> u32 { 1 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::loc::*; use std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod loc { #[allow(dead_code)] pub fn helper() -> u32 { 2 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::loc::*; use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 8. #1076 BLK-2 음성 대조: `pub use super::*;` 글로브 재수출을 거친 외부 별칭 명시 수입(`use crate::a::helper;`)은 형제 `other::helper` 를 끌어오지 않는다.
+            (
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+            ),
+            // 9. #1076 BLK-3 음성 대조: 10단 외부 별칭 이름 변경 재수출 체인도 절단 없이 외부 별칭으로 해석돼 죽은 바깥 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
+            ),
+            // 10. #1125 BLK-2 음성 대조: 모듈 별칭 경유 외부 별칭은 형제 `other::helper` 를 끌어오지 않는다.
+            (
+                "pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { pub use std::mem::size_of as helper; } use a as m; pub mod b { use super::m::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+                "pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { pub use std::mem::size_of as helper; } use a as m; pub mod b { use super::m::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+            ),
         ];
         for (a, b) in neg_pairs {
             assert_valid_rust(snippet_idx, a);
@@ -19591,6 +19829,444 @@ fn main() {
                 "visible external alias must stay unresolved without pulling local fn: {out_a}"
             );
         }
+        // 비정상(순환) 재수출 입력에 대한 사이클 가드·fail-closed 종료 검증(무한 재귀 없음 및 로컬 후보 보존):
+        let cyc_a = "mod a { pub use super::b::h2 as h1; } mod b { pub use super::a::h1 as h2; } fn h1() -> u32 { 1 } pub fn main_fn() -> u32 { use a::h1 as helper; helper() }";
+        let cyc_b = "mod a { pub use super::b::h2 as h1; } mod b { pub use super::a::h1 as h2; } fn h1() -> u32 { 2 } pub fn main_fn() -> u32 { use a::h1 as helper; helper() }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(cyc_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(cyc_b, &["main_fn"]).unwrap(),
+            "cyclic reexport guard must terminate and fail-closed toward tracking local candidates"
+        );
+
+        // #1125 BLK-1 음성 대조(별도): 튜플 구조체 명시 수입은 값 생성자가 있어 같은 스코프 글로브 `fn` 을 가린다.
+        let tup_neg_a = "pub struct helper(pub u32); pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::helper; #[allow(unused_imports)] use crate::real::*; helper(7).0 }";
+        let tup_neg_b = "pub struct helper(pub u32); pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::helper; #[allow(unused_imports)] use crate::real::*; helper(7).0 }";
+        assert_valid_rust(snippet_idx, tup_neg_a);
+        assert_valid_rust(snippet_idx + 1, tup_neg_b);
+        snippet_idx += 2;
+        assert_eq!(
+            buildsig::extract_fn_normalized(tup_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(tup_neg_b, &["main_fn"]).unwrap(),
+            "tuple struct explicit import must shadow same-scope glob fn"
+        );
+
+        // #1125 BLK-1 음성 대조(별도): 타입 별칭 + 글로브 외부 값 별칭이면 죽은 로컬 `fn helper` 변경에 회전하지 않는다.
+        let dual_neg_a = "pub type T = u32; pub mod ext { pub use std::mem::size_of as helper; } pub mod a { pub use crate::T as helper; pub use crate::ext::*; } #[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }";
+        let dual_neg_b = "pub type T = u32; pub mod ext { pub use std::mem::size_of as helper; } pub mod a { pub use crate::T as helper; pub use crate::ext::*; } #[allow(dead_code)] fn helper() -> u32 { 2 } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }";
+        assert_valid_rust(snippet_idx, dual_neg_a);
+        assert_valid_rust(snippet_idx + 1, dual_neg_b);
+        snippet_idx += 2;
+        assert_eq!(
+            buildsig::extract_fn_normalized(dual_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(dual_neg_b, &["main_fn"]).unwrap(),
+            "type alias plus glob external value alias must shadow dead local fn helper"
+        );
+
+        // #1125 재검증 B BLK-1 음성 대조: 안쪽 글로브가 값 `helper` 를 실제로 들여오면
+        // 해석 불가 글로브가 공존해도 바깥 이름 변경 별칭(`real_h`) 변경에 회전하지 않고,
+        // 실제 피호출(`a::helper`) 변경에는 회전한다.
+        let glob_val_neg_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        let glob_val_neg_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        let glob_val_pos_b = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        assert_valid_rust(snippet_idx, glob_val_neg_a);
+        assert_valid_rust(snippet_idx + 1, glob_val_neg_b);
+        assert_valid_rust(snippet_idx + 2, glob_val_pos_b);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(glob_val_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(glob_val_neg_b, &["main_fn"]).unwrap(),
+            "value-binding glob plus unresolvable glob must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(glob_val_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(glob_val_pos_b, &["main_fn"]).unwrap(),
+            "value-binding glob callee change must rotate despite unresolvable glob"
+        );
+
+        // #1125 blk1 회귀 음성 대조: `pub fn`·`pub(crate) fn` 글로브 수입은 실제로 수입되므로
+        // 수입된 `a::helper` 가 바깥 별칭을 가린다 → 바깥 `real_h` 변경에 무회전,
+        // 실제 피호출 `a::helper` 변경에 회전(INV-10 음성+양성).
+        let vis_pub_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_pub_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_pub_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        assert_valid_rust(snippet_idx, vis_pub_a);
+        assert_valid_rust(snippet_idx + 1, vis_pub_b);
+        assert_valid_rust(snippet_idx + 2, vis_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(vis_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_pub_b, &["main_fn"]).unwrap(),
+            "pub fn glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(vis_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_pub_c, &["main_fn"]).unwrap(),
+            "pub fn glob import callee change must rotate"
+        );
+        let vis_crate_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_crate_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_crate_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        assert_valid_rust(snippet_idx, vis_crate_a);
+        assert_valid_rust(snippet_idx + 1, vis_crate_b);
+        assert_valid_rust(snippet_idx + 2, vis_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(vis_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_crate_b, &["main_fn"]).unwrap(),
+            "pub(crate) fn glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(vis_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_crate_c, &["main_fn"]).unwrap(),
+            "pub(crate) fn glob import callee change must rotate"
+        );
+
+        // #1125 blk1 재검증 음성 대조: 모듈 재수출 경유 `pub fn`/`pub(crate) fn` 글로브·명시 수입은
+        // 실제로 값 `helper` 를 수입하므로 바깥 `real_h` 변경에 무회전, 수입된 피호출 변경에 회전한다.
+        let re_pub_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_pub_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_pub_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 20 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        assert_valid_rust(snippet_idx, re_pub_a);
+        assert_valid_rust(snippet_idx + 1, re_pub_b);
+        assert_valid_rust(snippet_idx + 2, re_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_pub_b, &["main_fn"]).unwrap(),
+            "visible pub fn reexport glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_pub_c, &["main_fn"]).unwrap(),
+            "visible pub fn reexport callee change must rotate"
+        );
+        let re_crate_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 10 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_crate_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 10 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_crate_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 20 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        assert_valid_rust(snippet_idx, re_crate_a);
+        assert_valid_rust(snippet_idx + 1, re_crate_b);
+        assert_valid_rust(snippet_idx + 2, re_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_crate_b, &["main_fn"]).unwrap(),
+            "visible pub(crate) fn reexport glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_crate_c, &["main_fn"]).unwrap(),
+            "visible pub(crate) fn reexport callee change must rotate"
+        );
+        // #1125 blk1 재검증 음성 대조: 공개 필드만 가진 `pub`/`pub(crate)` 튜플 구조체는
+        // 값 생성자가 수입되므로 바깥 `real_h` 변경에 무회전, 구조체(생성자) 변경에 회전한다.
+        let re_tup_a = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_b = "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_c = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u64); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        assert_valid_rust(snippet_idx, re_tup_a);
+        assert_valid_rust(snippet_idx + 1, re_tup_b);
+        assert_valid_rust(snippet_idx + 2, re_tup_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_tup_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_b, &["main_fn"]).unwrap(),
+            "visible pub tuple struct reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_tup_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_c, &["main_fn"]).unwrap(),
+            "visible pub tuple struct reexport change must rotate"
+        );
+        let re_tup_crate_a = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u32); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_crate_b = "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u32); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_crate_c = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u64); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        assert_valid_rust(snippet_idx, re_tup_crate_a);
+        assert_valid_rust(snippet_idx + 1, re_tup_crate_b);
+        assert_valid_rust(snippet_idx + 2, re_tup_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_tup_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_crate_b, &["main_fn"]).unwrap(),
+            "visible pub(crate) tuple struct reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_tup_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_crate_c, &["main_fn"]).unwrap(),
+            "visible pub(crate) tuple struct reexport change must rotate"
+        );
+        // #1125 리뷰 6439000676 BLK-1a 음성 대조: 비공개 하위 모듈(`mod priv_m`)의 `pub fn helper` 를
+        // 상위 `outer_m` 이 `pub use self::priv_m::*;` 로 재수출하면 `d.vis == PubCrate` 이므로
+        // 외부에서도 확정 수입되어 바깥 `real_h` 변경에 무회전, `priv_m::helper` 변경에 회전한다.
+        let re_priv_mod_pub_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { mod priv_m { pub fn helper() -> u32 { 10 } } pub use self::priv_m::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }";
+        let re_priv_mod_pub_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { mod priv_m { pub fn helper() -> u32 { 10 } } pub use self::priv_m::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }";
+        let re_priv_mod_pub_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { mod priv_m { pub fn helper() -> u32 { 20 } } pub use self::priv_m::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer_m::*; helper() } }";
+        assert_valid_rust(snippet_idx, re_priv_mod_pub_a);
+        assert_valid_rust(snippet_idx + 1, re_priv_mod_pub_b);
+        assert_valid_rust(snippet_idx + 2, re_priv_mod_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_priv_mod_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_priv_mod_pub_b, &["main_fn"]).unwrap(),
+            "private child mod pub fn glob reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_priv_mod_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_priv_mod_pub_c, &["main_fn"]).unwrap(),
+            "private child mod pub fn glob reexport callee change must rotate"
+        );
+        // #1125 리뷰 6439000676 BLK-1b 음성 대조: 모든 필드가 `pub` 인 복합 제네릭 튜플 구조체
+        // (`(1 < 2)`, `{ 1 > 0 }` 포함)는 값 생성자가 공개 수입되므로 바깥 `real_h` 변경에 무회전,
+        // 구조체 필드 타입 변경에 회전한다.
+        let re_tup_angle_pub_a = "pub struct Const<const B: bool>; pub fn real_h(a: Option<[u8; 1]>, b: Const<true>) -> usize { let _ = (a, b); 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub Option<[u8; (1 < 2) as usize]>, pub super::Const<{ 1 > 0 }>); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use self::mod_y::*; helper(None, Const::<true>).0.map_or(0, |arr| arr.len()) } }";
+        let re_tup_angle_pub_b = "pub struct Const<const B: bool>; pub fn real_h(a: Option<[u8; 1]>, b: Const<true>) -> usize { let _ = (a, b); 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub Option<[u8; (1 < 2) as usize]>, pub super::Const<{ 1 > 0 }>); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use self::mod_y::*; helper(None, Const::<true>).0.map_or(0, |arr| arr.len()) } }";
+        let re_tup_angle_pub_c = "pub struct Const<const B: bool>; pub fn real_h(a: Option<[u8; 1]>, b: Const<true>) -> usize { let _ = (a, b); 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub struct helper(pub Option<[u16; (1 < 2) as usize]>, pub super::Const<{ 1 > 0 }>); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use self::mod_y::*; helper(None, Const::<true>).0.map_or(0, |arr| arr.len()) } }";
+        assert_valid_rust(snippet_idx, re_tup_angle_pub_a);
+        assert_valid_rust(snippet_idx + 1, re_tup_angle_pub_b);
+        assert_valid_rust(snippet_idx + 2, re_tup_angle_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_tup_angle_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_angle_pub_b, &["main_fn"]).unwrap(),
+            "all-pub complex generic tuple struct reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_tup_angle_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_angle_pub_c, &["main_fn"]).unwrap(),
+            "all-pub complex generic tuple struct reexport change must rotate"
+        );
+
+        // #1125 NB-1: 재귀 상한(256) 아래 긴 체인은 끝까지 추적하고, 상한 초과 체인은
+        // 스택 오버플로 없이 fail-closed(억제 불가 후보 보존)로 종료한다.
+        let make_chain = |n: usize, real_body: u32, dead_body: u32| -> String {
+            let mut code = format!(
+                "mod m0 {{ pub fn real_h() -> u32 {{ {real_body} }} }} #[allow(dead_code)] fn helper() -> u32 {{ {dead_body} }} "
+            );
+            for i in 1..=n {
+                if i == 1 {
+                    code.push_str("mod m1 { pub use super::m0::real_h as h1; } ");
+                } else {
+                    code.push_str(&format!(
+                        "mod m{i} {{ pub use super::m{}::h{} as h{i}; }} ",
+                        i - 1,
+                        i - 1
+                    ));
+                }
+            }
+            code.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use m{n}::h{n} as helper; helper() }}"
+            ));
+            code
+        };
+        let chain100_a = make_chain(100, 1, 99);
+        let chain100_b = make_chain(100, 2, 99);
+        assert_valid_rust(snippet_idx, &chain100_a);
+        snippet_idx += 1;
+        assert_ne!(
+            buildsig::extract_fn_normalized(&chain100_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&chain100_b, &["main_fn"]).unwrap(),
+            "100-deep reexport chain below recursion cap must track real callee"
+        );
+        let chain600_a = make_chain(600, 1, 1);
+        let chain600_b = make_chain(600, 1, 2);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&chain600_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&chain600_b, &["main_fn"]).unwrap(),
+            "over-cap reexport chain must terminate fail-closed and keep local candidates"
+        );
+        // #1125 재검증 A NB-1: 상한 초과 시 죽은 동명 후보만 남기는 것으로는 부족하다.
+        // 이름이 바뀐 실제 피호출(`real_h`) 변경도 과잉무효화 방향으로 회전해야 한다.
+        let chain600_real_b = make_chain(600, 2, 1);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&chain600_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&chain600_real_b, &["main_fn"]).unwrap(),
+            "over-cap renamed reexport chain must rotate on real callee change (fail-closed over-invalidation)"
+        );
+        // #1125 재검증 A NB-1 모듈 별칭 변형: 모듈 별칭 체인이 상한을 넘어도
+        // 글로브 경유 이름 변경 실제 피호출 변경이 회전해야 한다.
+        let make_mod_alias_chain = |n: usize, real_body: u32| -> String {
+            let mut code = format!(
+                "pub fn real_h() -> u32 {{ {real_body} }} pub mod leaf {{ pub use crate::real_h as helper; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=n {
+                code.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            code.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use crate::m{n}::next::*; helper() }}"
+            ));
+            code
+        };
+        // 모듈 별칭 체인 패턴의 유효성은 10단으로 rustc 검증한다. 100단 이상은
+        // rustc 이름 해소 자체가 병적으로 느려져(실측 160초 초과) 검증 대상에서
+        // 제외하고 추출 회전만 고정한다(600단 재수출 체인과 같은 취급).
+        assert_valid_rust(snippet_idx, &make_mod_alias_chain(10, 1));
+        snippet_idx += 1;
+        let mod_chain100_a = make_mod_alias_chain(100, 1);
+        let mod_chain100_b = make_mod_alias_chain(100, 2);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&mod_chain100_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&mod_chain100_b, &["main_fn"]).unwrap(),
+            "100-deep module alias glob below recursion cap must track real callee"
+        );
+        let mod_chain300_a = make_mod_alias_chain(300, 1);
+        let mod_chain300_b = make_mod_alias_chain(300, 2);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&mod_chain300_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&mod_chain300_b, &["main_fn"]).unwrap(),
+            "over-cap module alias glob must rotate on real callee change (fail-closed over-invalidation)"
+        );
+
+        // #1125 2회차 합당 NB-1: 다이아몬드 글로브 재수출 DAG(깊이 d, 경로 2^d)에서
+        // 누적 뷰어 LCA(`mod_lca`) 정규화 및 방문 상태 상한(`MAX_REEXPORT_VISIT_STATES`)으로
+        // 지수 폭발 없이 다항 시간에 종료하며, 가시성 교차 판정(과소무효화 0)과 정밀 섀도를
+        // 모두 보존하는지 대조한다.
+        let make_diamond_glob = |d: usize, outer_body: u32, leaf_body: u32| -> String {
+            let mut s = format!(
+                "#![allow(ambiguous_glob_reexports)] pub fn real_h() -> u32 {{ {outer_body} }} #[allow(unused_imports)] use real_h as helper; pub mod leaf {{ pub fn helper() -> u32 {{ {leaf_body} }} }} "
+            );
+            for k in (0..d).rev() {
+                if k + 1 == d {
+                    s.push_str(&format!(
+                        "pub mod m{k}_a {{ pub use super::leaf::*; }} pub mod m{k}_b {{ pub use super::leaf::*; }} "
+                    ));
+                } else {
+                    let nk = k + 1;
+                    s.push_str(&format!(
+                        "pub mod m{k}_a {{ pub use super::m{nk}_a::*; pub use super::m{nk}_b::*; }} pub mod m{k}_b {{ pub use super::m{nk}_a::*; pub use super::m{nk}_b::*; }} "
+                    ));
+                }
+            }
+            s.push_str(
+                "pub mod top { pub use super::m0_a::*; pub use super::m0_b::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::top::*; helper() } }",
+            );
+            s
+        };
+        // d=18 (경로 2^18 = 262,144개; 수정 전 12ed0538에서는 >15s 타임아웃):
+        // 유효 Rust(rc=0) 고정 + 다항 시간 종료 + 양성(leaf 변경 회전)·음성(바깥 real_h 무회전) 대조.
+        let dia18_a = make_diamond_glob(18, 1, 10);
+        let dia18_outer_b = make_diamond_glob(18, 2, 10);
+        let dia18_leaf_c = make_diamond_glob(18, 1, 20);
+        assert_valid_rust(snippet_idx, &dia18_a);
+        assert_valid_rust(snippet_idx + 1, &dia18_outer_b);
+        assert_valid_rust(snippet_idx + 2, &dia18_leaf_c);
+        snippet_idx += 3;
+        let t_dia = std::time::Instant::now();
+        let dia18_norm_a = buildsig::extract_fn_normalized(&dia18_a, &["main_fn"]).unwrap();
+        let dia18_elapsed = t_dia.elapsed();
+        assert!(
+            dia18_elapsed.as_secs_f64() < 1.0,
+            "d=18 diamond glob reexport DAG must finish in polynomial time (<1s), took {dia18_elapsed:?}"
+        );
+        assert_eq!(
+            dia18_norm_a,
+            buildsig::extract_fn_normalized(&dia18_outer_b, &["main_fn"]).unwrap(),
+            "d=18 diamond glob visible pub fn must shadow outer renamed alias without cap over-invalidation"
+        );
+        assert_ne!(
+            dia18_norm_a,
+            buildsig::extract_fn_normalized(&dia18_leaf_c, &["main_fn"]).unwrap(),
+            "d=18 diamond glob leaf callee change must rotate"
+        );
+
+        // 내부 모듈(`outer`) 안에 갇힌 다이아몬드(d=12) + `pub(super) fn helper`:
+        // 모든 뷰어가 `outer` 의 하위에 머물면 `mod_lca` 가 `outer` 로 유지되어 `PubSuper` 가
+        // `Definite` 로 판정되고(음성 대조 무회전), 반대로 한 갈래라도 바깥 `bridge` 를 거치거나
+        // 바깥 루트 호출자가 수입해 `mod_lca` 가 크레이트 루트로 올라가면 `PubSuper` 가 `None` 이 되어
+        // 바깥 `real_h` 변경이 반드시 회전한다(BLK-1a 과소무효화 0 유지).
+        let make_scoped_diamond =
+            |d: usize, call_from_root: bool, outer_body: u32, leaf_body: u32| -> String {
+                let mut s = format!(
+                    "#![allow(ambiguous_glob_reexports)] pub fn real_h() -> u32 {{ {outer_body} }} #[allow(unused_imports)] use real_h as helper; pub mod outer {{ #[allow(unused_imports)] use super::real_h as helper; mod leaf {{ pub(super) fn helper() -> u32 {{ {leaf_body} }} }} "
+                );
+                for k in (0..d).rev() {
+                    if k + 1 == d {
+                        s.push_str(&format!(
+                            "pub mod d{k}_a {{ pub use super::leaf::*; }} pub mod d{k}_b {{ pub use super::leaf::*; }} "
+                        ));
+                    } else {
+                        let nk = k + 1;
+                        s.push_str(&format!(
+                            "pub mod d{k}_a {{ pub use super::d{nk}_a::*; pub use super::d{nk}_b::*; }} pub mod d{k}_b {{ pub use super::d{nk}_a::*; pub use super::d{nk}_b::*; }} "
+                        ));
+                    }
+                }
+                s.push_str(
+                    "pub mod top { pub use super::d0_a::*; pub use super::d0_b::*; } pub mod inner_caller { pub fn call() -> u32 { #[allow(unused_imports)] use super::top::*; helper() } } } ",
+                );
+                if call_from_root {
+                    s.push_str(
+                        "pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer::top::*; helper() } }",
+                    );
+                } else {
+                    s.push_str("pub fn main_fn() -> u32 { outer::inner_caller::call() }");
+                }
+                s
+            };
+        // (a) 내부 호출자(`outer::inner_caller`): LCA == `outer` -> `pub(super)` 가시, 바깥 `real_h` 무회전, `leaf::helper` 회전.
+        let sc_in_a = make_scoped_diamond(12, false, 1, 10);
+        let sc_in_outer_b = make_scoped_diamond(12, false, 2, 10);
+        let sc_in_leaf_c = make_scoped_diamond(12, false, 1, 20);
+        assert_valid_rust(snippet_idx, &sc_in_a);
+        assert_valid_rust(snippet_idx + 1, &sc_in_outer_b);
+        assert_valid_rust(snippet_idx + 2, &sc_in_leaf_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(&sc_in_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_in_outer_b, &["main_fn"]).unwrap(),
+            "internal diamond with LCA inside outer must preserve PubSuper Definite shadow precision"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(&sc_in_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_in_leaf_c, &["main_fn"]).unwrap(),
+            "internal diamond leaf PubSuper callee change must rotate"
+        );
+        // (b) 루트 호출자(`crate::main_fn`): LCA == `usize::MAX` -> `pub(super)` 불가시, 바깥 `real_h` 변경 회전(과소무효화 0).
+        let sc_root_a = make_scoped_diamond(12, true, 1, 10);
+        let sc_root_outer_b = make_scoped_diamond(12, true, 2, 10);
+        assert_valid_rust(snippet_idx, &sc_root_a);
+        assert_valid_rust(snippet_idx + 1, &sc_root_outer_b);
+        snippet_idx += 2;
+        assert_ne!(
+            buildsig::extract_fn_normalized(&sc_root_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_root_outer_b, &["main_fn"]).unwrap(),
+            "root caller importing outer diamond must not see inner pub(super) fn (zero under-invalidation)"
+        );
+
+        // (c) 방문 상태 상한(`MAX_REEXPORT_VISIT_STATES = 4096`) 초과 합성 그래프:
+        // 4200개 팬아웃 글로브 모듈 뒤 실제 이름 변경 별칭(`real_h as helper`)이 있을 때
+        // 상한 절단 시 fail-closed(`truncated = true`)로 전환해 실제 피호출 `real_h` 변경과
+        // 동명 로컬 후보 변경 모두 회전해야 한다(과소무효화 0).
+        let make_over_state_cap = |real_body: u32, dead_body: u32| -> String {
+            let mut s = format!(
+                "pub fn real_h() -> u32 {{ {real_body} }} #[allow(dead_code)] fn helper() -> u32 {{ {dead_body} }} pub mod target {{ pub use crate::real_h as helper; }} "
+            );
+            let mut hub = String::from("pub mod hub { ");
+            for i in 0..4200usize {
+                s.push_str(&format!("pub mod f{i} {{ pub const C{i}: u32 = 0; }} "));
+                hub.push_str(&format!("pub use crate::f{i}::*; "));
+            }
+            hub.push_str("pub use crate::target::*; } ");
+            s.push_str(&hub);
+            s.push_str("pub fn main_fn() -> u32 { { use self::hub::*; helper() } }");
+            s
+        };
+        let cap_a = make_over_state_cap(1, 10);
+        let cap_real_b = make_over_state_cap(2, 10);
+        let cap_dead_c = make_over_state_cap(1, 20);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&cap_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&cap_real_b, &["main_fn"]).unwrap(),
+            "over-visit-cap glob graph must fail closed and rotate on renamed real callee change"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(&cap_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&cap_dead_c, &["main_fn"]).unwrap(),
+            "over-visit-cap glob graph must fail closed and retain local same-name candidates"
+        );
+
+        let _ = snippet_idx;
+
         let _ = fs::remove_dir_all(&dir);
     }
 

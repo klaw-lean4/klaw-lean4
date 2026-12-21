@@ -1222,16 +1222,343 @@ pub fn strip_rust_for_hash(src: &str) -> String {
     }
 }
 
+/// 아이템 가시성 등급. 타 모듈에서 `use m::*;` 글로브 수입 시 비공개 항목·비공개 `use` 가
+/// 바깥 스코프의 실제 값 바인딩 후보를 조기 단락으로 버리지 않도록 구분한다(#1125 blk1 회귀).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum RustVis {
+    /// `pub` 또는 `pub(crate)` — 크레이트 전역 가시.
+    PubCrate,
+    /// `pub(super)` — 선언 모듈의 부모 모듈 및 그 하위에서 가시.
+    PubSuper,
+    /// `pub(in path)` 등 경로 제한 가시성 — 확실 가시 판정 불가, 보수적으로 처리.
+    PubRestricted,
+    /// 비공개(또는 `pub(self)`) — 선언 모듈 및 그 하위 모듈/블록에서만 가시.
+    #[default]
+    Private,
+}
+
+/// 아이템 시작 토큰 `start..kw_idx` 구간(속성 포함)에서 가시성 지정자를 추출한다.
+fn extract_item_vis(toks: &[RustTok<'_>], start: usize, kw_idx: usize) -> RustVis {
+    let mut k = start;
+    while k < kw_idx {
+        if toks[k].is_punct("#") && toks.get(k + 1).is_some_and(|n| n.is_punct("[")) {
+            let mut depth = 0i32;
+            k += 1;
+            while k < kw_idx {
+                if toks[k].is_punct("[") {
+                    depth += 1;
+                } else if toks[k].is_punct("]") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if toks[k].is_ident("pub") {
+            if toks.get(k + 1).is_some_and(|n| n.is_punct("(")) {
+                let mut depth = 0i32;
+                let mut close = None;
+                for (m, mt) in toks.iter().enumerate().take(kw_idx).skip(k + 1) {
+                    if mt.is_punct("(") {
+                        depth += 1;
+                    } else if mt.is_punct(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(m);
+                            break;
+                        }
+                    }
+                }
+                if let Some(c) = close {
+                    let inner = &toks[(k + 2)..c];
+                    if inner.len() == 1 && inner[0].is_ident("crate") {
+                        return RustVis::PubCrate;
+                    }
+                    if inner.len() == 1 && inner[0].is_ident("self") {
+                        return RustVis::Private;
+                    }
+                    if inner.len() == 1 && inner[0].is_ident("super") {
+                        return RustVis::PubSuper;
+                    }
+                    return RustVis::PubRestricted;
+                }
+                return RustVis::PubRestricted;
+            }
+            return RustVis::PubCrate;
+        }
+        k += 1;
+    }
+    RustVis::Private
+}
+
+/// `use` 아이템의 가시성을 추출한다(`pub use`/`pub(crate) use`/`pub(super) use`/
+/// `pub(in ...) use`/비공개 `use`). 속성과 가시성 괄호는 `use` 앞에 온다.
+fn extract_use_vis(toks: &[RustTok<'_>], use_idx: usize) -> RustVis {
+    let mut start = use_idx;
+    loop {
+        if start == 0 {
+            break;
+        }
+        let prev = &toks[start - 1];
+        if prev.is_ident("pub") {
+            start -= 1;
+            continue;
+        }
+        if prev.is_punct(")") {
+            let mut depth = 0i32;
+            let mut open = None;
+            for k in (0..start).rev() {
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+            }
+            match open {
+                Some(o) if o >= 1 && toks[o - 1].is_ident("pub") => {
+                    start = o - 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if prev.is_punct("]") {
+            let mut depth = 0i32;
+            let mut open = None;
+            for k in (0..start).rev() {
+                if toks[k].is_punct("]") {
+                    depth += 1;
+                } else if toks[k].is_punct("[") {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+            }
+            match open {
+                Some(o) if o >= 1 && toks[o - 1].is_punct("#") => {
+                    start = o - 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        break;
+    }
+    extract_item_vis(toks, start, use_idx)
+}
+
 /// 같은 파일 안의 이름 있는 정의 하나. `extract_fn_normalized`의 피호출 폐쇄 추적 단위다.
 struct RustDef {
     kind: &'static str,
     name: String,
     start: usize,
     end: usize,
+    vis: RustVis,
+    /// 값 이름공간 바인딩(`fn`/`const`/`static`/단위·튜플 구조체 생성자)의 가시성.
+    /// 값 바인딩이 없는 정의(`type`/`trait`/`enum`/중괄호 `struct` 등)는 `None`(#1125 blk1 재검증 BLK-1).
+    val_vis: Option<RustVis>,
     has_body: bool,
     owner_types: Vec<String>,
     owner_traits: Vec<String>,
     variants: Vec<String>,
+}
+
+/// 구조체 정의의 값 이름공간(값 생성자) 가시성을 판정한다(#1125 blk1 재검증 BLK-1).
+/// - 중괄호 구조체(`struct S { .. }`): 값 생성자가 없으므로 `None`.
+/// - 단위 구조체(`struct S;`): 아이템 가시성 그대로 값 생성자.
+/// - 튜플 구조체(`struct S(..);`): 생성자 가시성은 아이템과 모든 튜플 필드 가시성의
+///   최소 가시성이다. 필드 중 비공개/제한 가시성이 하나라도 있으면 보수적으로
+///   비공개(`Private`)로 낮춰, 뷰어가 선언 모듈 밖일 때 값 바인딩 확정을 막는다
+///   (과잉무효화 방향, 과소무효화 없음).
+fn struct_value_binding_vis(
+    toks: &[RustTok<'_>],
+    name_idx: usize,
+    end: usize,
+    item_vis: RustVis,
+) -> Option<RustVis> {
+    let mut k = name_idx + 1;
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace_in_angle = 0i32;
+    let mut saw_where = false;
+    while k < end {
+        let t = &toks[k];
+        if brace_in_angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle += 1;
+            } else if t.is_punct("}") {
+                brace_in_angle -= 1;
+            }
+            k += 1;
+            continue;
+        }
+        if angle > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if paren == 0 && bracket == 0 {
+                if t.is_punct("{") {
+                    brace_in_angle = 1;
+                } else if t.is_punct("<") {
+                    angle += 1;
+                } else if t.is_punct("<<") {
+                    angle += 2;
+                } else if t.is_punct(">") {
+                    angle -= 1;
+                } else if t.is_punct(">=") {
+                    angle -= 1;
+                } else if t.is_punct(">>") || t.is_punct(">>=") {
+                    angle = (angle - 2).max(0);
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_ident("where") {
+            saw_where = true;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<") {
+            angle += 1;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<<") {
+            angle += 2;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("(") {
+            if saw_where {
+                // where 절 경계 타입의 괄호(`where T: Fn(u32)`) — 튜플 필드가 아니다.
+                paren += 1;
+                k += 1;
+                continue;
+            }
+            let open = k;
+            let mut depth = 0i32;
+            let mut close = end;
+            for (m, mt) in toks.iter().enumerate().take(end).skip(open) {
+                if mt.is_punct("(") {
+                    depth += 1;
+                } else if mt.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = m;
+                        break;
+                    }
+                }
+            }
+            return Some(tuple_struct_ctor_vis(toks, open + 1, close, item_vis));
+        }
+        if t.is_punct("{") {
+            // 중괄호 구조체 — 값 생성자 없음.
+            return None;
+        }
+        if t.is_punct(";") {
+            // 단위 구조체 — 아이템 가시성이 곧 값 생성자 가시성.
+            return Some(item_vis);
+        }
+        if t.is_punct("[") {
+            bracket += 1;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 튜플 구조체 필드 목록 `toks[field_start..field_end]` 의 가시성을 합쳐 값 생성자
+/// 가시성을 계산한다. 모든 필드가 `pub`/`pub(crate)` 이면 아이템 가시성, 하나라도
+/// 비공개·`pub(super)`·`pub(in ...)` 이면 보수적으로 `Private`.
+fn tuple_struct_ctor_vis(
+    toks: &[RustTok<'_>],
+    field_start: usize,
+    field_end: usize,
+    item_vis: RustVis,
+) -> RustVis {
+    if item_vis == RustVis::Private {
+        return RustVis::Private;
+    }
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut seg_start = field_start;
+    let mut all_pub_crate = true;
+    let check_field = |s: usize, e: usize, all_pub_crate: &mut bool| {
+        if s < e && extract_item_vis(toks, s, e) != RustVis::PubCrate {
+            *all_pub_crate = false;
+        }
+    };
+    let mut k = field_start;
+    while k < field_end {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace = (brace - 1).max(0);
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if angle > 0 {
+                if t.is_punct(">") || t.is_punct(">=") {
+                    angle -= 1;
+                } else if t.is_punct(">>") || t.is_punct(">>=") {
+                    angle = (angle - 2).max(0);
+                }
+            } else if t.is_punct(",") {
+                check_field(seg_start, k, &mut all_pub_crate);
+                seg_start = k + 1;
+            }
+        }
+        k += 1;
+    }
+    check_field(seg_start, field_end, &mut all_pub_crate);
+    if all_pub_crate {
+        item_vis
+    } else {
+        RustVis::Private
+    }
 }
 
 /// 정의 키워드 앞의 가시성·수식어·속성을 아이템 시작에 포함한다.
@@ -1715,11 +2042,19 @@ fn index_rust_defs(toks: &[RustTok<'_>]) -> Vec<RustDef> {
         } else {
             Vec::new()
         };
+        let vis = extract_item_vis(toks, start, i);
+        let val_vis = match kind {
+            "fn" | "const" | "static" => Some(vis),
+            "struct" => struct_value_binding_vis(toks, name_idx, end, vis),
+            _ => None,
+        };
         defs.push(RustDef {
             kind,
             name: toks[name_idx].text.to_string(),
             start,
             end,
+            vis,
+            val_vis,
             has_body,
             owner_types,
             owner_traits,
@@ -1767,6 +2102,8 @@ struct UseAliasTarget {
     /// Rust `use` 아이템은 선언 위치와 무관하게 블록 전체에 호이스팅되며,
     /// 하위 인라인 `mod` 경계는 `use super::*;` / `use crate::*;` 등 재수입 없이는 넘지 않는다(#1060 B-1a, B-1b).
     scope: usize,
+    /// 이 `use` 아이템의 가시성. 비공개 별칭은 선언 모듈 밖 글로브로 수입되지 않는다(#1125 blk1 회귀).
+    vis: RustVis,
 }
 
 #[derive(Default)]
@@ -1775,8 +2112,10 @@ struct RustUseIndex {
     aliases: BTreeMap<String, Vec<UseAliasTarget>>,
     /// `use EnumOrMod::*;` → 글롭 대상 이름 집합.
     globs: std::collections::BTreeSet<String>,
-    /// `(도입 블록 scope, 글롭 경로 세그먼트 목록)` — 예: `mod a { use super::*; }` → `(mod_a_open, ["super"])`.
-    scoped_globs: Vec<(usize, Vec<String>)>,
+    /// `(도입 블록 scope, 글롭 경로 세그먼트 목록, 이 `use ...::*;` 아이템의 가시성)` —
+    /// 예: `mod a { use super::*; }` → `(mod_a_open, ["super"], Private)`.
+    /// 비공개 글로브는 선언 모듈 밖으로 이름을 재수출하지 않는다(#1125 blk1 회귀).
+    scoped_globs: Vec<(usize, Vec<String>, RustVis)>,
 }
 
 fn parse_use_tree(
@@ -1786,6 +2125,7 @@ fn parse_use_tree(
     prefix: &[String],
     out: &mut RustUseIndex,
     scope: usize,
+    vis: RustVis,
 ) {
     // 최상위 `,` 로 분기들을 나눈다.
     let mut brace = 0i32;
@@ -1821,7 +2161,7 @@ fn parse_use_tree(
                     out.globs.insert(last.clone());
                 }
                 if !path.is_empty() {
-                    out.scoped_globs.push((scope, path.clone()));
+                    out.scoped_globs.push((scope, path.clone(), vis));
                 }
                 handled_sub = true;
                 break;
@@ -1840,7 +2180,7 @@ fn parse_use_tree(
                         }
                     }
                 }
-                parse_use_tree(toks, k + 1, close, &path, out, scope);
+                parse_use_tree(toks, k + 1, close, &path, out, scope, vis);
                 handled_sub = true;
                 break;
             }
@@ -1874,6 +2214,7 @@ fn parse_use_tree(
                                     target,
                                     roots: path.clone(),
                                     scope,
+                                    vis,
                                 });
                         }
                     }
@@ -1909,6 +2250,7 @@ fn parse_use_tree(
                     target,
                     roots: path,
                     scope,
+                    vis,
                 });
             }
         }
@@ -1956,7 +2298,8 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 k += 1;
             }
             if k > tree_start {
-                parse_use_tree(toks, tree_start, k, &[], &mut out, scope);
+                let vis = extract_use_vis(toks, i);
+                parse_use_tree(toks, tree_start, k, &[], &mut out, scope, vis);
             }
             i = (k + 1).min(toks.len());
             continue;
@@ -2025,35 +2368,171 @@ fn scope_mod(scopes: &RustBlockScopes, scope: usize) -> usize {
     }
 }
 
-/// `idx` 가 속한 동일 모듈 안에서 `target_scope` 가 `idx` 를 둘러싸고 있으면 가장 안쪽 블록부터의
-/// 중첩 홉 수(`0, 1, ...`)를 돌려준다. 인라인 `mod` 경계를 넘어야 하거나 다른 분기 블록이면 `None` 이다.
-/// Rust 블록 내부 `use` 는 블록 전체에 호이스팅되므로 선언 토큰 위치(`decl_idx < idx`)로 제한하지 않는다(#1060 B-1a, B-1b).
-fn lexical_hop_in_same_mod(
-    scopes: &RustBlockScopes,
-    target_scope: usize,
-    idx: usize,
-) -> Option<usize> {
-    let mut cur = scopes.enclosing_block[idx];
-    let mut hop = 0usize;
+/// `viewer_mod` 가 `target_mod` 또는 그 하위 모듈(인라인 `mod` 기준)인지 판정한다.
+/// 비공개 아이템은 자신을 선언한 모듈과 그 하위 모듈에서만 보인다(Rust 가시성 규칙).
+fn is_mod_at_or_inside(scopes: &RustBlockScopes, viewer_mod: usize, target_mod: usize) -> bool {
+    if target_mod == usize::MAX {
+        return true;
+    }
+    let mut cur = viewer_mod;
     loop {
-        if cur == target_scope {
-            return Some(hop);
+        if cur == target_mod {
+            return true;
         }
-        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
-            return None;
+        if cur == usize::MAX {
+            return false;
         }
-        cur = scopes.enclosing_block[cur];
-        hop += 1;
+        cur = scopes.enclosing_mod[cur];
     }
 }
 
+/// `decl_mod` 에 선언된 가시성 `vis` 아이템이 `viewer_mod` 에서 보이는 정도.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisAccess {
+    /// 확실히 보인다(글로브 수입이 단절 근거로 쓸 수 있다).
+    Definite,
+    /// 보일 수도 안 보일 수도 있다(`pub(in path)` 등). 후보로는 남기되 단락·억제는 금지한다.
+    Uncertain,
+    /// 보이지 않는다(글로브 수입이 이름을 가져오지 못한다).
+    None,
+}
+
+fn vis_access(
+    vis: RustVis,
+    scopes: &RustBlockScopes,
+    decl_mod: usize,
+    viewer_mod: usize,
+) -> VisAccess {
+    // 선언 모듈과 그 하위에서는 모든 가시성 등급이 확실히 보인다.
+    if is_mod_at_or_inside(scopes, viewer_mod, decl_mod) {
+        return VisAccess::Definite;
+    }
+    match vis {
+        RustVis::PubCrate => VisAccess::Definite,
+        RustVis::Private => VisAccess::None,
+        RustVis::PubSuper => {
+            let parent = if decl_mod == usize::MAX {
+                usize::MAX
+            } else {
+                scopes.enclosing_mod[decl_mod]
+            };
+            if is_mod_at_or_inside(scopes, viewer_mod, parent) {
+                VisAccess::Definite
+            } else {
+                VisAccess::None
+            }
+        }
+        RustVis::PubRestricted => VisAccess::Uncertain,
+    }
+}
+
+type ViewerLca = usize;
+type ResolvedAliasHit<'a> = (&'a UseAliasTarget, bool, ViewerLca);
+type ReexportDoneSet = std::collections::BTreeSet<(usize, bool, ViewerLca)>;
+const MAX_REEXPORT_VISIT_STATES: usize = 4096;
+
+/// 두 인라인 모듈(`usize::MAX` = 크레이트 루트, 그 외에는 여는 `{` 토큰 인덱스)의
+/// 최소 공통 조상(LCA) 모듈을 구한다(#1125 NB-1).
+/// `enclosing_mod` 는 항상 바깥 모듈의 여는 `{` 인덱스(`< cur`) 또는 `usize::MAX` 를
+/// 가리키므로, 루트가 아닌 두 모듈 중 토큰 인덱스가 더 큰 쪽을 한 단계씩 올리면
+/// 순환 없이 정확히 LCA 에서 만난다.
+fn mod_lca(scopes: &RustBlockScopes, mut a: ViewerLca, mut b: ViewerLca) -> ViewerLca {
+    while a != b {
+        if a == usize::MAX || b == usize::MAX {
+            return usize::MAX;
+        }
+        if a > b {
+            a = scopes.enclosing_mod[a];
+        } else {
+            b = scopes.enclosing_mod[b];
+        }
+    }
+    a
+}
+
+/// 선언 모듈 `decl_mod` 의 가시성 `vis` 아이템이 재수출 경로상의 누적 뷰어 LCA 모듈
+/// `viewer_lca` 에서 보이는지 교차 판정한다(#1125 BLK-1a, NB-1).
+/// 인라인 모듈 트리의 조상 사슬 성질에 의해 비어 있지 않은 뷰어 집합 `V` 전원에서
+/// `vis_access` 가 `Definite`/`Uncertain`/`None` 으로 교차 판정되는 결과는
+/// 전 가시성 등급(`PubCrate`/`Private`/`PubSuper`/`PubRestricted`)에서
+/// `vis_access(vis, scopes, decl_mod, lca(V))` 와 정확히 동치다.
+fn vis_access_for_viewers(
+    vis: RustVis,
+    scopes: &RustBlockScopes,
+    decl_mod: usize,
+    viewer_lca: ViewerLca,
+) -> VisAccess {
+    vis_access(vis, scopes, decl_mod, viewer_lca)
+}
+
+/// 블록 `origin_scope` 에서 바깥쪽으로 올라가는 스코프 체인에 `target_scope` 가
+/// 보이는지 판정한다. 인라인 `mod` 경계를 넘으면 그 모듈 스코프까지만 본다.
+fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, target_scope: usize) -> bool {
+    let mut cur = origin_scope;
+    loop {
+        if cur == target_scope {
+            return true;
+        }
+        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
+            return false;
+        }
+        cur = scopes.enclosing_block[cur];
+    }
+}
+
+/// 경로 세그먼트를 인라인 모듈로 해소한다. 자식 `mod` 뿐 아니라 모듈 별칭
+/// (`use a as m;`, `pub use crate::real as b;`, `{self as b}`)과 글로브 재수출이
+/// 들여온 모듈 별칭도 따라간다(#1125 BLK-2). `origin_scope` 는 경로가 쓰인 블록으로,
+/// 블록 로컬 별칭은 그 체인에서 보일 때만 쓰고 형제 블록 별칭은 끌어오지 않는다.
+/// 해소 실패는 호출자가 해석 불가 글로브로 fail-closed 처리한다.
+/// 반환값 둘째는 재귀 상한(256) 절단으로 해소에 실패했는지 여부다. 상한 절단은
+/// 실제 대상을 알 수 없으므로 호출자가 과잉무효화로 떨어뜨려야 하며, 단순 외부
+/// 경로 해소 실패와 구분한다(#1125 재검증 A NB-1). 다른 후보로 해소에 성공하면
+/// 탐색 중 상한에 닿았더라도 절단으로 보고하지 않는다.
 fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
     segs: &[String],
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+) -> (Option<usize>, bool) {
+    let mut visited: std::collections::BTreeSet<(usize, String)> = std::collections::BTreeSet::new();
+    let mut cap_hit = false;
+    let resolved = resolve_inline_mod_path_inner(
+        scopes,
+        from_mod,
+        segs,
+        use_index,
+        origin_scope,
+        &mut visited,
+        &mut cap_hit,
+    );
+    (resolved, resolved.is_none() && cap_hit)
+}
+
+fn resolve_inline_mod_path_inner(
+    scopes: &RustBlockScopes,
+    from_mod: usize,
+    segs: &[String],
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+    visited: &mut std::collections::BTreeSet<(usize, String)>,
+    cap_hit: &mut bool,
 ) -> Option<usize> {
     if segs.is_empty() {
         return Some(from_mod);
+    }
+    if *cap_hit {
+        // 이미 상한 절단이 확정된 해소에서는 후보·글로브 폴백을 더 탐색하지 않는다.
+        // 절단 뒤 폴백 재탐색은 깊이에 대해 지수적으로 번질 수 있고, 어차피
+        // 호출자가 과잉무효화로 떨어뜨리므로 정밀도 손실도 그 방향뿐이다.
+        return None;
+    }
+    // 별칭 체인이 비정상적으로 길면 스택 오버플로 대신 상한 절단으로 표시하고
+    // 해석 불가로 떨어뜨린다(NB-1). 절단 여부는 호출자가 과잉무효화에 쓴다.
+    if visited.len() >= 256 {
+        *cap_hit = true;
+        return None;
     }
     let mut cur_mod = from_mod;
     let mut start_idx = 0usize;
@@ -2080,163 +2559,701 @@ fn resolve_inline_mod_path(
                     name.as_deref() == Some(seg.as_str())
                         && scopes.enclosing_mod[open_i] == cur_mod
                 })
-                .map(|(open_i, _)| open_i)?;
-            cur_mod = child;
+                .map(|(open_i, _)| open_i);
+            if let Some(child) = child {
+                cur_mod = child;
+                continue;
+            }
+            if !visited.insert((cur_mod, seg.clone())) {
+                return None;
+            }
+            // 모듈 별칭(`use ... as seg;`)을 따라간다.
+            let mut alias_target = None;
+            if let Some(cands) = use_index.aliases.get(seg.as_str()) {
+                for cand in cands.iter().filter(|cand| {
+                    cand.scope == cur_mod
+                        || (scope_mod(scopes, cand.scope) == cur_mod
+                            && scope_chain_contains(scopes, origin_scope, cand.scope))
+                }) {
+                    let mut end = cand.roots.len();
+                    while end > 0 && cand.roots[end - 1] == "self" {
+                        end -= 1;
+                    }
+                    let eff = &cand.roots[..end];
+                    let resolved = if eff.is_empty() {
+                        Some(scope_mod(scopes, cand.scope))
+                    } else {
+                        resolve_inline_mod_path_inner(
+                            scopes,
+                            scope_mod(scopes, cand.scope),
+                            eff,
+                            use_index,
+                            cand.scope,
+                            visited,
+                            cap_hit,
+                        )
+                    };
+                    if let Some(target) = resolved {
+                        alias_target = Some(target);
+                        break;
+                    }
+                }
+            }
+            if let Some(target) = alias_target {
+                visited.remove(&(cur_mod, seg.clone()));
+                cur_mod = target;
+                continue;
+            }
+            // 글로브 재수출(`pub use crate::x::*;`)이 들여온 모듈 별칭도 따라간다.
+            let mut glob_target = None;
+            for (g_scope, g_path, _) in &use_index.scoped_globs {
+                if *g_scope != cur_mod
+                    && !(scope_mod(scopes, *g_scope) == cur_mod
+                        && scope_chain_contains(scopes, origin_scope, *g_scope))
+                {
+                    continue;
+                }
+                let Some(gm) = resolve_inline_mod_path_inner(
+                    scopes,
+                    scope_mod(scopes, *g_scope),
+                    g_path,
+                    use_index,
+                    *g_scope,
+                    visited,
+                    cap_hit,
+                ) else {
+                    continue;
+                };
+                if let Some(target) = resolve_inline_mod_path_inner(
+                    scopes,
+                    gm,
+                    std::slice::from_ref(seg),
+                    use_index,
+                    gm,
+                    visited,
+                    cap_hit,
+                ) {
+                    glob_target = Some(target);
+                    break;
+                }
+            }
+            visited.remove(&(cur_mod, seg.clone()));
+            cur_mod = glob_target?;
         }
     }
     Some(cur_mod)
 }
 
-fn follow_reexported_alias<'a>(
-    ut: &'a UseAliasTarget,
+/// 인라인 모듈 `start_mod` 가(직접 또는 `pub use ...::*;` 글로브 재수출 체인을 거쳐)
+/// 이름 `item_name` 으로 노출하는 별칭·자유 정의를 탐색한다(#1076 BLK-1, BLK-2, BLK-3).
+/// `viewers` 는 최종 수입자(`caller_mod`)부터 현재 홉까지 누적된 뷰어 모듈 집합이며,
+/// 모든 홉에서 교차 가시성(`vis_access_for_viewers`)을 만족해야 확정 매칭·단락 근거가 된다(#1125 BLK-1a).
+/// 비공개 아이템·비공개 `use`·비공개 글로브 재수출 및 중간 모듈 밖으로 나올 수 없는 제한 가시성
+/// 아이템은 확정 매칭·단락 근거에서 제외한다. 가시성이 불확실한 제한 가시성은
+/// 후보로는 남기되 단락·억제는 하지 않는다(fail-closed, 과잉무효화 방향).
+/// 반환값: `(매칭 존재 여부, 자유 정의 존재 여부, 값 이름공간 자유 정의 존재 여부, 해석 불가 글로브/순환/불확실 가시성 존재 여부, 상한/순환 절단 존재 여부)`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_item_in_inline_mod<'a>(
+    start_mod: usize,
+    viewer_lca: ViewerLca,
+    item_name: &str,
     allow_suppress: bool,
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-    out: &mut Vec<(&'a UseAliasTarget, bool)>,
-    depth: usize,
-) {
-    if depth >= 8 {
-        out.push((ut, allow_suppress));
-        return;
-    }
-    if ut.roots.len() >= 2 {
-        let from_mod = scope_mod(scopes, ut.scope);
-        if let Some(target_mod) =
-            resolve_inline_mod_path(scopes, from_mod, &ut.roots[..ut.roots.len() - 1])
-        {
-            let item_name = ut.roots[ut.roots.len() - 1].as_str();
-            let mod_aliases: Vec<&'a UseAliasTarget> = use_index
-                .aliases
-                .get(item_name)
-                .map(|v| v.iter().filter(|cand| cand.scope == target_mod).collect())
-                .unwrap_or_default();
-            if !mod_aliases.is_empty() {
-                let has_free = defs.iter().any(|d| {
-                    d.owner_types.is_empty()
-                        && d.owner_traits.is_empty()
-                        && d.name == item_name
-                        && scopes.enclosing_block[d.start] == target_mod
-                });
-                if has_free {
-                    out.push((ut, false));
-                }
-                for next_ut in mod_aliases {
-                    if !std::ptr::eq(ut, next_ut) {
-                        follow_reexported_alias(
-                            next_ut,
-                            allow_suppress && !has_free,
-                            scopes,
-                            use_index,
-                            defs,
-                            out,
-                            depth + 1,
-                        );
+    out: &mut Vec<ResolvedAliasHit<'a>>,
+    in_stack: &mut std::collections::BTreeSet<usize>,
+    done: &mut ReexportDoneSet,
+) -> (bool, bool, bool, bool, bool) {
+    // (탐색 대상 모듈, 최종 수입자부터 그 모듈 아이템을 수입하는 시점까지 누적된 뷰어 모듈들의 LCA, 경로상 가시성 불확실 여부)
+    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool)> =
+        std::collections::VecDeque::new();
+    let mut visited_mods: std::collections::BTreeSet<(usize, ViewerLca, bool)> =
+        std::collections::BTreeSet::new();
+    visited_mods.insert((start_mod, viewer_lca, false));
+    queue.push_back((start_mod, viewer_lca, false));
+
+    let mut matched_any = false;
+    let mut found_local_free = false;
+    let mut found_val_free = false;
+    let mut found_unresolvable_glob = false;
+    let mut found_truncated = false;
+    let mut branch_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+
+    'bfs: while let Some((m, viewers_at_m, path_uncertain)) = queue.pop_front() {
+        let mut m_has_any_free = false;
+        let mut m_has_val_free = false;
+        let mut m_uncertain_free = false;
+        for d in defs.iter().filter(|d| {
+            d.owner_types.is_empty()
+                && d.owner_traits.is_empty()
+                && d.name == item_name
+                && scopes.enclosing_block[d.start] == m
+        }) {
+            match vis_access_for_viewers(d.vis, scopes, m, viewers_at_m) {
+                VisAccess::None => {}
+                VisAccess::Definite => {
+                    m_has_any_free = true;
+                    if matches!(d.kind, "fn" | "const" | "static") {
+                        if path_uncertain {
+                            m_uncertain_free = true;
+                        } else {
+                            m_has_val_free = true;
+                        }
                     }
                 }
-                return;
+                VisAccess::Uncertain => {
+                    m_has_any_free = true;
+                    m_uncertain_free = true;
+                }
+            }
+        }
+        if path_uncertain && m_has_any_free {
+            m_uncertain_free = true;
+        }
+        let mod_aliases: Vec<(&'a UseAliasTarget, VisAccess)> = use_index
+            .aliases
+            .get(item_name)
+            .map(|v| {
+                v.iter()
+                    .filter(|cand| cand.scope == m)
+                    .map(|cand| (cand, vis_access_for_viewers(cand.vis, scopes, m, viewers_at_m)))
+                    .filter(|(_, access)| !matches!(access, VisAccess::None))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let definite_aliases: Vec<&'a UseAliasTarget> = mod_aliases
+            .iter()
+            .filter(|(_, access)| !path_uncertain && matches!(access, VisAccess::Definite))
+            .map(|(ut, _)| *ut)
+            .collect();
+        let uncertain_aliases: Vec<&'a UseAliasTarget> = mod_aliases
+            .iter()
+            .filter(|(_, access)| path_uncertain || matches!(access, VisAccess::Uncertain))
+            .map(|(ut, _)| *ut)
+            .collect();
+
+        if !definite_aliases.is_empty() || !uncertain_aliases.is_empty() {
+            matched_any = true;
+            if m_has_any_free {
+                found_local_free = true;
+            }
+            if m_has_val_free {
+                found_val_free = true;
+            }
+            for next_ut in definite_aliases {
+                let (follow_unres, follow_truncated) = follow_reexported_alias(
+                    next_ut,
+                    allow_suppress && !m_has_any_free,
+                    viewers_at_m,
+                    scopes,
+                    use_index,
+                    defs,
+                    &mut branch_targets,
+                    in_stack,
+                    done,
+                );
+                if follow_unres {
+                    found_unresolvable_glob = true;
+                }
+                if follow_truncated {
+                    found_truncated = true;
+                }
+            }
+            for next_ut in uncertain_aliases {
+                // 가시성 불확실: 후보로는 남기되 단락·억제는 하지 않는다.
+                found_unresolvable_glob = true;
+                let (follow_unres, follow_truncated) = follow_reexported_alias(
+                    next_ut,
+                    false,
+                    viewers_at_m,
+                    scopes,
+                    use_index,
+                    defs,
+                    &mut branch_targets,
+                    in_stack,
+                    done,
+                );
+                if follow_unres {
+                    found_unresolvable_glob = true;
+                }
+                if follow_truncated {
+                    found_truncated = true;
+                }
+            }
+            // 명시 별칭이 타입 이름공간 전용일 수 있어(타입 별칭·모듈 별칭 등)
+            // 값 이름공간 글로브 재수출을 가리지 않는다. 값 자유 정의가 같은
+            // 모듈에 있을 때만 아래 `continue` 로 글로브 확장을 멈추고, 그 외에는
+            // 글로브까지 병합한다(fail-closed, 과잉무효화 감수, #1125 BLK-1).
+        }
+        if m_has_any_free {
+            matched_any = true;
+            found_local_free = true;
+            if m_has_val_free {
+                found_val_free = true;
+                continue;
+            }
+        }
+        if m_uncertain_free {
+            matched_any = true;
+            found_local_free = true;
+            found_unresolvable_glob = true;
+        }
+        for (g_scope, g_path, g_vis) in &use_index.scoped_globs {
+            if *g_scope != m {
+                continue;
+            }
+            // 글로브 재수출(`pub use ...::*;`)의 `use` 아이템 자체도 누적 뷰어 전체에
+            // 보여야 한다. 비공개/제한 `use ...::*;` 는 가시성 상한 밖으로 이름을 재수출하지 않는다.
+            let g_access = vis_access_for_viewers(*g_vis, scopes, m, viewers_at_m);
+            if matches!(g_access, VisAccess::None) {
+                continue;
+            }
+            let next_uncertain = path_uncertain || matches!(g_access, VisAccess::Uncertain);
+            let (nm_opt, cap_truncated) =
+                resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope);
+            if let Some(nm) = nm_opt {
+                let next_viewers = mod_lca(scopes, viewers_at_m, m);
+                if visited_mods.insert((nm, next_viewers, next_uncertain)) {
+                    if visited_mods.len() > MAX_REEXPORT_VISIT_STATES {
+                        found_unresolvable_glob = true;
+                        found_truncated = true;
+                        queue.clear();
+                        break 'bfs;
+                    }
+                    queue.push_back((nm, next_viewers, next_uncertain));
+                }
+            } else {
+                found_unresolvable_glob = true;
+                if cap_truncated {
+                    found_truncated = true;
+                }
             }
         }
     }
-    out.push((ut, allow_suppress));
+
+    if matched_any {
+        let mask_sup = allow_suppress && !found_local_free && !found_unresolvable_glob;
+        for (bt, sup, bt_viewers) in branch_targets {
+            out.push((bt, sup && mask_sup, bt_viewers));
+        }
+    }
+
+    (
+        matched_any,
+        found_local_free,
+        found_val_free,
+        found_unresolvable_glob,
+        found_truncated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn follow_reexported_alias<'a>(
+    ut: &'a UseAliasTarget,
+    allow_suppress: bool,
+    viewer_lca: ViewerLca,
+    scopes: &RustBlockScopes,
+    use_index: &'a RustUseIndex,
+    defs: &[RustDef],
+    out: &mut Vec<ResolvedAliasHit<'a>>,
+    in_stack: &mut std::collections::BTreeSet<usize>,
+    done: &mut ReexportDoneSet,
+) -> (bool, bool) {
+    let ut_ptr = std::ptr::from_ref(ut) as usize;
+    let from_mod = scope_mod(scopes, ut.scope);
+    let next_viewers = mod_lca(scopes, viewer_lca, from_mod);
+    if in_stack.len() >= 256 || done.len() >= MAX_REEXPORT_VISIT_STATES {
+        // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀·방문 상태 상한이 없으면 수천 단 체인이나
+        // 병적 그래프에서 과도한 탐색이 일어날 수 있다. 상한 초과 시 중간 별칭 후보만
+        // 남기면 이름이 바뀐 실제 피호출 변경이 회전하지 않으므로(#1125 재검증 A NB-1,
+        // 2회차 NB-1), 절단 신호를 올려 호출자가 로컬 정의 전량을 후보로 남기는
+        // 과잉무효화로 떨어뜨리게 한다(fail-closed).
+        out.push((ut, false, next_viewers));
+        return (true, true);
+    }
+    if in_stack.contains(&ut_ptr) {
+        // 순환 재수출도 실제 대상을 알 수 없는 절단으로 취급해 과잉무효화로 떨어뜨린다(fail-closed, #1076 BLK-3).
+        out.push((ut, false, next_viewers));
+        return (true, true);
+    }
+    let key = (ut_ptr, allow_suppress, next_viewers);
+    if done.contains(&key) {
+        return (false, false);
+    }
+    in_stack.insert(ut_ptr);
+
+    let effective_roots = if ut.roots.last().map(String::as_str) == Some("self") {
+        &ut.roots[..ut.roots.len() - 1]
+    } else {
+        &ut.roots[..]
+    };
+    if effective_roots.len() >= 2 {
+        let (target_mod_opt, cap_truncated) = resolve_inline_mod_path(
+            scopes,
+            from_mod,
+            &effective_roots[..effective_roots.len() - 1],
+            use_index,
+            ut.scope,
+        );
+        if let Some(target_mod) = target_mod_opt {
+            let item_name = effective_roots[effective_roots.len() - 1].as_str();
+            let (matched, found_local_free, _, found_unres_glob, found_truncated) =
+                resolve_item_in_inline_mod(
+                    target_mod,
+                    next_viewers,
+                    item_name,
+                    allow_suppress,
+                    scopes,
+                    use_index,
+                    defs,
+                    out,
+                    in_stack,
+                    done,
+                );
+            if matched {
+                if found_local_free || found_unres_glob || found_truncated {
+                    out.push((ut, false, next_viewers));
+                }
+                in_stack.remove(&ut_ptr);
+                if !found_unres_glob {
+                    done.insert(key);
+                }
+                return (found_unres_glob, found_truncated);
+            }
+            out.push((ut, allow_suppress && !found_unres_glob, next_viewers));
+            in_stack.remove(&ut_ptr);
+            if !found_unres_glob {
+                done.insert(key);
+            }
+            return (found_unres_glob, found_truncated);
+        }
+        if cap_truncated {
+            // 모듈 별칭 체인 상한 절단: 실제 대상을 알 수 없어 과잉무효화로 떨어뜨린다.
+            out.push((ut, false, next_viewers));
+            in_stack.remove(&ut_ptr);
+            return (true, true);
+        }
+    }
+
+    out.push((ut, allow_suppress, next_viewers));
+    in_stack.remove(&ut_ptr);
+    done.insert(key);
+    (false, false)
+}
+
+fn targets_are_only_local_pure_types(
+    targets: &[ResolvedAliasHit<'_>],
+    scopes: &RustBlockScopes,
+    defs: &[RustDef],
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let is_known_local_mod = |s: &str| -> bool {
+        matches!(s, "Self" | "self" | "super" | "crate")
+            || scopes
+                .mod_block_name
+                .iter()
+                .any(|m| m.as_deref() == Some(s))
+    };
+    targets.iter().all(|(ut, _, _)| {
+        let rooted_locally = ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
+            || ut.roots.first().is_some_and(|r| is_known_local_mod(r));
+        let mut saw_def = false;
+        let all_pure_type = defs
+            .iter()
+            .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
+            .all(|d| {
+                saw_def = true;
+                matches!(d.kind, "trait" | "type" | "enum" | "union") || (d.kind == "struct" && d.has_body)
+            });
+        rooted_locally && saw_def && all_pure_type
+    })
+}
+
+/// 별칭이 값 이름공간을 확실히 바인딩하는지 판정한다(#1125 BLK-1, BLK-1a).
+/// 증명되지 않은 별칭은 타입 전용(타입 별칭·중괄호 구조체·모듈)이거나 모호한 것으로 보고
+/// 호출자가 글로브·바깥 스코프 탐색을 계속한다(fail-closed, 과잉무효화 감수).
+/// 증명은 두 경우뿐이다: (1) 경로 앞부분이 로컬 인라인 모듈로 해소되고 그 모듈에
+/// 경로상 누적 뷰어 전체(`viewers` 및 `ut.scope`)에서 확실히 보이는 값 자유 정의
+/// (`fn`/`const`/`static`/튜플·단위 구조체)가 있는 경우,
+/// (2) 로컬로 해소되지 않는 알려진 표준 라이브러리 자유 함수 경로(허용목록).
+/// 로컬로 해소된 경로는 허용목록으로 폴스루하지 않는다(로컬 `std` 모듈 오인 방지).
+fn alias_definitely_binds_value(
+    ut: &UseAliasTarget,
+    viewer_lca: ViewerLca,
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    defs: &[RustDef],
+) -> bool {
+    if ut.roots.last().map(String::as_str) == Some("self") || ut.roots.len() < 2 {
+        return false;
+    }
+    if let (Some(target_mod), _) = resolve_inline_mod_path(
+        scopes,
+        scope_mod(scopes, ut.scope),
+        &ut.roots[..ut.roots.len() - 1],
+        use_index,
+        ut.scope,
+    ) {
+        let all_viewers = mod_lca(scopes, viewer_lca, scope_mod(scopes, ut.scope));
+        return defs.iter().any(|d| {
+            d.owner_types.is_empty()
+                && d.owner_traits.is_empty()
+                && d.name == ut.target
+                && scopes.enclosing_block[d.start] == target_mod
+                && d.val_vis.is_some_and(|val_vis| {
+                    vis_access_for_viewers(val_vis, scopes, target_mod, all_viewers)
+                        == VisAccess::Definite
+                })
+        });
+    }
+    let first = ut.roots[0].as_str();
+    let shadowed_locally = scopes.mod_block_name.iter().enumerate().any(|(open_i, name)| {
+        name.as_deref() == Some(first) && scopes.enclosing_mod[open_i] == usize::MAX
+    }) || use_index.aliases.contains_key(first);
+    if shadowed_locally {
+        return false;
+    }
+    is_known_external_value_path(&ut.roots)
+}
+
+/// 표준 라이브러리 자유 함수로 알려진 경로인지 판정한다. 목록에 없는 외부 경로는
+/// 타입·모듈 별칭일 가능성을 배제할 수 없어 값 바인딩으로 확정하지 않는다.
+fn is_known_external_value_path(eff: &[String]) -> bool {
+    let path: Vec<&str> = eff.iter().map(String::as_str).collect();
+    matches!(
+        path.as_slice(),
+        ["std" | "core", "mem", "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            | "drop" | "forget" | "replace" | "swap" | "take" | "transmute"
+            | "transmute_copy" | "needs_drop" | "discriminant" | "zeroed"]
+            | ["std" | "core", "ptr", "read" | "read_unaligned" | "read_volatile"
+                | "write" | "write_unaligned" | "write_volatile" | "copy"
+                | "copy_nonoverlapping" | "null" | "null_mut" | "eq"
+                | "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "drop_in_place"]
+            | ["std" | "core", "hint", "black_box" | "spin_loop" | "unreachable_unchecked"]
+            | ["std" | "core", "cmp", "min" | "max" | "min_by" | "max_by" | "min_by_key"
+                | "max_by_key"]
+            | ["std" | "core", "iter", "empty" | "once" | "repeat" | "repeat_with"
+                | "from_fn" | "successors" | "zip"]
+            | ["std" | "core", "str", "from_utf8" | "from_utf8_unchecked"]
+            | ["std" | "core", "char", "from_digit" | "from_u32" | "decode_utf16"]
+            | ["std" | "core", "any", "type_name" | "type_name_of_val"]
+            | ["std" | "core", "future", "ready" | "pending" | "poll_fn"]
+            | ["std" | "core", "sync", "atomic", "fence" | "compiler_fence"]
+            | ["std", "thread", "sleep" | "spawn" | "current" | "available_parallelism"
+                | "panicking" | "park" | "park_timeout" | "yield_now" | "scope"]
+            | ["std", "process", "exit" | "abort" | "id"]
+            | ["std", "env", "args" | "args_os" | "var" | "vars" | "var_os" | "vars_os"
+                | "current_dir" | "current_exe" | "temp_dir"]
+            | ["std", "fs", "read" | "read_to_string" | "write" | "copy" | "rename"
+                | "remove_file" | "remove_dir" | "remove_dir_all" | "create_dir"
+                | "create_dir_all" | "canonicalize" | "metadata" | "symlink_metadata"
+                | "read_link" | "read_dir" | "set_permissions" | "hard_link"]
+            | ["std", "io", "stdin" | "stdout" | "stderr" | "copy" | "empty" | "repeat"
+                | "sink"]
+            | ["std", "panic", "catch_unwind" | "resume_unwind" | "panic_any" | "set_hook"
+                | "take_hook" | "update_hook"]
+    )
 }
 
 /// 참조 토큰 `idx` 에서 식별자 `ident` 에 실제로 적용되는 `(UseAliasTarget, 외부 별칭의 로컬 fn 억제 허용 여부)` 목록을 구한다.
+/// 동일 모듈 내 가장 안쪽 블록부터 바깥쪽으로 한 홉씩 올라가며, 각 스코프에서는 명시 항목(`use` 별칭·자유 정의)을
+/// 글로브(`use ...::*;`)보다 우선하고, 안쪽 스코프의 글로브는 바깥 스코프의 명시 별칭·자유 `fn` 보다 우선한다(#1076 BLK-1).
 fn collect_active_use_targets<'a>(
     ident: &str,
     idx: usize,
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-) -> Vec<(&'a UseAliasTarget, bool)> {
-    if let Some(targets) = use_index.aliases.get(ident) {
-        let mut min_hop: Option<usize> = None;
-        for ut in targets {
-            if let Some(h) = lexical_hop_in_same_mod(scopes, ut.scope, idx) {
-                min_hop = Some(min_hop.map_or(h, |cur| cur.min(h)));
-            }
-        }
-        if let Some(best) = min_hop {
-            let has_coexisting_or_inner = defs.iter().any(|d| {
-                d.owner_types.is_empty()
-                    && d.owner_traits.is_empty()
-                    && d.name == ident
-                    && lexical_hop_in_same_mod(scopes, scopes.enclosing_block[d.start], idx)
-                        .is_some_and(|dh| dh <= best)
-            });
-            let mut out = Vec::new();
-            for ut in targets {
-                if lexical_hop_in_same_mod(scopes, ut.scope, idx) == Some(best) {
-                    follow_reexported_alias(
-                        ut,
-                        !has_coexisting_or_inner,
-                        scopes,
-                        use_index,
-                        defs,
-                        &mut out,
-                        0,
-                    );
-                }
-            }
-            return out;
-        }
-    }
+) -> (Vec<(&'a UseAliasTarget, bool)>, bool) {
+    let mut out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
+    // 상한/순환 절단이 한 번이라도 일어나면 실제 피호출 이름을 알 수 없으므로
+    // 호출자가 로컬 정의 전량을 후보로 남긴다(과잉무효화, #1125 재검증 A NB-1).
+    let mut truncated = false;
+    let mut in_stack: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut outer_allow_suppress = true;
+    let mut cur_scope = scopes.enclosing_block[idx];
 
-    let has_same_mod_free = defs.iter().any(|d| {
-        d.owner_types.is_empty()
-            && d.owner_traits.is_empty()
-            && d.name == ident
-            && lexical_hop_in_same_mod(scopes, scopes.enclosing_block[d.start], idx).is_some()
-    });
-    if has_same_mod_free {
-        return Vec::new();
-    }
-
-    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut visited: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    visited.insert(scopes.enclosing_mod[idx]);
-    for (g_scope, g_path) in &use_index.scoped_globs {
-        if lexical_hop_in_same_mod(scopes, *g_scope, idx).is_some() {
-            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path) {
-                if visited.insert(tm) {
-                    queue.push_back(tm);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    while let Some(m) = queue.pop_front() {
-        let mod_has_free = defs.iter().any(|d| {
+    loop {
+        let caller_mod = scope_mod(scopes, cur_scope);
+        let caller_viewers: ViewerLca = caller_mod;
+        let scope_any_free = defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
                 && d.name == ident
-                && scopes.enclosing_block[d.start] == m
+                && scopes.enclosing_block[d.start] == cur_scope
         });
-        let mod_aliases: Vec<&'a UseAliasTarget> = use_index
+        let scope_val_free = defs.iter().any(|d| {
+            d.owner_types.is_empty()
+                && d.owner_traits.is_empty()
+                && d.name == ident
+                && scopes.enclosing_block[d.start] == cur_scope
+                && matches!(d.kind, "fn" | "const" | "static")
+        });
+        let direct_aliases: Vec<&'a UseAliasTarget> = use_index
             .aliases
             .get(ident)
-            .map(|v| v.iter().filter(|ut| ut.scope == m).collect())
+            .map(|v| v.iter().filter(|ut| ut.scope == cur_scope).collect())
             .unwrap_or_default();
-        if !mod_aliases.is_empty() {
-            for ut in mod_aliases {
-                follow_reexported_alias(ut, !mod_has_free, scopes, use_index, defs, &mut out, 0);
+
+        if !direct_aliases.is_empty() {
+            let allow_sup = outer_allow_suppress && !scope_any_free;
+            let mut scope_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+            let mut sub_done: ReexportDoneSet = std::collections::BTreeSet::new();
+            // `pub(in ...)` 불확실 가시성·해석 불가 글로브 경유 신호(`follow_unres`)를
+            // 버리면 명시 `use` 별칭이 실제로 확실한 값 바인딩인 것처럼 단락되어 바깥
+            // 스코프 후보를 잃는다(글로브 분기와 동일한 fail-closed 처리, #1125 blk1 재검증 BLK-1).
+            let mut direct_unres = false;
+            for ut in direct_aliases {
+                let (follow_unres, follow_truncated) = follow_reexported_alias(
+                    ut,
+                    allow_sup,
+                    caller_viewers,
+                    scopes,
+                    use_index,
+                    defs,
+                    &mut scope_targets,
+                    &mut in_stack,
+                    &mut sub_done,
+                );
+                if follow_unres {
+                    direct_unres = true;
+                }
+                if follow_truncated {
+                    truncated = true;
+                }
             }
-            continue;
+            if direct_unres
+                || (!scope_val_free
+                    && !scope_targets.is_empty()
+                    && (targets_are_only_local_pure_types(&scope_targets, scopes, defs)
+                        || scope_targets.iter().all(|(ut, _, ut_viewers)| {
+                            !alias_definitely_binds_value(
+                                ut,
+                                *ut_viewers,
+                                scopes,
+                                use_index,
+                                defs,
+                            )
+                        })))
+            {
+                for (bt, _, _) in scope_targets {
+                    out.push((bt, false));
+                }
+                outer_allow_suppress = false;
+            } else {
+                out.extend(scope_targets.into_iter().map(|(bt, sup, _)| (bt, sup)));
+                return (out, truncated);
+            }
+        } else if scope_val_free {
+            return (out, truncated);
+        } else if scope_any_free {
+            outer_allow_suppress = false;
         }
-        if mod_has_free {
-            continue;
-        }
-        for (g_scope, g_path) in &use_index.scoped_globs {
-            if *g_scope == m {
-                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path) {
-                    if visited.insert(nm) {
-                        queue.push_back(nm);
-                    }
+
+        let mut glob_matched = false;
+        let mut glob_local_free = false;
+        let mut glob_val_free = false;
+        let mut glob_unresolvable = false;
+        let mut glob_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+        let mut glob_done: ReexportDoneSet = std::collections::BTreeSet::new();
+        for (g_scope, g_path, _) in &use_index.scoped_globs {
+            if *g_scope != cur_scope {
+                continue;
+            }
+            let (tm_opt, cap_truncated) = resolve_inline_mod_path(
+                scopes,
+                scope_mod(scopes, *g_scope),
+                g_path,
+                use_index,
+                *g_scope,
+            );
+            if let Some(tm) = tm_opt {
+                let (m_hit, m_free, m_val_free, m_unres, m_truncated) = resolve_item_in_inline_mod(
+                    tm,
+                    caller_viewers,
+                    ident,
+                    outer_allow_suppress,
+                    scopes,
+                    use_index,
+                    defs,
+                    &mut glob_targets,
+                    &mut in_stack,
+                    &mut glob_done,
+                );
+                if m_hit {
+                    glob_matched = true;
+                }
+                if m_free {
+                    glob_local_free = true;
+                }
+                if m_val_free {
+                    glob_val_free = true;
+                }
+                if m_unres {
+                    glob_unresolvable = true;
+                }
+                if m_truncated {
+                    truncated = true;
+                }
+            } else {
+                glob_unresolvable = true;
+                if cap_truncated {
+                    truncated = true;
                 }
             }
         }
+        if glob_matched {
+            let mask_sup = outer_allow_suppress && !glob_local_free && !glob_unresolvable;
+            let resolved_glob_targets: Vec<ResolvedAliasHit<'a>> = glob_targets
+                .into_iter()
+                .map(|(bt, sup, vw)| (bt, sup && mask_sup, vw))
+                .collect();
+            // 값 바인딩이 증명되지 않은 글로브 매칭(타입 전용 등)은 해석 불가 글로브가
+            // 공존해도 바깥 스코프 탐색을 계속한다(#1125 재검증 B BLK-1). 해석 불가
+            // 글로브가 실제로 값 이름을 들여오는 경우에도 바깥 후보를 함께 남기는
+            // 과잉무효화로 끝날 뿐, 실제 피호출을 놓치는 과소무효화는 생기지 않는다.
+            if !glob_val_free
+                && (glob_unresolvable
+                    || targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
+                    || resolved_glob_targets
+                        .iter()
+                        .all(|(ut, _, ut_viewers)| {
+                            !alias_definitely_binds_value(
+                                ut,
+                                *ut_viewers,
+                                scopes,
+                                use_index,
+                                defs,
+                            )
+                        }))
+            {
+                for (bt, _, _) in resolved_glob_targets {
+                    out.push((bt, false));
+                }
+                outer_allow_suppress = false;
+            } else {
+                out.extend(
+                    resolved_glob_targets
+                        .into_iter()
+                        .map(|(bt, sup, _)| (bt, sup)),
+                );
+                return (out, truncated);
+            }
+        }
+        if glob_unresolvable {
+            outer_allow_suppress = false;
+        }
+
+        if cur_scope == usize::MAX || scopes.mod_block_name[cur_scope].is_some() {
+            break;
+        }
+        cur_scope = scopes.enclosing_block[cur_scope];
     }
-    out
+
+    (out, truncated)
 }
 
 /// 패턴 구간 `toks[pat_start..pat_end]` 에서 새로 도입되는 지역 변수 바인딩 이름과 그 선언 토큰
@@ -6380,13 +7397,14 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
                 if !prev_is_dot && !prev_is_colons {
-                    for (ut, allow_suppress) in collect_active_use_targets(
+                    let (active_targets, truncated) = collect_active_use_targets(
                         t.text,
                         idx,
                         &enclosing_block,
                         &use_index,
                         &defs,
-                    ) {
+                    );
+                    for (ut, allow_suppress) in active_targets {
                         let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
                             || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                             || defs.iter().any(|d| d.name == ut.target);
@@ -6396,6 +7414,17 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                             }
                         } else if allow_suppress {
                             has_external_use_alias = true;
+                        }
+                    }
+                    if truncated {
+                        // 상한/순환 절단으로 실제 피호출 이름을 알 수 없으면 이름이
+                        // 바뀐 실제 대상 변경을 놓치지 않도록 로컬 정의 전량을
+                        // 후보로 남긴다(과잉무효화 fail-closed, #1125 재검증 A NB-1).
+                        has_external_use_alias = false;
+                        for d in &defs {
+                            if !candidate_names.contains(&d.name.as_str()) {
+                                candidate_names.push(d.name.as_str());
+                            }
                         }
                     }
                     if !has_external_use_alias && !candidate_names.contains(&t.text) {
