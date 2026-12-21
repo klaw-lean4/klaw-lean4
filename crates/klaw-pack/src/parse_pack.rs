@@ -1103,15 +1103,24 @@ pub struct ParsePackStore {
     /// 버전 규격 디렉터리 이름에서 도출한 기대 의미 버전(토큰). 임의 이름이면 `None`.
     expected_semantic_ver: Option<String>,
     idx_cache: Mutex<HashMap<u8, BucketIndex>>,
-    /// 버전 규격 디렉터리에서 `idx_cache` 엔트리가 결박된 검증 완료 버킷 `file_sha256`(#1104).
+    /// 버전 규격 디렉터리에서 `idx_cache` 엔트리가 결박된, 실제 파일 바이트 전체 SHA-256 검증을
+    /// 통과한 버킷 `file_sha256`(#1104). 오직 검증된 경로만 기록한다: `open_attested_v3_bucket` 은
+    /// 해시 일치 확인 후, `write_bucket_file` 은 방금 계산·기록한 파일 해시로, `put_bucket` 은
+    /// 매니페스트 해시와 실제 바이트 일치(`committed`)를 확인한 뒤 pending-empty 일 때만 기록한다.
+    /// `load_index_strict`·`load_index`·`contains_live_bounded` 같은 구조·경계 확인 경로는 절대
+    /// 기록하지 않는다(미검증 인덱스를 기대 해시 아래 결박하면 stale/dead 레코드가 attested `get`
+    /// 에서 반환되는 과소무효화가 생긴다).
     /// 매니페스트의 기대 해시가 바뀌거나 검증이 실패하면 함께 무효화되어 옛 인덱스를 절대 재사용하지 않는다.
     idx_sha_cache: Mutex<HashMap<u8, String>>,
     /// 이미 파일 전체 SHA-256 과 매니페스트 일치가 확인된 버킷의 `(파일 길이, mtime_ns, file_sha256, 해제 검증된 키 집합)`.
     /// 동일 프로세스 안의 반복 `put_batch` 에서만 쓰며, 적중 시에도 `put_bucket` 이 실제 파일 바이트 SHA-256 을
     /// 다시 계산해 대조한 뒤에만 압축 해제를 건너뛴다(#1061).
-    /// 조회(`get`/`load_index_strict`/`contains_live_bounded`/`compact_bucket`) 경로는 Windows 비-Unix 메타 공백이나
-    /// Linux coarse clock 동일 틱 제자리 덮어쓰기+`set_modified` 지문 충돌에 절대 의존하지 않고 항상 열린 파일/바이트
-    /// SHA-256 을 직접 검증한다(#1104, 과소무효화 0 > 재개 가능성 > 속도).
+    /// 파일 바이트 SHA-256 을 직접 검증하는 경로는 `get`(버전 규격은 `open_attested_v3_bucket`),
+    /// `put_bucket`(committed 판정·검증 캐시 재대조), 버전 규격 `compact_bucket` 뿐이다. 이들은 Windows 비-Unix
+    /// 메타 공백이나 Linux coarse clock 동일 틱 제자리 덮어쓰기+`set_modified` 지문 충돌에 의존하지 않는다.
+    /// 반면 `load_index_strict`·`load_index`·`contains_live_bounded` 는 버킷 전체 해시 없이 구조·경계만
+    /// 확인하며(버전 규격에서도 `idx_cache`/`idx_sha_cache` 를 채우지 않는다) attestation 을 보장하지 않는다
+    /// (#1104, 과소무효화 0 > 재개 가능성 > 속도).
     verified_cache: Mutex<HashMap<u8, (u64, u128, String, HashSet<String>)>>,
     /// 유효한 `_manifest.json` 의 원시 바이트(`fs::read`) → 파싱 결과 캐시(#1104).
     /// 메타데이터 지문(`stat`)에 의존하지 않고 매번 읽은 원시 바이트가 완전히 같을 때만 `serde_json` 재파싱을 생략한다.
@@ -1503,6 +1512,11 @@ impl ParsePackStore {
         // `file_sha256` 으로 등재된 KPK3 버킷일 때만 인덱스를 읽는다(#1104).
         // 주의: `contains_live_bounded` 의 O(1) 경계 검사 계약을 보존하기 위해 여기서는 버킷 전체 바이트
         // SHA-256 을 해시하지 않으며, 실제 바이트 해시 증명은 `get` 과 `compact_bucket` 에서 강제한다.
+        // 그러므로 이 경로에서 읽은 미검증 인덱스를 `idx_cache`/`idx_sha_cache` 에 기대 해시로 결박하면
+        // 해시 불일치 기간 중 stale/dead 레코드 인덱스가 이후 attested `get`/`put_bucket` 에 재사용된다.
+        // 여기서는 버전 규격 디렉터리의 캐시를 절대 채우지 않고(구조 확인용 footer 재읽기 O(index) 허용),
+        // 캐시 결박은 버킷 바이트를 실제 검증한 경로(`open_attested_v3_bucket`, `write_bucket_file`,
+        // committed `put_bucket` pending-empty)만 수행한다.
         let versioned_expected_sha = if self.expected_semantic_ver.is_some() {
             Some(self.expected_versioned_bucket_sha(bucket)?)
         } else {
@@ -1546,17 +1560,8 @@ impl ParsePackStore {
                     }
                 };
                 match read_v3_index_from_file(&mut f, file_len) {
-                    Ok(ix) => {
-                        if let Some(exp_sha) = versioned_expected_sha {
-                            if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
-                                (self.idx_cache.lock(), self.idx_sha_cache.lock())
-                            {
-                                idx_guard.insert(bucket, ix.clone());
-                                sha_guard.insert(bucket, exp_sha);
-                            }
-                        }
-                        Some(ix)
-                    }
+                    // 미검증 인덱스이므로 버전 규격(versioned_expected_sha=Some)에서도 캐시에 결박하지 않는다.
+                    Ok(ix) => Some(ix),
                     Err(e) => {
                         self.quarantine_corrupt_bucket(bucket, &format!("단일 파일 footer/헤더 손상: {e}"));
                         None
@@ -1573,7 +1578,8 @@ impl ParsePackStore {
     /// O(1) 구조·경계 확인용 버킷 인덱스를 조회한다.
     /// 버전 규격 디렉터리에서는 매니페스트 유효성·버킷 등재·정준 64자 소문자 `file_sha256` 형식과
     /// 기대 해시 변경 여부(`idx_sha_cache`)까지는 매번 확인하지만, 버킷 파일 전체 바이트 SHA-256 은
-    /// 검증하지 않는다. 따라서 이 인덱스의 live 키가 실제 증명(attested)되었다는 보장은 없으며,
+    /// 검증하지 않는다. 이 경로는 미검증 인덱스를 `idx_cache`/`idx_sha_cache` 에 결박하지 않으므로
+    /// 기대 해시가 같은 캐시 항목은 오직 실제 바이트를 검증한 경로만 기록한다. 따라서 이 인덱스의 live 키가 실제 증명(attested)되었다는 보장은 없으며,
     /// 레코드 사용과 자가치유 판정은 반드시 해시 증명을 강제하는 `get` 을 거쳐야 한다(#1104).
     pub fn load_index(&self, bucket: u8) -> BucketIndex {
         if self.expected_semantic_ver.is_some() {
@@ -3823,13 +3829,96 @@ mod tests {
         assert_eq!(sfl.get(&kl2).as_deref(), Some(br#"{"v":"kpk3_fresh"}"#.as_slice()));
         assert!(!dir_forged_leg.join("b5b.idx").exists(), "stray legacy .idx must be removed after KPK3 write");
 
-        // (6) 실측 비용 프로브(NB-2): 원시 바이트 매니페스트 캐시 + 64KiB 무할당 스트리밍 해시 + 단일 핸들 get 평균 비용 측정.
-        let t0 = std::time::Instant::now();
-        for _ in 0..2000 {
-            assert_eq!(store_b.get(&k_same).as_deref(), Some(payload_b.as_slice()));
-        }
-        let us_per_get = t0.elapsed().as_secs_f64() * 1e6 / 2000.0;
-        eprintln!("[bench-1106] zero-trust versioned warm get (2000 iters): {us_per_get:.2} us/get");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1104_blk1_unverified_index_never_binds_attested_hash() {
+        let base = mk_tmp("issue1104_blk1_cache_bind");
+        let mkkey = |pfx: &str, ch: char| format!("{pfx}{}", ch.to_string().repeat(62));
+
+        // (1) 같은 버전 디렉터리에서 k: OLD -> NEW 로 갱신해 v2 버킷을 매니페스트가 증명하게 한다.
+        let dir = base.join("parse_ctx_v_1212121212121212");
+        let k = mkkey("4e", '1');
+        let k_foreign = mkkey("4e", '2');
+        let payload_old = br#"{"id":"OLD_DEAD"}"#.to_vec();
+        let payload_new = br#"{"id":"NEW_ATTESTED"}"#.to_vec();
+
+        let writer = ParsePackStore::new(dir.clone());
+        writer.put_batch(&[(k.clone(), payload_old.clone())]).unwrap();
+        let bucket_path = dir.join(bucket_filename(0x4e));
+        let v1_bytes = fs::read(&bucket_path).unwrap();
+        writer.put_batch(&[(k.clone(), payload_new.clone())]).unwrap();
+        let attested_v2_bytes = fs::read(&bucket_path).unwrap();
+        assert_ne!(v1_bytes, attested_v2_bytes, "fixture: v1/v2 bucket bytes must differ");
+        assert_eq!(
+            writer.get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "positive control: attested v2 get returns NEW"
+        );
+
+        // 같은 버킷(0x4e)의 외국 키만 든 별도 버전 디렉터리 버킷 바이트.
+        let dir_foreign = base.join("parse_ctx_v_3434343434343434");
+        let payload_foreign = br#"{"id":"FOREIGN_KEY"}"#.to_vec();
+        ParsePackStore::new(dir_foreign.clone())
+            .put_batch(&[(k_foreign.clone(), payload_foreign)])
+            .unwrap();
+        let foreign_bytes = fs::read(dir_foreign.join(bucket_filename(0x4e))).unwrap();
+
+        // (2) 해시 불일치 기간 창: 신선 리더 스토어에서 버킷 파일을 v1 바이트로 되돌린 뒤
+        //     구조·경계 경로(contains_live_bounded/load_index)를 호출한다.
+        //     수정 전에는 이 호출이 미검증 v1 인덱스를 v2 매니페스트 해시 아래 결박했다.
+        fs::write(&bucket_path, &v1_bytes).unwrap();
+        let reader = ParsePackStore::new(dir.clone());
+        assert!(
+            reader.contains_live_bounded(&k),
+            "structural boundary check is true on the mismatched v1 bucket"
+        );
+        let mismatched_idx = reader.load_index(0x4e);
+        assert!(
+            mismatched_idx.live.contains_key(&k),
+            "mismatch-window load_index exposes the unverified v1 index"
+        );
+        assert!(
+            !reader.idx_sha_cache.lock().unwrap().contains_key(&0x4e),
+            "INV: unverified index must never be bound under the manifest expected file_sha256"
+        );
+
+        // (3) 증명된 v2 바이트를 정확히 복원 -> attested get 은 반드시 NEW 를 서빙하고 OLD 를 내면 안 된다.
+        fs::write(&bucket_path, &attested_v2_bytes).unwrap();
+        assert_eq!(
+            reader.get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "attested get after mismatch-window load_index must serve NEW, never stale/dead OLD"
+        );
+
+        // (4) 음성 대조(INV-10): 같은 버킷의 외국 키만 든 버킷 바이트로 불일치 기간 창을 연 뒤
+        //     attested v2 를 복원하면 외국 키는 반드시 미스여야 한다(외국 인덱스 결박 금지).
+        fs::write(&bucket_path, &foreign_bytes).unwrap();
+        let reader2 = ParsePackStore::new(dir.clone());
+        assert!(
+            reader2.contains_live_bounded(&k_foreign),
+            "structural boundary check sees foreign key during mismatch window"
+        );
+        assert!(
+            reader2.load_index(0x4e).live.contains_key(&k_foreign),
+            "mismatch-window load_index exposes foreign key"
+        );
+        assert!(
+            !reader2.idx_sha_cache.lock().unwrap().contains_key(&0x4e),
+            "INV: foreign unverified index must not be bound under the attested hash"
+        );
+
+        fs::write(&bucket_path, &attested_v2_bytes).unwrap();
+        assert!(
+            reader2.get(&k_foreign).is_none(),
+            "negative control: foreign-key get must miss on attested v2 bucket"
+        );
+        assert_eq!(
+            reader2.get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "positive control: attested v2 key still hits after foreign-key window"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
