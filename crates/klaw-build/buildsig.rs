@@ -2025,105 +2025,314 @@ fn scope_mod(scopes: &RustBlockScopes, scope: usize) -> usize {
     }
 }
 
-fn resolve_inline_mod_path(
+fn def_binds_value_ns(d: &RustDef) -> bool {
+    matches!(d.kind, "fn" | "const" | "static") || (d.kind == "struct" && !d.has_body)
+}
+
+fn scope_has_child_inline_mod(scopes: &RustBlockScopes, s: usize, name: &str) -> bool {
+    scopes
+        .mod_block_name
+        .iter()
+        .enumerate()
+        .any(|(open_i, mname)| {
+            mname.as_deref() == Some(name) && scopes.enclosing_block[open_i] == s
+        })
+}
+
+fn terminal_alias_definitely_binds_val(
+    ut: &UseAliasTarget,
     scopes: &RustBlockScopes,
-    from_mod: usize,
-    segs: &[String],
     use_index: &RustUseIndex,
+    defs: &[RustDef],
+) -> bool {
+    if ut.roots.last().map(String::as_str) == Some("self") {
+        return false;
+    }
+    let eff: &[String] = &ut.roots[..];
+    if eff.is_empty() {
+        return false;
+    }
+    let is_known_local_mod = |s: &str| -> bool {
+        matches!(s, "Self" | "self" | "super" | "crate")
+            || scopes
+                .mod_block_name
+                .iter()
+                .any(|m| m.as_deref() == Some(s))
+    };
+    // 다단 경로는 앞 구간이 실제로 로컬 인라인 모듈(또는 그 별칭)로 해석될 때만 로컬 루트로 본다.
+    // 중간 구간 이름이 우연히 로컬 `mod` 이름과 겹친다는 이유로 외부 경로(`std::ffi::c_int` 등)를
+    // 로컬로 오인하면, 스코프 무관 전역 `defs` 매칭이 무관한 동명 `fn`을 집어 값 바인딩으로
+    // 오판해 과소무효화가 된다(#1087 ADV-B1).
+    let rooted_locally = if eff.len() >= 2 {
+        resolve_inline_mod_path(scopes, use_index, ut.scope, &eff[..eff.len() - 1]).is_some()
+    } else {
+        ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
+            || eff.first().is_some_and(|r| is_known_local_mod(r))
+    };
+    if rooted_locally {
+        if scopes
+            .mod_block_name
+            .iter()
+            .any(|m| m.as_deref() == Some(ut.target.as_str()))
+        {
+            return false;
+        }
+        let mut saw_def = false;
+        let all_val = defs
+            .iter()
+            .filter(|d| {
+                d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target
+            })
+            .all(|d| {
+                saw_def = true;
+                def_binds_value_ns(d)
+            });
+        if saw_def {
+            return all_val;
+        }
+    }
+    // 로컬 정의로 값 이름공간 바인딩을 증명하지 못한 경로는 원칙적으로 모호하다.
+    // 소문자 외부 대상도 타입 별칭(`std::ffi::c_int`, `core::ffi::c_void`)이나
+    // 모듈(`std::os::fd`)일 수 있고, 외부 크레이트·타 파일 정의 역시 이 파일만으로는
+    // 구분할 수 없다. 이를 값 바인딩으로 확정하면 글로브·바깥 값 후보 탐색이 단락돼
+    // 실제 피호출 변경이 서명을 회전시키지 못하는 과소무효화가 된다(#1090 리뷰 A BLK-1).
+    // 따라서 알려진 값 경로(표준 라이브러리 자유 함수)의 명시 허용목록에 있는 경우에만
+    // 값 바인딩을 확정하고, 그 외는 fail-closed 폴스루(`false`)로 과잉 무효화를 감수한다.
+    // 개별 타입/모듈 허용목록 확장은 예시만 막을 뿐 근본 해소가 아니므로 하지 않는다.
+    is_known_external_value_path(eff)
+}
+
+/// 표준 라이브러리에서 값 이름공간(자유 함수) 바인딩임이 알려진 경로인지 판정한다.
+/// 목록에 없는 외부 경로는 타입·모듈·매크로 별칭일 가능성을 배제할 수 없어
+/// 값 바인딩으로 확정하지 않는다(fail-closed, 과잉 무효화 방향).
+fn is_known_external_value_path(eff: &[String]) -> bool {
+    let path: Vec<&str> = eff.iter().map(String::as_str).collect();
+    matches!(
+        path.as_slice(),
+        ["std" | "core", "mem", "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            | "drop" | "forget" | "replace" | "swap" | "take" | "transmute"
+            | "transmute_copy" | "needs_drop" | "discriminant" | "zeroed"]
+            | ["std" | "core", "ptr", "read" | "read_unaligned" | "read_volatile"
+                | "write" | "write_unaligned" | "write_volatile" | "copy"
+                | "copy_nonoverlapping" | "null" | "null_mut" | "eq"
+                | "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "drop_in_place"
+                | "replace"]
+            | ["std" | "core", "hint", "black_box" | "spin_loop" | "unreachable_unchecked"]
+            | ["std" | "core", "cmp", "min" | "max" | "min_by" | "max_by" | "min_by_key"
+                | "max_by_key"]
+            | ["std" | "core", "iter", "empty" | "once" | "repeat" | "repeat_with"
+                | "from_fn" | "successors" | "zip"]
+            | ["std" | "core", "str", "from_utf8" | "from_utf8_unchecked"]
+            | ["std" | "core", "char", "from_digit" | "from_u32" | "decode_utf16"]
+            | ["std" | "core", "any", "type_name" | "type_name_of_val"]
+            | ["std" | "core", "future", "ready" | "pending" | "poll_fn"]
+            | ["std" | "core", "sync", "atomic", "fence" | "compiler_fence"]
+            | ["std", "thread", "sleep" | "spawn" | "current" | "available_parallelism"
+                | "panicking" | "park" | "park_timeout" | "yield_now" | "scope"]
+            | ["std", "process", "exit" | "abort" | "id"]
+            | ["std", "env", "args" | "args_os" | "var" | "vars" | "var_os" | "vars_os"
+                | "current_dir" | "current_exe" | "temp_dir"]
+            | ["std", "fs", "read" | "read_to_string" | "write" | "copy" | "rename"
+                | "remove_file" | "remove_dir" | "remove_dir_all" | "create_dir"
+                | "create_dir_all" | "canonicalize" | "metadata" | "symlink_metadata"
+                | "read_link" | "read_dir" | "set_permissions" | "hard_link"]
+            | ["std", "io", "stdin" | "stdout" | "stderr" | "copy" | "empty" | "repeat"
+                | "sink"]
+            | ["std", "panic", "catch_unwind" | "resume_unwind" | "panic_any" | "set_hook"
+                | "take_hook" | "update_hook"]
+    )
+}
+
+fn resolve_child_mod_in_scope(
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    start_scope: usize,
+    seg: &str,
+    active_alias_ptrs: &mut std::collections::BTreeSet<usize>,
+    active_mod_lookups: &mut std::collections::BTreeSet<(usize, String)>,
 ) -> Option<usize> {
-    let mut visited_aliases: std::collections::BTreeSet<(usize, String)> =
-        std::collections::BTreeSet::new();
-    resolve_inline_mod_path_inner(scopes, from_mod, segs, use_index, &mut visited_aliases)
+    let guard_key = (start_scope, seg.to_string());
+    if !active_mod_lookups.insert(guard_key.clone()) {
+        return None;
+    }
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut visited_scopes: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    visited_scopes.insert(start_scope);
+    queue.push_back(start_scope);
+
+    let mut found = None;
+    while let Some(cur) = queue.pop_front() {
+        if let Some(child) = scopes
+            .mod_block_name
+            .iter()
+            .enumerate()
+            .find(|&(open_i, name)| {
+                name.as_deref() == Some(seg) && scopes.enclosing_block[open_i] == cur
+            })
+            .map(|(open_i, _)| open_i)
+        {
+            found = Some(child);
+            break;
+        }
+        if let Some(cands) = use_index.aliases.get(seg) {
+            for ut in cands.iter().filter(|cand| cand.scope == cur) {
+                let ut_ptr = std::ptr::from_ref(ut) as usize;
+                let mut end = ut.roots.len();
+                while end > 0 && ut.roots[end - 1] == "self" {
+                    end -= 1;
+                }
+                let eff = &ut.roots[..end];
+                // `use self as me;` 처럼 말미 `self` 제거 뒤 경로가 비는 별칭도 현재 스코프 모듈을
+                // 가리키므로 버리지 않는다(`eff == []` → `scope_mod(ut.scope)` 해소, #1087 ADV-A1~A3).
+                if !ut.roots.is_empty() && active_alias_ptrs.insert(ut_ptr) {
+                    let res = resolve_inline_mod_path_inner(
+                        scopes,
+                        use_index,
+                        ut.scope,
+                        eff,
+                        active_alias_ptrs,
+                        active_mod_lookups,
+                    );
+                    active_alias_ptrs.remove(&ut_ptr);
+                    if res.is_some() {
+                        found = res;
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        for (g_scope, g_path) in &use_index.scoped_globs {
+            if *g_scope == cur {
+                if let Some(gm) = resolve_inline_mod_path_inner(
+                    scopes,
+                    use_index,
+                    *g_scope,
+                    g_path,
+                    active_alias_ptrs,
+                    active_mod_lookups,
+                ) {
+                    if visited_scopes.insert(gm) {
+                        queue.push_back(gm);
+                    }
+                }
+            }
+        }
+    }
+
+    active_mod_lookups.remove(&guard_key);
+    found
 }
 
 fn resolve_inline_mod_path_inner(
     scopes: &RustBlockScopes,
-    from_mod: usize,
-    segs: &[String],
     use_index: &RustUseIndex,
-    visited_aliases: &mut std::collections::BTreeSet<(usize, String)>,
+    origin_scope: usize,
+    segs: &[String],
+    active_alias_ptrs: &mut std::collections::BTreeSet<usize>,
+    active_mod_lookups: &mut std::collections::BTreeSet<(usize, String)>,
 ) -> Option<usize> {
     if segs.is_empty() {
-        return Some(from_mod);
+        return Some(scope_mod(scopes, origin_scope));
     }
-    let mut cur_mod = from_mod;
+    let mut cur_mod = scope_mod(scopes, origin_scope);
     let mut start_idx = 0usize;
+    let mut at_origin_scope = true;
     if segs[0] == "crate" {
         cur_mod = usize::MAX;
         start_idx = 1;
+        at_origin_scope = false;
     } else if segs[0] == "self" {
         start_idx = 1;
+        at_origin_scope = false;
     }
     for seg in &segs[start_idx..] {
         if seg == "self" {
+            at_origin_scope = false;
             continue;
         } else if seg == "super" {
             if cur_mod == usize::MAX {
                 return None;
             }
             cur_mod = scopes.enclosing_mod[cur_mod];
+            at_origin_scope = false;
         } else {
-            let child = scopes
-                .mod_block_name
-                .iter()
-                .enumerate()
-                .find(|&(open_i, name)| {
-                    name.as_deref() == Some(seg.as_str())
-                        && scopes.enclosing_mod[open_i] == cur_mod
-                })
-                .map(|(open_i, _)| open_i);
-            if let Some(child) = child {
-                cur_mod = child;
-                continue;
-            }
-            // 자식 `mod` 가 없으면 같은 스코프의 모듈 별칭(`use ... as seg;`)을 따라간다(#1087 BLK-2).
-            let mut alias_target = None;
-            if let Some(cands) = use_index.aliases.get(seg.as_str()) {
-                for cand in cands.iter().filter(|cand| cand.scope == cur_mod) {
-                    if visited_aliases.contains(&(cur_mod, seg.clone())) {
-                        continue;
-                    }
-                    let roots = cand.roots.as_slice();
-                    if roots.is_empty() || roots.last().map(String::as_str) == Some("self") {
-                        continue;
-                    }
-                    visited_aliases.insert((cur_mod, seg.clone()));
-                    let parent = if roots.len() == 1 {
-                        Some(cur_mod)
-                    } else {
-                        resolve_inline_mod_path_inner(
-                            scopes,
-                            scope_mod(scopes, cand.scope),
-                            &roots[..roots.len() - 1],
-                            use_index,
-                            visited_aliases,
-                        )
-                    };
-                    let resolved = parent.and_then(|parent| {
-                        resolve_inline_mod_path_inner(
-                            scopes,
-                            parent,
-                            std::slice::from_ref(roots.last().unwrap()),
-                            use_index,
-                            visited_aliases,
-                        )
-                    });
-                    visited_aliases.remove(&(cur_mod, seg.clone()));
-                    if let Some(target) = resolved {
-                        alias_target = Some(target);
+            let mut resolved = None;
+            if at_origin_scope {
+                let mut s = origin_scope;
+                while s != cur_mod && s != usize::MAX && scopes.mod_block_name[s].is_none() {
+                    if let Some(m) = resolve_child_mod_in_scope(
+                        scopes,
+                        use_index,
+                        s,
+                        seg,
+                        active_alias_ptrs,
+                        active_mod_lookups,
+                    ) {
+                        resolved = Some(m);
                         break;
                     }
+                    s = scopes.enclosing_block[s];
                 }
             }
-            cur_mod = alias_target?;
+            if resolved.is_none() {
+                resolved = resolve_child_mod_in_scope(
+                    scopes,
+                    use_index,
+                    cur_mod,
+                    seg,
+                    active_alias_ptrs,
+                    active_mod_lookups,
+                );
+            }
+            cur_mod = resolved?;
+            at_origin_scope = false;
         }
     }
     Some(cur_mod)
 }
 
+fn resolve_inline_mod_path(
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+    segs: &[String],
+) -> Option<usize> {
+    let mut active_alias_ptrs = std::collections::BTreeSet::new();
+    let mut active_mod_lookups = std::collections::BTreeSet::new();
+    resolve_inline_mod_path_inner(
+        scopes,
+        use_index,
+        origin_scope,
+        segs,
+        &mut active_alias_ptrs,
+        &mut active_mod_lookups,
+    )
+}
+
+type AliasMemoMap<'a> = BTreeMap<(usize, bool), (Vec<(&'a UseAliasTarget, bool)>, bool, bool)>;
+
+fn push_unique_alias_target<'a>(
+    out: &mut Vec<(&'a UseAliasTarget, bool)>,
+    ut: &'a UseAliasTarget,
+    allow_sup: bool,
+) {
+    let ptr = std::ptr::from_ref(ut) as usize;
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|(cand, _)| std::ptr::from_ref(*cand) as usize == ptr)
+    {
+        existing.1 &= allow_sup;
+    } else {
+        out.push((ut, allow_sup));
+    }
+}
+
 /// 인라인 모듈 `start_mod` 가(직접 또는 `pub use ...::*;` 글로브 재수출 체인을 거쳐)
-/// 이름 `item_name` 으로 노출하는 별칭·자유 정의를 탐색한다(#1076 BLK-1, BLK-2, BLK-3).
-/// 반환값: `(매칭 존재 여부, 자유 정의 존재 여부, 값 이름공간 자유 정의 존재 여부, 해석 불가 글로브/순환 존재 여부)`.
+/// 이름 `item_name` 으로 노출하는 별칭·자유 정의를 탐색한다(#1076 BLK-1~3, #1087 BLK-1~2).
+/// 반환값: `(매칭 존재 여부, 자유 정의 존재 여부, 값 이름공간 바인딩 확정 여부, 해석 불가 글로브/순환 존재 여부)`.
 #[allow(clippy::too_many_arguments)]
 fn resolve_item_in_inline_mod<'a>(
     start_mod: usize,
@@ -2134,8 +2343,8 @@ fn resolve_item_in_inline_mod<'a>(
     defs: &[RustDef],
     out: &mut Vec<(&'a UseAliasTarget, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
-    done: &mut std::collections::BTreeSet<(usize, bool)>,
-) -> (bool, bool, bool, bool, bool) {
+    done: &mut AliasMemoMap<'a>,
+) -> (bool, bool, bool, bool) {
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     let mut visited_mods: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     visited_mods.insert(start_mod);
@@ -2143,24 +2352,24 @@ fn resolve_item_in_inline_mod<'a>(
 
     let mut matched_any = false;
     let mut found_local_free = false;
-    let mut found_val_free = false;
+    let mut found_val_bound = false;
     let mut found_unresolvable_glob = false;
-    let mut found_value_ctor = false;
     let mut branch_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
 
     while let Some(m) = queue.pop_front() {
-        let m_has_any_free = defs.iter().any(|d| {
-            d.owner_types.is_empty()
-                && d.owner_traits.is_empty()
-                && d.name == item_name
-                && scopes.enclosing_block[d.start] == m
-        });
+        let m_has_any_free = scope_has_child_inline_mod(scopes, m, item_name)
+            || defs.iter().any(|d| {
+                d.owner_types.is_empty()
+                    && d.owner_traits.is_empty()
+                    && d.name == item_name
+                    && scopes.enclosing_block[d.start] == m
+            });
         let m_has_val_free = defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
                 && d.name == item_name
                 && scopes.enclosing_block[d.start] == m
-                && matches!(d.kind, "fn" | "const" | "static")
+                && def_binds_value_ns(d)
         });
         let mod_aliases: Vec<&'a UseAliasTarget> = use_index
             .aliases
@@ -2168,30 +2377,18 @@ fn resolve_item_in_inline_mod<'a>(
             .map(|v| v.iter().filter(|cand| cand.scope == m).collect())
             .unwrap_or_default();
 
+        let mut m_val_bound = m_has_val_free;
+        if m_has_any_free {
+            matched_any = true;
+            found_local_free = true;
+        }
+        if m_has_val_free {
+            found_val_bound = true;
+        }
         if !mod_aliases.is_empty() {
             matched_any = true;
-            let aliases_type_only = mod_aliases
-                .iter()
-                .all(|ut| alias_is_type_only_or_uncertain(ut, defs));
-            if m_has_val_free {
-                found_local_free = true;
-                found_val_free = true;
-            } else if m_has_any_free && !aliases_type_only {
-                found_local_free = true;
-            }
-            if defs.iter().any(|d| {
-                d.owner_types.is_empty()
-                    && d.owner_traits.is_empty()
-                    && d.name == item_name
-                    && scopes.enclosing_block[d.start] == m
-                    && d.kind == "struct"
-                    && !d.has_body
-            }) {
-                found_value_ctor = true;
-                found_local_free = true;
-            }
             for next_ut in mod_aliases {
-                if follow_reexported_alias(
+                let (sub_unres, sub_binds_val) = follow_reexported_alias(
                     next_ut,
                     allow_suppress && !m_has_any_free,
                     scopes,
@@ -2200,27 +2397,22 @@ fn resolve_item_in_inline_mod<'a>(
                     &mut branch_targets,
                     in_stack,
                     done,
-                ) {
+                );
+                if sub_unres {
                     found_unresolvable_glob = true;
                 }
-            }
-            // 값 이름공간 별칭이 있으면 글로브보다 우선한다. 타입 전용 별칭이면
-            // 글로브 확장을 계속해 값 이름공간 매칭도 함께 찾는다(#1087 BLK-1).
-            if m_has_val_free {
-                continue;
+                if sub_binds_val {
+                    m_val_bound = true;
+                    found_val_bound = true;
+                }
             }
         }
-        if m_has_any_free {
-            matched_any = true;
-            found_local_free = true;
-            if m_has_val_free {
-                found_val_free = true;
-                continue;
-            }
+        if m_val_bound {
+            continue;
         }
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope == m {
-                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path, use_index) {
+                if let Some(nm) = resolve_inline_mod_path(scopes, use_index, m, g_path) {
                     if visited_mods.insert(nm) {
                         queue.push_back(nm);
                     }
@@ -2234,16 +2426,15 @@ fn resolve_item_in_inline_mod<'a>(
     if matched_any {
         let mask_sup = allow_suppress && !found_local_free && !found_unresolvable_glob;
         for (bt, sup) in branch_targets {
-            out.push((bt, sup && mask_sup));
+            push_unique_alias_target(out, bt, sup && mask_sup);
         }
     }
 
     (
         matched_any,
         found_local_free,
-        found_val_free,
+        found_val_bound,
         found_unresolvable_glob,
-        found_value_ctor,
     )
 }
 
@@ -2256,86 +2447,90 @@ fn follow_reexported_alias<'a>(
     defs: &[RustDef],
     out: &mut Vec<(&'a UseAliasTarget, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
-    done: &mut std::collections::BTreeSet<(usize, bool)>,
-) -> bool {
+    done: &mut AliasMemoMap<'a>,
+) -> (bool, bool) {
     let ut_ptr = std::ptr::from_ref(ut) as usize;
     if in_stack.contains(&ut_ptr) {
         // 순환 재수출이 있으면 침묵 과소무효화 대신 경로상의 모든 중간 별칭을 억제 불가(`false`) 후보로 남긴다(fail-closed, #1076 BLK-3).
-        out.push((ut, false));
-        return true;
+        push_unique_alias_target(out, ut, false);
+        return (true, false);
     }
     let key = (ut_ptr, allow_suppress);
-    if done.contains(&key) {
-        return false;
+    if let Some((cached_targets, cached_unres, cached_binds_val)) = done.get(&key) {
+        for &(ct, csup) in cached_targets {
+            push_unique_alias_target(out, ct, csup);
+        }
+        return (*cached_unres, *cached_binds_val);
     }
     in_stack.insert(ut_ptr);
 
+    let mut local_out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
     let effective_roots = if ut.roots.last().map(String::as_str) == Some("self") {
         &ut.roots[..ut.roots.len() - 1]
     } else {
         &ut.roots[..]
     };
     if effective_roots.len() >= 2 {
-        let from_mod = scope_mod(scopes, ut.scope);
-        if let Some(target_mod) =
-            resolve_inline_mod_path(scopes, from_mod, &effective_roots[..effective_roots.len() - 1], use_index)
-        {
+        if let Some(target_mod) = resolve_inline_mod_path(
+            scopes,
+            use_index,
+            ut.scope,
+            &effective_roots[..effective_roots.len() - 1],
+        ) {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
-            let (matched, found_local_free, _, found_unres_glob, _) = resolve_item_in_inline_mod(
-                target_mod,
-                item_name,
-                allow_suppress,
-                scopes,
-                use_index,
-                defs,
-                out,
-                in_stack,
-                done,
-            );
+            let (matched, found_local_free, found_val_bound, found_unres_glob) =
+                resolve_item_in_inline_mod(
+                    target_mod,
+                    item_name,
+                    allow_suppress,
+                    scopes,
+                    use_index,
+                    defs,
+                    &mut local_out,
+                    in_stack,
+                    done,
+                );
             if matched {
                 if found_local_free || found_unres_glob {
-                    out.push((ut, false));
+                    push_unique_alias_target(&mut local_out, ut, false);
                 }
                 in_stack.remove(&ut_ptr);
-                if !found_unres_glob {
-                    done.insert(key);
+                for &(ct, csup) in &local_out {
+                    push_unique_alias_target(out, ct, csup);
                 }
-                return found_unres_glob;
+                if !found_unres_glob {
+                    done.insert(key, (local_out, false, found_val_bound));
+                }
+                return (found_unres_glob, found_val_bound);
             }
-            out.push((ut, allow_suppress && !found_unres_glob));
+            let term_binds_val = !found_unres_glob
+                && terminal_alias_definitely_binds_val(ut, scopes, use_index, defs);
+            push_unique_alias_target(&mut local_out, ut, allow_suppress && term_binds_val);
             in_stack.remove(&ut_ptr);
-            if !found_unres_glob {
-                done.insert(key);
+            for &(ct, csup) in &local_out {
+                push_unique_alias_target(out, ct, csup);
             }
-            return found_unres_glob;
+            if !found_unres_glob {
+                done.insert(key, (local_out, false, term_binds_val));
+            }
+            return (found_unres_glob, term_binds_val);
         }
     }
 
-    out.push((ut, allow_suppress));
+    let term_binds_val = terminal_alias_definitely_binds_val(ut, scopes, use_index, defs);
+    push_unique_alias_target(&mut local_out, ut, allow_suppress && term_binds_val);
     in_stack.remove(&ut_ptr);
-    done.insert(key);
-    false
-}
-
-/// 별칭이 타입 이름공간 전용인지 판정한다. 중괄호 구조체(값 생성자 없음)와
-/// 로컬 정의가 없는 대문자 대상은 타입 전용으로 보고, 그 외는 값 이름공간으로 본다(#1087 BLK-1).
-fn alias_is_type_only_or_uncertain(ut: &UseAliasTarget, defs: &[RustDef]) -> bool {
-    let local: Vec<&RustDef> = defs
-        .iter()
-        .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
-        .collect();
-    if local.is_empty() {
-        return ut.target.chars().next().is_some_and(|c| c.is_uppercase());
+    for &(ct, csup) in &local_out {
+        push_unique_alias_target(out, ct, csup);
     }
-    local.iter().all(|d| {
-        matches!(d.kind, "trait" | "type" | "enum" | "union")
-            || (d.kind == "struct" && d.has_body)
-    })
+    done.insert(key, (local_out, false, term_binds_val));
+    (false, term_binds_val)
 }
 
 /// 참조 토큰 `idx` 에서 식별자 `ident` 에 실제로 적용되는 `(UseAliasTarget, 외부 별칭의 로컬 fn 억제 허용 여부)` 목록을 구한다.
-/// 동일 모듈 내 가장 안쪽 블록부터 바깥쪽으로 한 홉씩 올라가며, 각 스코프에서는 명시 항목(`use` 별칭·자유 정의)을
-/// 글로브(`use ...::*;`)보다 우선하고, 안쪽 스코프의 글로브는 바깥 스코프의 명시 별칭·자유 `fn` 보다 우선한다(#1076 BLK-1).
+/// 동일 모듈 내 가장 안쪽 블록부터 바깥쪽으로 한 홉씩 올라가며, 각 스코프에서는 값 이름공간 기준으로
+/// 명시 항목(`use` 별칭·값 자유 정의)을 글로브(`use ...::*;`)보다 우선하고, 타입 전용 별칭·타입 전용 글로브 매칭은
+/// 같은 스코프의 값 글로브 및 바깥 스코프 값 후보 탐색을 가리지 않는다(#1076 BLK-1, #1087 BLK-1~2).
 fn collect_active_use_targets<'a>(
     ident: &str,
     idx: usize,
@@ -2345,23 +2540,24 @@ fn collect_active_use_targets<'a>(
 ) -> Vec<(&'a UseAliasTarget, bool)> {
     let mut out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
     let mut in_stack: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    let mut done: std::collections::BTreeSet<(usize, bool)> = std::collections::BTreeSet::new();
+    let mut done: AliasMemoMap<'a> = BTreeMap::new();
     let mut outer_allow_suppress = true;
     let mut cur_scope = scopes.enclosing_block[idx];
 
     loop {
-        let scope_any_free = defs.iter().any(|d| {
-            d.owner_types.is_empty()
-                && d.owner_traits.is_empty()
-                && d.name == ident
-                && scopes.enclosing_block[d.start] == cur_scope
-        });
+        let scope_any_free = scope_has_child_inline_mod(scopes, cur_scope, ident)
+            || defs.iter().any(|d| {
+                d.owner_types.is_empty()
+                    && d.owner_traits.is_empty()
+                    && d.name == ident
+                    && scopes.enclosing_block[d.start] == cur_scope
+            });
         let scope_val_free = defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
                 && d.name == ident
                 && scopes.enclosing_block[d.start] == cur_scope
-                && matches!(d.kind, "fn" | "const" | "static")
+                && def_binds_value_ns(d)
         });
         let direct_aliases: Vec<&'a UseAliasTarget> = use_index
             .aliases
@@ -2372,10 +2568,10 @@ fn collect_active_use_targets<'a>(
         if !direct_aliases.is_empty() {
             let allow_sup = outer_allow_suppress && !scope_any_free;
             let mut scope_targets = Vec::new();
-            let mut sub_done: std::collections::BTreeSet<(usize, bool)> =
-                std::collections::BTreeSet::new();
+            let mut direct_val_bound = scope_val_free;
+            let mut direct_unres = false;
             for ut in direct_aliases {
-                follow_reexported_alias(
+                let (sub_unres, sub_binds_val) = follow_reexported_alias(
                     ut,
                     allow_sup,
                     scopes,
@@ -2383,22 +2579,26 @@ fn collect_active_use_targets<'a>(
                     defs,
                     &mut scope_targets,
                     &mut in_stack,
-                    &mut sub_done,
+                    &mut done,
                 );
-            }
-            if !scope_val_free
-                && !scope_targets.is_empty()
-                && scope_targets
-                    .iter()
-                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, defs))
-            {
-                for (bt, _) in scope_targets {
-                    out.push((bt, false));
+                if sub_unres {
+                    direct_unres = true;
                 }
-                outer_allow_suppress = false;
-            } else {
-                out.extend(scope_targets);
+                if sub_binds_val {
+                    direct_val_bound = true;
+                }
+            }
+            if direct_val_bound {
+                for (bt, sup) in scope_targets {
+                    push_unique_alias_target(&mut out, bt, sup && !direct_unres);
+                }
                 return out;
+            }
+            for (bt, _) in scope_targets {
+                push_unique_alias_target(&mut out, bt, false);
+            }
+            if scope_any_free || direct_unres {
+                outer_allow_suppress = false;
             }
         } else if scope_val_free {
             return out;
@@ -2408,16 +2608,15 @@ fn collect_active_use_targets<'a>(
 
         let mut glob_matched = false;
         let mut glob_local_free = false;
-        let mut glob_val_free = false;
+        let mut glob_val_bound = false;
         let mut glob_unresolvable = false;
-        let mut glob_value_ctor = false;
         let mut glob_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope != cur_scope {
                 continue;
             }
-            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path, use_index) {
-                let (m_hit, m_free, m_val_free, m_unres, m_value_ctor) = resolve_item_in_inline_mod(
+            if let Some(tm) = resolve_inline_mod_path(scopes, use_index, *g_scope, g_path) {
+                let (m_hit, m_free, m_val_bound, m_unres) = resolve_item_in_inline_mod(
                     tm,
                     ident,
                     outer_allow_suppress,
@@ -2434,14 +2633,11 @@ fn collect_active_use_targets<'a>(
                 if m_free {
                     glob_local_free = true;
                 }
-                if m_val_free {
-                    glob_val_free = true;
+                if m_val_bound {
+                    glob_val_bound = true;
                 }
                 if m_unres {
                     glob_unresolvable = true;
-                }
-                if m_value_ctor {
-                    glob_value_ctor = true;
                 }
             } else {
                 glob_unresolvable = true;
@@ -2449,29 +2645,17 @@ fn collect_active_use_targets<'a>(
         }
         if glob_matched {
             let mask_sup = outer_allow_suppress && !glob_local_free && !glob_unresolvable;
-            let resolved_glob_targets: Vec<(&'a UseAliasTarget, bool)> = glob_targets
-                .into_iter()
-                .map(|(bt, sup)| (bt, sup && mask_sup))
-                .collect();
-            if !glob_unresolvable && !glob_val_free && !glob_value_ctor {
-                if resolved_glob_targets.is_empty() {
-                    // 순수 타입 자유 정의만 매칭한 글로브는 값 이름공간을 가리지 않는다(#1087 BLK-1).
-                    outer_allow_suppress = false;
-                } else if resolved_glob_targets
-                    .iter()
-                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, defs))
-                {
-                    for (bt, _) in resolved_glob_targets {
-                        out.push((bt, false));
-                    }
-                    outer_allow_suppress = false;
-                } else {
-                    out.extend(resolved_glob_targets);
-                    return out;
+            if glob_val_bound {
+                for (bt, sup) in glob_targets {
+                    push_unique_alias_target(&mut out, bt, sup && mask_sup);
                 }
-            } else {
-                out.extend(resolved_glob_targets);
                 return out;
+            }
+            for (bt, _) in glob_targets {
+                push_unique_alias_target(&mut out, bt, false);
+            }
+            if glob_local_free || glob_unresolvable {
+                outer_allow_suppress = false;
             }
         }
         if glob_unresolvable {
