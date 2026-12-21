@@ -21258,6 +21258,16 @@ fn main() {
         is_ctx_pack: bool,
         law: &Value,
     ) -> (Result<(), String>, Option<Value>) {
+        run_pack_hit_case_with_doc(dir, tag, is_ctx_pack, None, law)
+    }
+
+    fn run_pack_hit_case_with_doc(
+        dir: &Path,
+        tag: &str,
+        is_ctx_pack: bool,
+        cli_doc: Option<&str>,
+        law: &Value,
+    ) -> (Result<(), String>, Option<Value>) {
         let raw_dir = dir.join("raw");
         let ctx_dir = dir.join("ctx");
         fs::create_dir_all(&raw_dir).unwrap();
@@ -21274,10 +21284,11 @@ fn main() {
         let case_dir = dir.join(tag);
         fs::create_dir_all(&case_dir).unwrap();
         let cache_dir = case_dir.join("cache");
+        let doc_arg = cli_doc.unwrap_or("");
         let pack_subdir = if is_ctx_pack {
             format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")
         } else {
-            format!("parse_raw_v_{PARSE_CACHE_VER_BASE}")
+            raw_pack_dir_and_gc_prefix(PARSE_CACHE_VER_BASE, doc_arg).0
         };
         let store = klaw_pack::parse_pack::ParsePackStore::new(cache_dir.join(pack_subdir));
         store.put_batch(&[(sha, std_line(&law))]).unwrap();
@@ -21296,6 +21307,10 @@ fn main() {
             "--cache-dir".into(),
             cache_dir.to_string_lossy().into(),
         ];
+        if let Some(d) = cli_doc {
+            argv.push("--doc".into());
+            argv.push(d.into());
+        }
         if is_ctx_pack {
             argv.push("--context".into());
             argv.push(ctx_dir.to_string_lossy().into());
@@ -21386,6 +21401,33 @@ fn main() {
         let (res_rt, _laws_rt) = run_pack_hit_case(&dir, "raw_ctx_true", false, &raw_ctx_true);
         let err = res_rt.expect_err("raw context:true must not hit as raw envelope");
         assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        // 양성(`--doc prec` raw): 요청 doc 과 일치하는 `doc: "prec"` 봉투는 히트한다.
+        let mut raw_prec_ok = clean_raw.clone();
+        raw_prec_ok["doc"] = json!("prec");
+        let (res_dp, laws_dp) =
+            run_pack_hit_case_with_doc(&dir, "raw_doc_prec_ok", false, Some("prec"), &raw_prec_ok);
+        res_dp.expect("matching raw --doc prec entry must hit without spawning klaw-xml");
+        assert_eq!(laws_dp.expect("prec laws.jsonl")["doc"], json!("prec"));
+
+        // 음성 7~9(`--doc prec` raw): 다른 doc("detc"), 빈 문자열(""), doc 필드 누락은 모두 히트 금지.
+        for (tag, bad_doc) in [
+            ("raw_doc_prec_mismatch_detc", Some(json!("detc"))),
+            ("raw_doc_prec_empty", Some(json!(""))),
+            ("raw_doc_prec_absent", None),
+        ] {
+            let mut bad = clean_raw.clone();
+            match bad_doc {
+                Some(v) => bad["doc"] = v,
+                None => {
+                    bad.as_object_mut().unwrap().remove("doc");
+                }
+            }
+            let (res_bad, _laws_bad) =
+                run_pack_hit_case_with_doc(&dir, tag, false, Some("prec"), &bad);
+            let err = res_bad.expect_err("mismatched/absent doc against non-empty --doc must miss");
+            assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error for {tag}, got {err}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
