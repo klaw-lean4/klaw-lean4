@@ -19556,6 +19556,86 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1087_local_std_alias_not_external_allowlist() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1087_local_std_alias");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("local_alias_case_{idx}.rs"));
+            let rmeta = dir.join(format!("liblocal_alias_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성 대조: 접두부가 로컬 모듈 별칭(`local_std as std`, `local_core as core`)으로
+        // 해석되면 매크로 생성 타입 전용 대상(`size_of`/`size_of_val` trait)을 표준 라이브러리
+        // 값 함수 허용목록으로 오인하면 안 된다. 실제 값 피호출은 `real::*`의 `deep_h`이며
+        // 본문 변경이 서명을 회전시켜야 한다(INV-06 과소무효화 금지).
+        let pos_pairs: [(&str, &str); 2] = [
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "local module alias must not fall through to external value allowlist: {a}"
+            );
+        }
+
+        // 음성 대조: (1) 로컬 별칭 환경에서도 무관한 `bystander` 변경은 무시하고,
+        // (2) 접두부가 로컬로 해석되지 않는 진짜 외부 `std::mem::size_of` 허용목록 경로는
+        // 여전히 값 바인딩으로 확정돼 무관한 동명 `fn helper` 변경을 억제한다.
+        let neg_pairs: [(&str, &str); 2] = [
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 99 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 100 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated definition change must not rotate resolved callee signature: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_1087_dual_ns");
@@ -19678,6 +19758,113 @@ fn main() {
             buildsig::extract_fn_normalized(fc_b, &["main_fn"]).unwrap(),
             "unlisted external alias must fail closed toward keeping same-name local fn candidates"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1087_blk1_blk2_uncertain_alias_and_mod_alias_glob() {
+        use super::buildsig;
+        // #1087 BLK-1/BLK-2 후속 대조. 전부 rustc 유효 Rust 입력이며 양성(회전)·
+        // 음성(무회전) 쌍을 함께 둔다(INV-03/INV-10).
+        let dir = mk_temp_dir("inv10_1087_blk12");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성: 실제 피호출 본문 변경이 서명을 회전시켜야 한다.
+        let pos_pairs: [(&str, &str); 6] = [
+            // BLK-1: 소문자 외부 타입 별칭(`std::ffi::c_int`)이 같은 스코프 값 글로브를 가리지 않는다.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::ffi::c_int as helper; use crate::real::*; helper() }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::ffi::c_int as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-1: 소문자 외부 모듈 별칭(`std::os::fd`)도 값 글로브를 가리지 않는다.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::os::fd as helper; use crate::real::*; helper() }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::os::fd as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-1: 로컬 `std` 모듈의 타입 별칭 `size_of` 를 표준 라이브러리 함수로 오인하지 않는다.
+            (
+                "pub mod std { pub mod mem { pub type size_of = u8; } } mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::mem::size_of as helper; use crate::real::*; helper() }",
+                "pub mod std { pub mod mem { pub type size_of = u8; } } mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::mem::size_of as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-2: 블록 로컬 모듈 별칭 글로브가 이름 변경 재수출(`real_h` -> `deep_h`)을 추적한다.
+            // (해석 불가 글로브의 fail-closed 동명 보존으로 통과하는 구조가 아님을 이름 변경으로 고정)
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+            ),
+            // BLK-2: `{self as a}` 모듈 별칭 글로브가 이름 변경 재수출을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real::{self as a}; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real::{self as a}; use a::*; real_h() }",
+            ),
+            // BLK-2: 글로브 재수출 모듈 별칭(`a` 가 `x::*` 재수출, `x` 가 `real as b` 보유)을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "uncertain alias / module-alias glob must track true callee: {a}"
+            );
+        }
+
+        // 음성: 값 해석이 고정되면 무관한 동명 정의 변경은 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 3] = [
+            // 알려진 외부 값 별칭(`std::mem::size_of`)은 같은 스코프 글로브의 동명 fn 을 가린다.
+            (
+                "mod real { pub fn helper() -> u32 { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; use crate::real::*; helper::<u8>() }",
+                "mod real { pub fn helper() -> u32 { 100 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; use crate::real::*; helper::<u8>() }",
+            ),
+            // 블록 로컬 모듈 별칭 글로브가 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+            ),
+            // 글로브 재수출 모듈 별칭이 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "resolved value callee must not pull unrelated same-name fn: {a}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

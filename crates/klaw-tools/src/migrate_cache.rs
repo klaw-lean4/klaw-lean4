@@ -329,19 +329,31 @@ struct PackDirBackup {
     target_dir: PathBuf,
     existed_before: bool,
     backup_dir: Option<PathBuf>,
+    /// 롤백 복원이 실패하면 유일한 승격 전 복사본인 백업을 `Drop`에서도 지우지 않는다(INV-07).
+    preserve_backup: bool,
 }
 
 impl PackDirBackup {
     fn capture(target_dir: &Path) -> Result<Self, String> {
-        if !target_dir.exists() {
-            return Ok(Self {
-                target_dir: target_dir.to_path_buf(),
-                existed_before: false,
-                backup_dir: None,
-            });
-        }
-        let md = fs::symlink_metadata(target_dir)
-            .map_err(|e| format!("{}: 메타데이터 확인 실패: {e}", target_dir.display()))?;
+        // 깨진 심볼릭 링크를 "없음"으로 오인하면 롤백이 링크를 지우지 못하거나
+        // 승격이 링크를 따라갈 수 있어, 존재 판정은 링크 자체 기준으로 한다.
+        let md = match fs::symlink_metadata(target_dir) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    target_dir: target_dir.to_path_buf(),
+                    existed_before: false,
+                    backup_dir: None,
+                    preserve_backup: false,
+                });
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{}: 메타데이터 확인 실패: {e}",
+                    target_dir.display()
+                ));
+            }
+        };
         if !md.is_dir() {
             return Err(format!(
                 "{}: 대상 Pack 경로가 디렉터리가 아닙니다",
@@ -352,23 +364,84 @@ impl PackDirBackup {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let bdir = parent.join(format!(
-            ".ctx_pack_rollback.{}.{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&bdir)
-            .map_err(|e| format!("{}: 롤백 백업 디렉터리 생성 실패: {e}", bdir.display()))?;
+        // 배타 생성(`create_dir`)으로만 백업 디렉터리를 만든다. 크래시로 남은 동명
+        // 디렉터리(pid+seq 재사용)가 있으면 그 안의 낡은 파일이 백업에 섞여 롤백 때
+        // 복원될 수 있으므로(INV-07), 충돌 시 기존 디렉터리를 건드리지 않고 다음 seq로 재시도한다.
+        let mut bdir = None;
+        for _ in 0..1024 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            match Self::try_create_backup_dir(parent, seq) {
+                Ok(dir) => {
+                    bdir = Some(dir);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "{}: 롤백 백업 디렉터리 생성 실패: {e}",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+        let Some(bdir) = bdir else {
+            return Err(format!(
+                "{}: 롤백 백업 디렉터리 배타 생성 실패(동명 디렉터리 충돌 반복)",
+                parent.display()
+            ));
+        };
         let copy_res = Self::copy_dir_tree(target_dir, &bdir);
         if let Err(e) = copy_res {
-            let _ = fs::remove_dir_all(&bdir);
-            return Err(e);
+            // 캡처 실패 시점에는 대상이 아직 변경되지 않았으므로 부분 백업은 버려도 되지만,
+            // 삭제까지 실패하면 남은 경로를 오류에 남겨 수동 정리가 가능하게 한다.
+            return Err(match fs::remove_dir_all(&bdir) {
+                Ok(()) => e,
+                Err(rm_e) => format!(
+                    "{e} (부분 백업 삭제 실패: {}: {rm_e})",
+                    bdir.display()
+                ),
+            });
         }
         Ok(Self {
             target_dir: target_dir.to_path_buf(),
             existed_before: true,
             backup_dir: Some(bdir),
+            preserve_backup: false,
         })
+    }
+
+    /// `seq` 이름의 백업 디렉터리를 배타 생성한다. 이미 있으면 `AlreadyExists`를 반환하고
+    /// 기존 디렉터리(낡은 잔재일 수 있음)는 절대 재사용·병합하지 않는다(INV-07).
+    fn try_create_backup_dir(parent: &Path, seq: u64) -> std::io::Result<PathBuf> {
+        let bdir = parent.join(format!(
+            ".ctx_pack_rollback.{}.{seq}",
+            std::process::id()
+        ));
+        fs::create_dir(&bdir)?;
+        Ok(bdir)
+    }
+
+    fn create_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src)
+                .map_err(|e| format!("{}: 심볼릭 링크 대상 읽기 실패: {e}", src.display()))?;
+            std::os::unix::fs::symlink(&target, dst).map_err(|e| {
+                format!(
+                    "{} -> {}: 심볼릭 링크 복원 실패: {e}",
+                    dst.display(),
+                    target.display()
+                )
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dst;
+            Err(format!(
+                "{}: 이 플랫폼에서는 심볼릭 링크를 보존할 수 없어 롤백 백업을 거부합니다",
+                src.display()
+            ))
+        }
     }
 
     fn copy_dir_tree(src: &Path, dst: &Path) -> Result<(), String> {
@@ -384,11 +457,22 @@ impl PackDirBackup {
             let ft = ent
                 .file_type()
                 .map_err(|e| format!("{}: {e}", sp.display()))?;
-            if ft.is_dir() {
-                fs::create_dir_all(&dp).map_err(|e| format!("{}: {e}", dp.display()))?;
+            if ft.is_symlink() {
+                // 링크 자체를 보존한다. 조용히 건너뛰면 prune이 대상 링크를 지운 뒤
+                // 복원되지 않아 승격 전 상태가 유실된다(INV-07).
+                Self::create_symlink(&sp, &dp)?;
+            } else if ft.is_dir() {
+                fs::create_dir(&dp).map_err(|e| format!("{}: {e}", dp.display()))?;
                 Self::copy_dir_tree(&sp, &dp)?;
             } else if ft.is_file() {
                 fs::copy(&sp, &dp).map_err(|e| format!("{} -> {}: {e}", sp.display(), dp.display()))?;
+            } else {
+                // FIFO·소켓·장치 등 비정규 항목은 복원할 수 없으므로 캡처 단계에서 거부한다.
+                // 조용히 건너뛰면 롤백이 그 항목을 삭제한 채 성공으로 보고될 수 있다(INV-07).
+                return Err(format!(
+                    "{}: 비정규 항목은 롤백 백업으로 보존할 수 없습니다",
+                    sp.display()
+                ));
             }
         }
         Ok(())
@@ -396,8 +480,13 @@ impl PackDirBackup {
 
     fn rollback(&mut self) -> Result<(), String> {
         if !self.existed_before {
-            if self.target_dir.exists() {
-                fs::remove_dir_all(&self.target_dir).map_err(|e| {
+            if let Ok(md) = fs::symlink_metadata(&self.target_dir) {
+                let rm_res = if md.is_dir() {
+                    fs::remove_dir_all(&self.target_dir)
+                } else {
+                    fs::remove_file(&self.target_dir)
+                };
+                rm_res.map_err(|e| {
                     format!("{}: 신규 Pack 디렉터리 롤백 삭제 실패: {e}", self.target_dir.display())
                 })?;
                 if let Some(parent) = self.target_dir.parent() {
@@ -406,10 +495,18 @@ impl PackDirBackup {
             }
             return Ok(());
         }
-        let Some(bdir) = self.backup_dir.take() else {
+        let Some(bdir) = self.backup_dir.clone() else {
             return Ok(());
         };
         let restore_res = (|| -> Result<(), String> {
+            // 승격 중 대상이 파일·심볼릭 링크로 바뀌었으면 링크를 따라가 엉뚱한
+            // 디렉터리를 비우지 않도록 항목 자체를 제거하고 다시 만든다.
+            if let Ok(md) = fs::symlink_metadata(&self.target_dir) {
+                if !md.is_dir() {
+                    fs::remove_file(&self.target_dir)
+                        .map_err(|e| format!("{}: {e}", self.target_dir.display()))?;
+                }
+            }
             fs::create_dir_all(&self.target_dir)
                 .map_err(|e| format!("{}: {e}", self.target_dir.display()))?;
             Self::prune_added_entries(&self.target_dir, &bdir)?;
@@ -417,8 +514,32 @@ impl PackDirBackup {
             sync_dir_best_effort(&self.target_dir);
             Ok(())
         })();
-        let _ = fs::remove_dir_all(&bdir);
-        restore_res
+        match restore_res {
+            Ok(()) => match fs::remove_dir_all(&bdir) {
+                Ok(()) => {
+                    self.backup_dir = None;
+                    Ok(())
+                }
+                Err(e) => {
+                    // 복원은 됐지만 백업 정리에 실패했다. 남은 경로를 보고하고 보존한다.
+                    self.preserve_backup = true;
+                    Err(format!(
+                        "롤백 복원은 완료됐으나 백업 삭제 실패: {}: {e} (백업 보존 경로: {})",
+                        bdir.display(),
+                        bdir.display()
+                    ))
+                }
+            },
+            Err(e) => {
+                // 복원 실패 시 백업은 승격 전 상태의 유일한 복사본이다. 삭제하지 않고
+                // 경로를 오류에 남겨 수동 복구가 가능하게 한다(INV-07).
+                self.preserve_backup = true;
+                Err(format!(
+                    "{e} (롤백 복원 실패로 백업 보존 경로: {})",
+                    bdir.display()
+                ))
+            }
+        }
     }
 
     fn prune_added_entries(target: &Path, backup: &Path) -> Result<(), String> {
@@ -432,14 +553,33 @@ impl PackDirBackup {
             let tp = ent.path();
             let bp = backup.join(&name);
             let ft = ent.file_type().map_err(|e| format!("{}: {e}", tp.display()))?;
-            if !bp.exists() {
-                if ft.is_dir() {
-                    fs::remove_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
-                } else {
-                    fs::remove_file(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+            // 깨진 심볼릭 링크도 백업 항목으로 존재한다(`exists()`는 링크 대상 기준이라 부적합).
+            let backup_ft = match fs::symlink_metadata(&bp) {
+                Ok(md) => Some(md.file_type()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", bp.display())),
+            };
+            match backup_ft {
+                None => {
+                    if ft.is_dir() {
+                        fs::remove_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    } else {
+                        fs::remove_file(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    }
                 }
-            } else if ft.is_dir() {
-                Self::prune_added_entries(&tp, &bp)?;
+                Some(bft) if bft.is_dir() && ft.is_dir() => {
+                    Self::prune_added_entries(&tp, &bp)?;
+                }
+                Some(bft) if bft.is_dir() != ft.is_dir() => {
+                    // 승격 중 항목 종류가 바뀐 경우(파일↔디렉터리·링크↔디렉터리) 대상을
+                    // 비워야 복원이 백업 종류로 다시 만들 수 있다.
+                    if ft.is_dir() {
+                        fs::remove_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    } else {
+                        fs::remove_file(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    }
+                }
+                Some(_) => {}
             }
         }
         Ok(())
@@ -453,16 +593,40 @@ impl PackDirBackup {
             let bp = ent.path();
             let tp = target.join(&name);
             let ft = ent.file_type().map_err(|e| format!("{}: {e}", bp.display()))?;
-            if ft.is_dir() {
+            if ft.is_symlink() {
+                if let Ok(md) = fs::symlink_metadata(&tp) {
+                    if md.is_dir() {
+                        fs::remove_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    } else {
+                        fs::remove_file(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    }
+                }
+                Self::create_symlink(&bp, &tp)?;
+            } else if ft.is_dir() {
+                if let Ok(md) = fs::symlink_metadata(&tp) {
+                    if !md.is_dir() {
+                        fs::remove_file(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    }
+                }
                 fs::create_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
                 Self::restore_dir_tree(&bp, &tp)?;
             } else if ft.is_file() {
+                if let Ok(md) = fs::symlink_metadata(&tp) {
+                    if md.is_dir() {
+                        fs::remove_dir_all(&tp).map_err(|e| format!("{}: {e}", tp.display()))?;
+                    }
+                }
                 let bytes = fs::read(&bp).map_err(|e| format!("{}: {e}", bp.display()))?;
                 let tmp = stage_temp_file(target, &bytes)?;
                 if let Err(e) = fs::rename(&tmp, &tp) {
                     let _ = fs::remove_file(&tmp);
                     return Err(format!("{} 롤백 복원 실패: {e}", tp.display()));
                 }
+            } else {
+                return Err(format!(
+                    "{}: 비정규 백업 항목은 복원할 수 없습니다",
+                    bp.display()
+                ));
             }
         }
         Ok(())
@@ -477,6 +641,10 @@ impl PackDirBackup {
 
 impl Drop for PackDirBackup {
     fn drop(&mut self) {
+        if self.preserve_backup {
+            // 복원 실패로 보존하기로 한 백업은 유일한 승격 전 복사본이라 지우지 않는다.
+            return;
+        }
         if let Some(bdir) = self.backup_dir.take() {
             let _ = fs::remove_dir_all(&bdir);
         }
@@ -1489,6 +1657,102 @@ mod tests {
         assert!(st_restored.get(&shas[0]).is_none());
         assert!(st_restored.get(&shas[1]).is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_issue1063_nb1_rollback_failure_preserves_backup_and_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = ctx_test_root("nb1_rollback_preserve");
+
+        // 양성 1: 심볼릭 링크(깨진 링크 포함)와 파일이 롤백으로 그대로 복원되고,
+        // 승격 중 추가된 항목은 제거되며, 성공한 롤백 뒤에는 백업이 남지 않는다.
+        let pack = root.join("pack_link");
+        fs::create_dir_all(pack.join("sub")).unwrap();
+        fs::write(pack.join("sub/data.bin"), b"original").unwrap();
+        symlink("sub/data.bin", pack.join("link")).unwrap();
+        symlink("missing-target", pack.join("broken")).unwrap();
+        let mut backup = PackDirBackup::capture(&pack).unwrap();
+        let bdir = backup.backup_dir.clone().unwrap();
+        fs::write(pack.join("sub/data.bin"), b"mutated").unwrap();
+        fs::remove_file(pack.join("link")).unwrap();
+        fs::write(pack.join("link"), b"not-a-link").unwrap();
+        fs::remove_file(pack.join("broken")).unwrap();
+        fs::write(pack.join("added.bin"), b"added").unwrap();
+        backup.rollback().unwrap();
+        assert_eq!(fs::read(pack.join("sub/data.bin")).unwrap(), b"original");
+        assert_eq!(
+            fs::read_link(pack.join("link")).unwrap(),
+            Path::new("sub/data.bin")
+        );
+        assert_eq!(
+            fs::read_link(pack.join("broken")).unwrap(),
+            Path::new("missing-target")
+        );
+        assert!(!pack.join("added.bin").exists());
+        assert!(!bdir.exists(), "successful rollback must remove its backup");
+        drop(backup);
+
+        // 양성 2: 동명 백업 디렉터리(stale 잔재)는 배타 생성에서 재사용·병합되지 않는다.
+        let stale_parent = root.join("stale_parent");
+        fs::create_dir_all(&stale_parent).unwrap();
+        let first = PackDirBackup::try_create_backup_dir(&stale_parent, 424242).unwrap();
+        fs::write(first.join("stale.bin"), b"stale").unwrap();
+        let second = PackDirBackup::try_create_backup_dir(&stale_parent, 424242);
+        assert_eq!(
+            second.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "existing backup dir must not be reused"
+        );
+        assert_eq!(fs::read(first.join("stale.bin")).unwrap(), b"stale");
+
+        // 음성 1: 비정규 항목(FIFO)이 있으면 캡처가 거부하고 대상은 그대로 남는다.
+        let pack_fifo = root.join("pack_fifo");
+        fs::create_dir_all(&pack_fifo).unwrap();
+        fs::write(pack_fifo.join("keep.bin"), b"keep").unwrap();
+        let fifo = pack_fifo.join("pipe");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must run for INV-10 special-file check");
+        assert!(mkfifo.success(), "mkfifo must create the FIFO fixture");
+        let fifo_err = match PackDirBackup::capture(&pack_fifo) {
+            Ok(_) => panic!("capture must reject special files instead of skipping them"),
+            Err(e) => e,
+        };
+        assert!(fifo_err.contains("비정규"), "{fifo_err}");
+        assert_eq!(fs::read(pack_fifo.join("keep.bin")).unwrap(), b"keep");
+
+        // 음성 2(복원 실패 주입): 하위 디렉터리를 읽기 전용으로 만들어 복원을 실패시키면
+        // 백업이 삭제되지 않고, 오류에 백업 경로가 남으며, Drop 뒤에도 보존된다.
+        let pack_fail = root.join("pack_fail");
+        fs::create_dir_all(pack_fail.join("sub")).unwrap();
+        fs::write(pack_fail.join("sub/data.bin"), b"pre-promotion").unwrap();
+        let mut backup_fail = PackDirBackup::capture(&pack_fail).unwrap();
+        let fail_bdir = backup_fail.backup_dir.clone().unwrap();
+        fs::write(pack_fail.join("sub/data.bin"), b"mutated").unwrap();
+        fs::set_permissions(pack_fail.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        let rb_err = backup_fail.rollback().unwrap_err();
+        assert!(
+            rb_err.contains(&fail_bdir.display().to_string()),
+            "rollback error must report the preserved backup path: {rb_err}"
+        );
+        assert!(
+            fail_bdir.join("sub/data.bin").exists(),
+            "failed rollback must preserve the only pre-promotion copy"
+        );
+        assert_eq!(
+            fs::read(fail_bdir.join("sub/data.bin")).unwrap(),
+            b"pre-promotion"
+        );
+        drop(backup_fail);
+        assert!(
+            fail_bdir.exists(),
+            "Drop must not delete a backup preserved after rollback failure"
+        );
+        fs::set_permissions(pack_fail.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
