@@ -23374,6 +23374,81 @@ fn main() {
             "over alias depth cap must fail closed and retain unrelated dh candidate"
         );
 
+        // (c) #1153 validNB: `resolve_item_in_inline_mod` 글로브 대상 해소에서 앞선 확정 후보(`ext_mod`)가
+        // 수집된 뒤 같은 스코프의 후속 `#[cfg(...)]` 별칭 체인이 깊이 상한(256)에서 절단되어
+        // `next_mods`가 비어 있지 않은 채 `cap_truncated == true`가 반환될 때,
+        // `mask_sup` 억제가 꺼져 바깥 로컬 `helper` 변경이 회전해야 한다(POS),
+        // 반면 상한 아래(100)이고 후속 분기가 없을 때는 확정 외부 값 별칭(`std::mem::size_of`)이
+        // 바깥 죽은 로컬 `helper` 변경을 정밀하게 억제해야 한다(NEG).
+        let make_nonempty_trunc_glob = |chain_len: usize, with_cfg_branch: bool, local_val: usize| -> String {
+            let mut s = format!(
+                "pub fn helper() -> usize {{ {local_val} }} pub mod ext_mod {{ pub use std::mem::size_of as helper; }} pub mod real_leaf {{ pub use crate::helper as unused_h; }} pub mod m0 {{ pub use crate::real_leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            if with_cfg_branch {
+                s.push_str(&format!(
+                    "pub mod holder {{ pub use crate::ext_mod as target; #[cfg(feature = \"alt_branch\")] pub use crate::m{chain_len}::next as target; }} "
+                ));
+            } else {
+                s.push_str("pub mod holder { pub use crate::ext_mod as target; } ");
+            }
+            s.push_str(
+                "pub mod mid { pub use crate::holder::target::*; } pub fn main_fn() -> usize { { use crate::mid::*; helper::<u8>() } }",
+            );
+            s
+        };
+        // 패턴 유효성 검증(소규모 체인 5단, with_cfg_branch true/false 양쪽 rustc 검증; unexpected_cfgs 허용).
+        assert_valid_rust(
+            snippet_idx,
+            &format!("#![allow(unexpected_cfgs)] {}", make_nonempty_trunc_glob(5, true, 1)),
+        );
+        assert_valid_rust(
+            snippet_idx + 1,
+            &make_nonempty_trunc_glob(5, false, 1),
+        );
+        snippet_idx += 2;
+        // POS: 확정 후보 + 후속 300단 별칭 절단(`next_mods` non-empty & `cap_truncated == true`) → 억제 해제되어 `helper` 본문 변경 시 회전.
+        assert_ne!(
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(300, true, 1), &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(300, true, 2), &["main_fn"]).unwrap(),
+            "#1153 validNB POS: non-empty truncated glob target must disable suppression and rotate on outer helper change"
+        );
+        // NEG: 절단 없는 확정 단일 경로(체인 10, cfg 분기 없음) → 확정 외부 값 별칭 억제가 유지되어 바깥 죽은 `helper` 본문 변경 시 무회전.
+        assert_eq!(
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(10, false, 1), &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(10, false, 2), &["main_fn"]).unwrap(),
+            "#1153 validNB NEG: non-truncated definite external glob target must keep suppressing dead outer helper"
+        );
+
+        // (d) 자격 경로 조상 매크로 확장(`anc_truncated`) 및 `ut_local` 절단 보존:
+        // 300단 별칭 체인 뒤에 없는 하위 모듈 `missing::call()`을 호출하거나 `use m300::next::call as c; c()`를 호출할 때
+        // 상한 위에서는 fail-closed로 로컬 `call` 후보를 보존해 회전(POS)하고, 상한 아래 무관 정의는 무회전(NEG).
+        let make_anc_trunc_qual = |chain_len: usize, call_val: u32| -> String {
+            let mut s = format!(
+                "pub fn call() -> u32 {{ {call_val} }} pub mod leaf {{}} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ m{chain_len}::next::missing::call() }}"
+            ));
+            s
+        };
+        assert_ne!(
+            buildsig::extract_fn_normalized(&make_anc_trunc_qual(300, 1), &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&make_anc_trunc_qual(300, 2), &["main_fn"]).unwrap(),
+            "#1153 validNB POS: truncated ancestor path in qualified call must fail closed and rotate"
+        );
+
         let _ = snippet_idx;
         let _ = fs::remove_dir_all(&dir);
     }

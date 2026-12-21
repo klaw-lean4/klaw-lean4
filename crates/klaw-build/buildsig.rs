@@ -5771,11 +5771,14 @@ fn resolve_item_in_inline_mod<'a>(
             // cfg 분기 모듈이 여럿이면 전부 합집합으로 탐색한다(#1135).
             let (next_mods, cap_truncated) =
                 resolve_inline_mod_path(scopes, use_index, m, &g.path);
+            if cap_truncated {
+                // 확정 후보가 일부 수집된 뒤 후속 분기에서 깊이/상태 상한에 걸려 단락된 경우에도
+                // 수집되지 않은 후보가 있을 수 있으므로 억제 근거(`mask_sup`)를 끈다(#1153 validNB).
+                found_truncated = true;
+                found_unresolvable_glob = true;
+            }
             if next_mods.is_empty() {
                 found_unresolvable_glob = true;
-                if cap_truncated {
-                    found_truncated = true;
-                }
                 // 글로브 대상 모듈 자체가 루트 매크로로 생성됐을 가능성.
                 if g.path.first().is_some_and(|p0| p0 == "crate")
                     && macro_scope_may_bind(use_index, usize::MAX, item_name)
@@ -10701,12 +10704,17 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                 // 모듈의 바인딩 가능 매크로 호출을 만나면
                                 // fail-closed 로 후보 확장을 수행한다.
                                 for k in (1..eff_segs.len()).rev() {
-                                    let (anc_mods, _) = resolve_inline_mod_path(
+                                    let (anc_mods, anc_truncated) = resolve_inline_mod_path(
                                         &enclosing_block,
                                         &use_index,
                                         origin_scope,
                                         &eff_segs[..k],
                                     );
+                                    if anc_truncated {
+                                        qualifier_is_local = true;
+                                        qual_expand_all = true;
+                                        break;
+                                    }
                                     if !anc_mods.is_empty() {
                                         let missing_seg = eff_segs[k].as_str();
                                         if anc_mods.iter().any(|(anc_mod, _)| {
@@ -10860,14 +10868,14 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         } else if eff_ut.is_empty() {
                             ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                         } else if eff_ut.len() >= 2 {
-                            !resolve_inline_mod_path(
+                            let (mods, trunc) = resolve_inline_mod_path(
                                 &enclosing_block,
                                 &use_index,
                                 ut.scope,
                                 &eff_ut[..eff_ut.len() - 1],
-                            )
-                            .0
-                            .is_empty()
+                            );
+                            trunc
+                                || !mods.is_empty()
                                 || matches!(
                                     eff_ut[0].as_str(),
                                     "Self" | "self" | "super" | "crate"
