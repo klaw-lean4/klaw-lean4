@@ -18553,36 +18553,182 @@ fn main() {
     #[test]
     fn issue_1078_block_scrutinee_iter_binding_scope_inv10() {
         use super::buildsig;
-        // 양성: 스크루티니 블록 안 plain `helper` 참조는 바인딩으로 섀도되지 않아야 한다.
-        let pos: [(&str, &str); 3] = [
+        // INV-03/NB-1: 스니펫이 무효 Rust로 바뀌어도 토큰 스캔만으로 통과하지 않도록
+        // 전건을 rustc 로 고정한다. let-chain(`&& let`/`&& true`) 포함이라 edition 2024.
+        // 각 스니펫은 `fn helper` 본문 1 -> 2 로 바꾼 쌍과 비교한다.
+        let dir = mk_temp_dir("issue_1078_valid_rust");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut snippet_idx = 0usize;
+        let mut check_pair = |label: &str, a: &str, rotate: bool| {
+            assert!(
+                a.contains("fn helper() -> u32 { 1 }"),
+                "{label}: snippet must carry the helper body marker: {a}"
+            );
+            let b = a.replacen("fn helper() -> u32 { 1 }", "fn helper() -> u32 { 2 }", 1);
+            for code in [a, b.as_str()] {
+                let rs = dir.join(format!("case_{snippet_idx}.rs"));
+                let rmeta = dir.join(format!("libcase_{snippet_idx}.rmeta"));
+                snippet_idx += 1;
+                fs::write(&rs, code).unwrap();
+                let out = Command::new(&rustc_bin)
+                    .args([
+                        "--edition",
+                        "2024",
+                        "--crate-type=lib",
+                        "--emit=metadata",
+                        "-o",
+                    ])
+                    .arg(&rmeta)
+                    .arg(&rs)
+                    .output()
+                    .expect("rustc must run for INV-03 valid-Rust test check");
+                assert!(
+                    out.status.success(),
+                    "{label}: test snippet must be valid Rust (rc=0): {code}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let out_a = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let out_b = buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap();
+            if rotate {
+                assert_ne!(
+                    out_a, out_b,
+                    "{label}: plain fn reference must rotate with same-file fn helper: {a}"
+                );
+            } else {
+                assert_eq!(
+                    out_a, out_b,
+                    "{label}: shadowed plain reference must not pull in same-named fn: {a}"
+                );
+            }
+        };
+
+        // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
+        // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
+        let pos: [(&str, &str); 11] = [
             (
-                "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+                "for block iter",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
             ),
             (
-                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
+                "if let block scrutinee",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } }",
             ),
             (
-                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
+                "while let block scrutinee",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 }",
+            ),
+            // BLK-1: 블록 뒤 후위 구문(.rev()/.map(...)/&& true/&& let)이 붙은 형태.
+            (
+                "for block iter .rev()",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
+            ),
+            (
+                "if let block scrutinee .map()",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) }.map(|v| v) { 1 } else { 0 } }",
+            ),
+            (
+                "if let block scrutinee && true",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && true { 1 } else { 0 } }",
+            ),
+            (
+                "if let block scrutinee && let",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(v) = Some(1u32) { let _ = v; 1 } else { 0 } }",
+            ),
+            // BLK-2: 스크루티니 블록 내부 `let helper`가 then 본문 바인딩으로 새면 안 된다.
+            (
+                "if block let does not leak to then",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if { let helper = 0u32; let _ = helper; true } { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "if let scrutinee block let does not leak to then",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 0u32; let _ = helper; Some(1u32) } { let _ = v; let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "match block scrutinee",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match { let f = helper; Some(f()) } { Some(helper) => 1, None => 0 } }",
+            ),
+            (
+                "if let struct pattern block scrutinee",
+                "fn helper() -> u32 { 1 } struct Foo { helper: u32 } pub fn main_fn() -> u32 { if let Foo { helper } = { let f = helper; Foo { helper: f() } } { 1 } else { 0 } }",
             ),
         ];
-        for (a, b) in pos {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "1078 positive control must rotate: {a}"
-            );
+        for (label, a) in pos {
+            check_pair(label, a, true);
         }
-        // 음성: 본문에서 바인딩을 plain 참조하면 같은 파일 fn 변경은 회전하지 않는다.
-        let neg_a = "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
-        let neg_b = "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(neg_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(neg_b, &["main_fn"]).unwrap(),
-            "1078 negative control must not rotate"
-        );
+
+        // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
+        // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
+        let neg: [(&str, &str); 10] = [
+            (
+                "for block iter body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
+            ),
+            (
+                "if let block scrutinee body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "while let block scrutinee body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } { let _ = helper; } 0 }",
+            ),
+            (
+                "if block let scoped to block",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if { let helper = 0u32; helper == 0 } { 1 } else { 0 } }",
+            ),
+            (
+                "if let scrutinee block let scoped to block",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 0u32; Some(helper) } { v + 1 } else { 0 } }",
+            ),
+            (
+                "for block iter .rev() body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 }.rev() { let _ = helper; } 0 }",
+            ),
+            (
+                "if let .map() body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32).map(|v| v) { helper + 1 } else { 0 } }",
+            ),
+            (
+                "if let && true body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32) && true { helper + 1 } else { 0 } }",
+            ),
+            (
+                "match .map() arm binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match Some(1u32).map(|v| v) { Some(helper) => helper + 1, None => 0 } }",
+            ),
+            (
+                "if let struct pattern body binding",
+                "fn helper() -> u32 { 1 } struct Foo { helper: u32 } pub fn main_fn() -> u32 { if let Foo { helper } = (Foo { helper: 1 }) { helper + 1 } else { 0 } }",
+            ),
+        ];
+        for (label, a) in neg {
+            check_pair(label, a, false);
+        }
+
+        // degrade 대조: 경계 확정 불가 헤더(클로저 반환형/range 끝/const generic/중첩 match)는
+        // 바인딩을 등록하지 않아 본문 plain 참조도 회전한다(과잉무효화 방향, 과소무효화 0).
+        let degrade: [(&str, &str); 4] = [
+            (
+                "closure return type scrutinee degrade",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
+            ),
+            (
+                "range-from iter degrade",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
+            ),
+            (
+                "const generic scrutinee degrade",
+                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
+            ),
+            (
+                "nested match scrutinee degrade",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = match Some(1u32) { Some(v) => Some(v), None => None } { helper + 1 } else { 0 } }",
+            ),
+        ];
+        for (label, a) in degrade {
+            check_pair(label, a, true);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
