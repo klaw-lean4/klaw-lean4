@@ -2436,7 +2436,11 @@ fn item_cfg_activation(toks: &[RustTok<'_>], item_idx: usize) -> Option<bool> {
     combined
 }
 
-fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<ParentCrateEnv, String> {
+fn extract_parent_crate_env(
+    parent_src: &str,
+    submod_name: &str,
+    known_siblings: &[(&str, &str)],
+) -> Result<ParentCrateEnv, String> {
     if submod_name.trim().is_empty() {
         return Err("상위 모듈의 대상 하위 모듈 이름이 비어 있습니다 (fail-closed)".to_string());
     }
@@ -2510,13 +2514,21 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
     let no_prelude_env = has_no_prelude_env_attr(&toks);
     let parent_idx = index_std_macro_shadows_with_env(&toks, &ParentCrateEnv::default());
     let mut submod_sites: Vec<(usize, usize)> = Vec::new();
+    let mut out_of_line_mod_sites: Vec<(usize, usize, String)> = Vec::new();
+    let mut mod_scope_stack: Vec<bool> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     for (i, t) in toks.iter().enumerate() {
         if t.is_punct("{") {
+            let in_mod = mod_scope_stack.last().copied().unwrap_or(true)
+                && paren_depth == 0
+                && bracket_depth == 0
+                && inline_mod_open_brace_name(&toks, i).is_some();
+            mod_scope_stack.push(in_mod);
             stack.push(i);
         } else if t.is_punct("}") {
+            mod_scope_stack.pop();
             stack.pop();
         } else if t.is_punct("(") {
             paren_depth += 1;
@@ -2543,6 +2555,23 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
                         "상위 모듈의 `mod {submod_name};` 선언 cfg 활성 상태를 판정할 수 없습니다 (fail-closed)"
                     ));
                 }
+            }
+        } else if mod_scope_stack.last().copied().unwrap_or(true)
+            && paren_depth == 0
+            && bracket_depth == 0
+            && t.is_ident("mod")
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| n.kind == RustTokKind::Ident)
+            && toks.get(i + 2).is_some_and(|p| p.is_punct(";"))
+        {
+            let mname = toks[i + 1].name();
+            if stack.is_empty() && mname == submod_name {
+                continue;
+            }
+            if item_cfg_activation(&toks, i) != Some(false) {
+                let mscope = stack.last().copied().unwrap_or(usize::MAX);
+                out_of_line_mod_sites.push((i, mscope, mname.to_string()));
             }
         }
     }
@@ -2581,6 +2610,93 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
                 {
                     parent_macro_idents.insert(t.name().to_string());
                 }
+            }
+        }
+    }
+    // #1140 BLK-N1: 상위 `lib.rs` 의 루트/인라인 모듈 스코프 매크로 호출(`include!("macros.rs")` 등)은
+    // 외부 파일에서 임의의 텍스트 매크로 또는 `#[macro_export]` 매크로를 주입할 수 있으므로
+    // `has_unbounded_macro_use` 와 와일드카드 텍스트 섀도잉(`None`)을 모두 켜서 fail-closed 로 닫는다.
+    let parent_has_mod_macro_call = parent_uses.macro_item_scopes.contains(&usize::MAX)
+        || parent_uses
+            .macro_item_scopes
+            .iter()
+            .any(|&sc| sc != usize::MAX && inline_mod_open_brace_name(&toks, sc).is_some());
+    if parent_has_mod_macro_call {
+        has_unbounded_macro_use = true;
+        if !textual_shadows.contains(&None) {
+            textual_shadows.push(None);
+        }
+    }
+    // #1140 BLK-N1: 상위 `lib.rs` 밖 파일(`mod mac;` 의 `mac.rs`, `inner/mac.rs`, 또는 `KlawPackSources` 형제 모듈)에
+    // 정의된 `#[macro_export]` / `#![macro_use]` 매크로를 반영한다.
+    // - 소스가 함께 전달된 형제 루트 모듈(`known_siblings`, 예: `conv`/`pickle`/`pyjson`)은 토큰화·균형 검증 후
+    //   실제 매크로 정의 본문 식별자·매크로 인자·`#![macro_use]` 여부를 정밀 수집해 무관한 함수 변경에 대한
+    //   과잉무효화를 막는다.
+    // - 소스가 전달되지 않은 미등록 아웃오브라인 모듈(`mod mac;` 또는 인라인 모듈 안의 `mod mac;`)은
+    //   본문을 알 수 없는 `#[macro_export]` 매크로를 정의할 수 있으므로 `has_unbounded_macro_use = true` 로
+    //   닫고, `mod <submod>;` 보다 앞에 놓인 루트 `mod mac;` 는 내부 `#![macro_use]` 도 가질 수 있으므로
+    //   텍스트 섀도잉(`None`)까지 함께 켠다(후행 미등록 `mod ext;` 는 Rust 규칙상 선행 모듈의 텍스트 스코프에는
+    //   노출되지 않으므로 텍스트 섀도잉은 켜지 않는다).
+    for (mpos, mscope, mname) in &out_of_line_mod_sites {
+        let precedes_submod = *mscope == usize::MAX
+            && submod_sites
+                .iter()
+                .any(|&(sub_pos, _)| *mpos < sub_pos);
+        let known_src = if *mscope == usize::MAX {
+            known_siblings
+                .iter()
+                .find(|&&(kname, _)| kname == mname.as_str())
+                .map(|&(_, src)| src)
+        } else {
+            None
+        };
+        if let Some(sib_src) = known_src {
+            let sib_raw = tokenize_rust(sib_src)
+                .map_err(|m| format!("형제 모듈 `{mname}` Rust 토큰화 실패: {m}"))?;
+            validate_rust_delimiter_balance(&sib_raw, &format!("형제 모듈 `{mname}`"))?;
+            let sib_toks = strip_cfg_test_items(&sib_raw);
+            validate_rust_delimiter_balance(
+                &sib_toks,
+                &format!("형제 모듈 `{mname}`(cfg(test) 제거 후)"),
+            )?;
+            let sib_idx = index_std_macro_shadows_with_env(&sib_toks, &ParentCrateEnv::default());
+            let sib_uses = index_rust_uses_with_env(&sib_toks, &ParentCrateEnv::default());
+            for id in sib_uses.macro_arg_idents {
+                parent_macro_idents.insert(id);
+            }
+            for d in index_rust_defs(&sib_toks) {
+                if d.kind == "macro" {
+                    for tk in &sib_toks[d.start..d.end.min(sib_toks.len())] {
+                        if tk.kind == RustTokKind::Ident
+                            && !is_rust_keyword(tk.text)
+                            && tk.text != "_"
+                        {
+                            parent_macro_idents.insert(tk.name().to_string());
+                        }
+                    }
+                }
+            }
+            let sib_has_mod_macro_call = sib_uses.macro_item_scopes.contains(&usize::MAX)
+                || sib_uses.macro_item_scopes.iter().any(|&sc| {
+                    sc != usize::MAX && inline_mod_open_brace_name(&sib_toks, sc).is_some()
+                });
+            let sib_has_root_inner_macro_use = sib_idx
+                .shadows
+                .iter()
+                .any(|s| s.textual && s.scope == usize::MAX && s.name.is_none());
+            if sib_has_mod_macro_call {
+                has_unbounded_macro_use = true;
+            }
+            if precedes_submod && (sib_has_root_inner_macro_use || sib_has_mod_macro_call) {
+                has_unbounded_macro_use = true;
+                if !textual_shadows.contains(&None) {
+                    textual_shadows.push(None);
+                }
+            }
+        } else {
+            has_unbounded_macro_use = true;
+            if precedes_submod && !textual_shadows.contains(&None) {
+                textual_shadows.push(None);
             }
         }
     }
@@ -6576,8 +6692,19 @@ pub fn extract_fn_normalized_with_parent(
     names: &[&str],
     parent_mod: Option<(&str, &str)>,
 ) -> Result<String, String> {
+    extract_fn_normalized_with_parent_and_siblings(src, names, parent_mod, &[])
+}
+
+pub fn extract_fn_normalized_with_parent_and_siblings(
+    src: &str,
+    names: &[&str],
+    parent_mod: Option<(&str, &str)>,
+    known_siblings: &[(&str, &str)],
+) -> Result<String, String> {
     let parent_env = match parent_mod {
-        Some((parent_src, submod_name)) => extract_parent_crate_env(parent_src, submod_name)?,
+        Some((parent_src, submod_name)) => {
+            extract_parent_crate_env(parent_src, submod_name, known_siblings)?
+        }
         None => ParentCrateEnv::default(),
     };
     let raw_toks = tokenize_rust(src).map_err(|m| format!("Rust 토큰화 실패: {m}"))?;
@@ -8185,7 +8312,7 @@ pub fn compute_stage_base_sigs(
     //   `parse_raw_ver` 에 포함하고, `conv.rs`·`pickle.rs`(레거시 `.pkl` ↔ JSON 변환·스트리밍)는 문맥 캐시와
     //   승격 경로를 결정하므로 `parse_ctx_ver` 에 포함한다(주석·공백·`#[cfg(test)]` 제외, 문법 오류 시 fail-closed).
     let semantic_ver = extract_const_str(pack.parse_pack_rs, "PACK_SEMANTIC_VER")?;
-    let parse_pack_semantic = extract_fn_normalized_with_parent(
+    let parse_pack_semantic = extract_fn_normalized_with_parent_and_siblings(
         pack.parse_pack_rs,
         &[
             "strip_dynamic_fields",
@@ -8194,6 +8321,11 @@ pub fn compute_stage_base_sigs(
             "ascii_decimal_digits",
         ],
         Some((pack.lib_rs, "parse_pack")),
+        &[
+            ("conv", pack.conv_rs),
+            ("pickle", pack.pickle_rs),
+            ("pyjson", pack.pyjson_rs),
+        ],
     )?;
     let pyjson_norm =
         normalize_required_rust_module("crates/klaw-pack/src/pyjson.rs", pack.pyjson_rs)?;

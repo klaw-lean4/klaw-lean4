@@ -20629,7 +20629,7 @@ fn main() {
             );
         };
 
-        // 음성 대조 6쌍: 일반 std 크레이트의 비표준 글로브 수입(모듈·함수 스코프,
+        // 음성 대조 9쌍: 일반 std 크레이트의 비표준 글로브 수입(모듈·함수 스코프,
         // 크레이트 내부 속성 동반 포함)과 `println!`이 함께 있어도, 또는 조건이 상시
         // 거짓인 `cfg_attr(any(), ...)` 속성이 있어도 무관한 `helper` 변경에
         // 서명이 회전하지 않는다(NB-1).
@@ -20685,7 +20685,7 @@ fn main() {
             );
         }
 
-        // 양성 대조 5쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
+        // 양성 대조 8쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
         // `#![no_implicit_prelude]` 환경과 모듈 외부 속성 `#[no_implicit_prelude]`·
         // `#[cfg_attr(not(any()), no_implicit_prelude)]` 아래의 글로브 매크로 섀도잉 탐지는 유지한다.
         let pos_pairs: [(&str, &str); 8] = [
@@ -20959,6 +20959,185 @@ fn main() {
             "comment/cfg(test)-only edits in valid parent lib.rs must leave stage sigs unchanged"
         );
         idx += 2;
+
+        // #1140 BLK-N1 INV-10 다중 파일 양성(5쌍)·음성 정밀도(3쌍) 대조:
+        // 부모 `lib.rs` 밖 파일(`mod mac;`의 `mac.rs`/`inner/mac.rs`, `KlawPackSources` 형제 `conv.rs`,
+        // 또는 `include!("macros.rs")`)에서 정의된 `#[macro_export]`/`#![macro_use]`/텍스트 매크로가
+        // `parse_pack.rs` 서명 회전에 누락 없이 반영되는지(과소무효화 0)와, 매크로 미보유 형제 아웃오브라인
+        // 모듈(`conv`/`pickle`/`pyjson`) 및 후행 무관 외부 모듈에서 불필요한 과잉무효화가 없는지 검증한다.
+        let assert_valid_multifile_crate =
+            |case_idx: usize, lib_src: &str, sub_src: &str, extras: &[(&str, &str)]| {
+                let sub_dir = dir.join(format!("mf_{case_idx}"));
+                fs::create_dir_all(&sub_dir).unwrap();
+                let lib_rs = sub_dir.join("lib.rs");
+                let sub_rs = sub_dir.join("parse_pack.rs");
+                let rmeta = sub_dir.join("libmf.rmeta");
+                fs::write(&lib_rs, lib_src).unwrap();
+                fs::write(&sub_rs, sub_src).unwrap();
+                for &(rel, content) in extras {
+                    let p = sub_dir.join(rel);
+                    if let Some(parent) = p.parent() {
+                        fs::create_dir_all(parent).unwrap();
+                    }
+                    fs::write(&p, content).unwrap();
+                }
+                let out = Command::new(&rustc_bin)
+                    .args([
+                        "--edition",
+                        "2021",
+                        "--crate-type=lib",
+                        "--emit=metadata",
+                        "-o",
+                    ])
+                    .arg(&rmeta)
+                    .arg(&lib_rs)
+                    .output()
+                    .expect("rustc must run for INV-03 BLK-N1 multi-file check");
+                assert!(
+                    out.status.success(),
+                    "BLK-N1 multi-file crate #{case_idx} must be valid Rust (rc=0):\nlib.rs:\n{lib_src}\nparse_pack.rs:\n{sub_src}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+        let compute_sig_with_conv = |lib_s: &str, sub_s: &str, conv_override: Option<&str>| {
+            let mut ps = test_pack_sources(sub_s);
+            ps.lib_rs = lib_s;
+            if let Some(c) = conv_override {
+                ps.conv_rs = c;
+            }
+            buildsig::compute_stage_base_sigs(
+                lock,
+                root_toml,
+                "",
+                TEST_CARGO_LOCK,
+                &ps,
+                main_rs,
+                "pipe",
+            )
+            .unwrap()
+        };
+        let mac_export_src =
+            "#[macro_export]\nmacro_rules! mk_bind { () => { use self::deep_h as helper; }; }\n";
+        let mac_inner_use_src =
+            "#![macro_use]\nmacro_rules! println { () => { use self::deep_h as helper; }; }\n";
+        let inc_macros_src =
+            "macro_rules! mk_bind { () => { use self::deep_h as helper; }; }\n";
+        let conv_with_export = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[macro_export]\nmacro_rules! mk_bind { () => { use self::deep_h as helper; }; }\n";
+        let stub_sibs: &[(&str, &str)] = &[
+            ("conv.rs", "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n"),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sibs_with_conv_export: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_export),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let blkn1_pos: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 5] = [
+            // (1) BLK-N1 재현 A: 아웃오브라인 `mod mac;` 파일의 `#[macro_export] macro_rules! mk_bind` + `crate::mk_bind!()`.
+            (
+                "mod mac;\npub mod parse_pack;\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+                None,
+                &[("mac.rs", mac_export_src)],
+            ),
+            // (2) BLK-N1 재현 B: `include!("macros.rs");` 외부 포함 매크로 + 무자격 `mk_bind!()`.
+            (
+                "include!(\"macros.rs\");\npub mod parse_pack;\n",
+                sub_nonstd_v1,
+                sub_nonstd_v2,
+                None,
+                &[("macros.rs", inc_macros_src)],
+            ),
+            // (3) 선행 아웃오브라인 `mod mac;` 내부 `#![macro_use] macro_rules! println` 텍스트 스코프 전파.
+            (
+                "mod mac;\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+                None,
+                &[("mac.rs", mac_inner_use_src)],
+            ),
+            // (4) `KlawPackSources` 형제 모듈(`conv.rs`)에 정의된 `#[macro_export]` 매크로 식별자 정밀 수집.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+                Some(conv_with_export),
+                sibs_with_conv_export,
+            ),
+            // (5) 인라인 모듈 내부 아웃오브라인 `pub mod inner { mod mac; }` (`inner/mac.rs`)의 `#[macro_export]`.
+            (
+                "pub mod inner { mod mac; }\npub mod parse_pack;\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+                None,
+                &[("inner/mac.rs", mac_export_src)],
+            ),
+        ];
+        for (lib_s, s1, s2, conv_ov, extras) in blkn1_pos {
+            assert_valid_multifile_crate(idx, lib_s, s1, extras);
+            assert_valid_multifile_crate(idx + 1, lib_s, s2, extras);
+            idx += 2;
+            let sig1 = compute_sig_with_conv(lib_s, s1, conv_ov);
+            let sig2 = compute_sig_with_conv(lib_s, s2, conv_ov);
+            assert_ne!(
+                sig1.parse_raw_ver, sig2.parse_raw_ver,
+                "BLK-N1 external/sibling macro binding must rotate parse_raw_ver:\n{lib_s}"
+            );
+            assert_ne!(
+                sig1.parse_ctx_ver, sig2.parse_ctx_ver,
+                "BLK-N1 external/sibling macro binding must rotate parse_ctx_ver:\n{lib_s}"
+            );
+        }
+
+        // BLK-N1 음성 정밀도 대조 3쌍:
+        // (1) 실제 `klaw-pack` 4모듈 구성(`conv`/`parse_pack`/`pickle`/`pyjson`)에서 `parse_pack.rs`가 로컬 빈 매크로
+        //     `noop!()`와 `println!`을 호출하더라도 미참조 `dead_bystander` 변경에 과잉 회전하지 않는다(`has_unbounded_macro_use == false`).
+        // (2) 형제 `conv.rs`에 무관한 `#[macro_export] macro_rules! mk_unused`가 있어도 `dead_bystander`는 끌려오지 않는다.
+        // (3) 미등록 후행 아웃오브라인 모듈(`pub mod parse_pack; mod ext_unrel;`)이 있어도 표준 `println!`만 쓰는 `parse_pack.rs`는 과잉 회전하지 않는다.
+        let sub_noop_neg_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; macro_rules! noop { () => {}; } #[allow(dead_code)] pub fn dead_bystander() -> u32 { 99 } pub fn strip_dynamic_fields() -> usize { noop!(); println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_noop_neg_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; macro_rules! noop { () => {}; } #[allow(dead_code)] pub fn dead_bystander() -> u32 { 100 } pub fn strip_dynamic_fields() -> usize { noop!(); println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let conv_with_unused_export = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[macro_export]\nmacro_rules! mk_unused { () => { let _ = 1u32; }; }\n";
+        let sibs_with_unused_export: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_unused_export),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let blkn1_neg: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 3] = [
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_noop_neg_v1,
+                sub_noop_neg_v2,
+                None,
+                stub_sibs,
+            ),
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_noop_neg_v1,
+                sub_noop_neg_v2,
+                Some(conv_with_unused_export),
+                sibs_with_unused_export,
+            ),
+            (
+                "pub mod parse_pack;\nmod ext_unrel;\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+                None,
+                &[("ext_unrel.rs", "#[allow(dead_code)] pub fn unrel() -> u32 { 1 }\n")],
+            ),
+        ];
+        for (lib_s, s1, s2, conv_ov, extras) in blkn1_neg {
+            assert_valid_multifile_crate(idx, lib_s, s1, extras);
+            assert_valid_multifile_crate(idx + 1, lib_s, s2, extras);
+            idx += 2;
+            let sig1 = compute_sig_with_conv(lib_s, s1, conv_ov);
+            let sig2 = compute_sig_with_conv(lib_s, s2, conv_ov);
+            assert_eq!(
+                sig1, sig2,
+                "BLK-N1 unrelated sibling/out-of-line module must not over-invalidate stage sigs:\n{lib_s}"
+            );
+        }
 
         // 단일 파일 BLK-2 INV-10 양성/음성 대조: 인라인 모듈 내부 속성 `#![macro_use]` 부모 스코프 전파.
         let sf_pos_v1 = "pub mod mac { #![macro_use] macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }";
