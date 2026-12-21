@@ -2095,7 +2095,12 @@ fn resolve_inline_mod_path_inner(
     } else if segs[0] == "self" {
         start_idx = 1;
     }
-    for seg in &segs[start_idx..] {
+    for (seg_idx, seg) in segs[start_idx..].iter().enumerate() {
+        // 블록 로컬 별칭·글로브는 접두사 없는 상대 경로의 첫 세그먼트에서만
+        // 적용된다(#1128 BLK-2). `crate::`/`self::`/`super::` 접두 경로나
+        // 후속 세그먼트(`crate::m::a`)에서는 동명 블록 별칭이 실제 모듈을
+        // 이기면 실제 피호출 변경이 서명을 회전시키지 못하는 과소무효화가 된다.
+        let allow_block_candidates = start_idx == 0 && seg_idx == 0;
         if seg == "self" {
             continue;
         } else if seg == "super" {
@@ -2133,7 +2138,8 @@ fn resolve_inline_mod_path_inner(
                 if let Some(cands) = use_index.aliases.get(seg.as_str()) {
                     for cand in cands.iter().filter(|cand| {
                         cand.scope == cur_mod
-                            || (scope_mod(scopes, cand.scope) == cur_mod
+                            || (allow_block_candidates
+                                && scope_mod(scopes, cand.scope) == cur_mod
                                 && scope_chain_contains(scopes, origin_scope, cand.scope))
                     }) {
                         let mut end = cand.roots.len();
@@ -2185,7 +2191,8 @@ fn resolve_inline_mod_path_inner(
                 visited_aliases.insert((cur_mod, seg.clone()));
                 for (g_scope, g_path) in &use_index.scoped_globs {
                     if *g_scope != cur_mod
-                        && !(scope_mod(scopes, *g_scope) == cur_mod
+                        && !(allow_block_candidates
+                            && scope_mod(scopes, *g_scope) == cur_mod
                             && scope_chain_contains(scopes, origin_scope, *g_scope))
                     {
                         continue;

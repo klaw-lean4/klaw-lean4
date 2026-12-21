@@ -19372,6 +19372,79 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1128_qualified_path_ignores_block_alias() {
+        use super::buildsig;
+        // #1128 BLK-2: 블록 로컬 별칭은 접두사 없는 상대 경로의 첫 세그먼트에서만
+        // 적용된다. `crate::a::*`·`self::a::*`·`super::a::*`와 후속 세그먼트
+        // (`crate::m::a::*`·`m::a::*`)에서는 동명 블록 별칭(`other as a`)이 실제
+        // 모듈 `a` 를 이기면 안 된다. 이름 변경 재수출(`real_h` -> `deep2_h`)로
+        // 고정해 해석 불가 글로브의 fail-closed 동명 보존으로 통과하지 않게 한다.
+        let dir = mk_temp_dir("inv10_1128_qualified");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}
+{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // `__D1__` = 블록 별칭 대상(`other::real_h` = `deep_h`) 본문,
+        // `__D2__` = 실제 자격 경로 대상(`a::real_h` = `deep2_h`) 본문.
+        let templates: [&str; 5] = [
+            "pub fn deep_h() -> u32 { __D1__ } pub fn deep2_h() -> u32 { __D2__ } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub use crate::deep2_h as real_h; } pub fn main_fn() -> u32 { use crate::other as a; use crate::a::*; real_h() }",
+            "pub fn deep_h() -> u32 { __D1__ } pub fn deep2_h() -> u32 { __D2__ } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub use crate::deep2_h as real_h; } pub fn main_fn() -> u32 { use crate::other as a; use self::a::*; real_h() }",
+            "pub fn deep_h() -> u32 { __D1__ } pub fn deep2_h() -> u32 { __D2__ } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub use crate::deep2_h as real_h; } pub mod m { pub fn main_fn() -> u32 { use crate::other as a; use super::a::*; real_h() } }",
+            "pub fn deep_h() -> u32 { __D1__ } pub fn deep2_h() -> u32 { __D2__ } pub mod other { pub use crate::deep_h as real_h; } pub mod m { pub mod a { pub use crate::deep2_h as real_h; } } pub fn main_fn() -> u32 { use crate::other as a; use crate::m::a::*; real_h() }",
+            "pub fn deep_h() -> u32 { __D1__ } pub fn deep2_h() -> u32 { __D2__ } pub mod other { pub use crate::deep_h as real_h; } pub mod m { pub mod a { pub use crate::deep2_h as real_h; } } pub fn main_fn() -> u32 { use crate::other as a; use m::a::*; real_h() }",
+        ];
+        let render = |tpl: &str, d1: u32, d2: u32| {
+            tpl.replace("__D1__", &d1.to_string())
+                .replace("__D2__", &d2.to_string())
+        };
+        let mut snippet_idx = 0usize;
+        for tpl in templates {
+            // 양성: 실제 피호출 `deep2_h` 본문 변경이 회전해야 한다.
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 1, 3));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "qualified-path callee change must rotate despite block alias: {a}"
+            );
+            // 음성: 블록 별칭 대상 `deep_h` 본문 변경은 회전시키지 않는다
+            // (자격 경로 해소가 정밀도를 유지함을 고정; None degrade 로는 통과 불가).
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 9, 2));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "block-alias target change must not rotate qualified path: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
         use super::buildsig;
         // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
