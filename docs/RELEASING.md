@@ -49,7 +49,7 @@
 
 1. 보안 업데이트 PR이 `main` 대상으로 열렸는지 확인합니다(`gh pr view <번호> --json baseRefName`).
 2. 베이스를 `develop`으로 바꿉니다: `gh pr edit <번호> --base develop`. 바꿀 수 없으면 PR을 닫고 같은 변경을 `develop`에서 다시 엽니다.
-3. 결합 범프가 나뉘었는지 봅니다. `codeql-action` init/autobuild/analyze와 `sha2`·`md-5`는 같은 버전이어야 하므로, 따로 온 PR은 순서대로 합치거나 한 PR로 합쳐서 합칩니다.
+3. 결합 범프가 나뉘었는지 봅니다. `codeql-action` init/autobuild/analyze와 `sha2`·`md-5`는 같은 버전이어야 하므로, 따로 온 PR은 순서대로 병합하거나 하나의 PR로 합쳐서 반영합니다.
 4. `klaw-gov sensitive-scan --diff`와 `git diff --check`를 통과시킨 뒤 리뷰를 거쳐 `develop`에 합칩니다. `main` 반영은 다음 릴리스 승격 때 함께 들어갑니다.
 
 ## 절차
