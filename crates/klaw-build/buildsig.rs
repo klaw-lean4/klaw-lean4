@@ -2175,6 +2175,26 @@ struct ScopedGlob {
     cfg_gated: bool,
 }
 
+/// 아이템/문장 경계 매크로 호출 1건(#1143 이식). 이름 민감 매크로 불확실성 판정에 쓴다.
+#[derive(Clone, Debug)]
+struct ItemMacroCall {
+    scope: usize,
+    macro_name: String,
+    arg_idents: Vec<String>,
+    /// 호출 인자에 `::*` 또는 `use ... *` 글로브 토큰이 직접 전달됐는지 여부.
+    arg_has_glob: bool,
+    /// 호출 인자 내부에 중첩된 매크로 호출 이름 목록(`wrap!(mk_glob!();)` 등).
+    arg_nested_macros: Vec<String>,
+}
+
+/// 로컬 `macro_rules!` 정의 본문의 이름 민감 판정용 요약(#1143 이식).
+#[derive(Default, Clone, Debug)]
+struct MacroDefBody {
+    idents: std::collections::BTreeSet<String>,
+    has_glob: bool,
+    has_nested_macro: bool,
+}
+
 #[derive(Default)]
 struct RustUseIndex {
     /// `use path::item as alias;` 또는 `use path::item;` → 바인딩 이름별 대상 목록.
@@ -2210,6 +2230,13 @@ struct RustUseIndex {
     /// 상위 모듈(`lib.rs`)에서 `#[macro_use] mod ext;`·`#[macro_use] extern crate ...;`처럼
     /// 본문을 알 수 없는 외부 매크로 스코프가 유입됐는지 여부(#1140 BLK-B).
     has_unbounded_macro_use: bool,
+    /// `[pub] extern crate foo [as bar];` 로 extern prelude 에 등록된 이름 집합
+    /// (선행 `::name::...` 로컬 재결박 판별용, #1143 이식).
+    extern_crate_bindings: std::collections::BTreeSet<String>,
+    /// 모듈·블록 아이템/문장 경계 매크로 호출 목록(#1143 이식).
+    item_macro_calls: Vec<ItemMacroCall>,
+    /// 로컬 `macro_rules!` 정의 본문 요약(매크로 이름별 합집합, #1143 이식).
+    macro_def_bodies: BTreeMap<String, MacroDefBody>,
 }
 
 /// 이름 바인딩을 만들지 않는 표준 식 전용 매크로. 블록 문장 경계에 있어도
@@ -2240,6 +2267,63 @@ fn is_std_expr_only_macro(name: &str) -> bool {
             | "dbg"
             | "compile_error"
     )
+}
+
+/// 로컬 `macro_rules!` 정의가 이름 `item_name` 을 스코프에 도입할 가능성이 있는지
+/// 보수적으로 판정한다(#1143 이식). 로컬 정의가 없으면(외부/절차 매크로) `true`,
+/// 정의 본문에 `*`(글로브)·중첩 매크로 호출·`item_name` 토큰이 있어도 `true` 다.
+/// 인자 내부 중첩 호출인 경우 표준 식 전용 매크로는 이름 바인딩을 만들지 않는다.
+fn local_macro_def_may_bind(
+    use_index: &RustUseIndex,
+    macro_name: &str,
+    item_name: &str,
+    is_nested_in_arg: bool,
+) -> bool {
+    match use_index.macro_def_bodies.get(macro_name) {
+        None => !(is_nested_in_arg && is_std_expr_only_macro(macro_name)),
+        Some(body) => {
+            body.has_glob || body.has_nested_macro || body.idents.contains(item_name)
+        }
+    }
+}
+
+/// 아이템/문장 매크로 호출 `mc` 가 이름 `item_name` 을(직접 정의·별칭 또는
+/// 글로브 `*` 를 통해) 스코프에 도입할 가능성이 있는지 판정한다(#1143 이식).
+fn macro_call_may_bind(use_index: &RustUseIndex, mc: &ItemMacroCall, item_name: &str) -> bool {
+    if mc.arg_has_glob || mc.arg_idents.iter().any(|a| a == item_name) {
+        return true;
+    }
+    if local_macro_def_may_bind(use_index, &mc.macro_name, item_name, false) {
+        return true;
+    }
+    mc.arg_nested_macros
+        .iter()
+        .any(|nm| local_macro_def_may_bind(use_index, nm, item_name, true))
+}
+
+/// 스코프 `scope` 의 매크로 호출이 이름 `item_name` 을 바인딩할 수 있는지
+/// 이름 민감하게 판정한다(#1143 이식). develop 의 스코프 단위 거친 판정
+/// (`macro_item_scopes` 존재만으로 전 이름 불확실)은 무관한 매크로가 있는
+/// 모듈의 확정 별칭까지 흔들어 음성 대조를 깨므로, 호출별 판정으로 좁힌다.
+/// 호출 기록이 없거나 본문을 알 수 없는 외부 매크로 유입이 있으면
+/// fail-closed 로 `true` 를 유지한다(과소무효화 0).
+fn macro_scope_may_bind(use_index: &RustUseIndex, scope: usize, item_name: &str) -> bool {
+    if !use_index.macro_item_scopes.contains(&scope) {
+        return false;
+    }
+    if use_index.has_unbounded_macro_use {
+        return true;
+    }
+    let mut saw_call = false;
+    for mc in &use_index.item_macro_calls {
+        if mc.scope == scope {
+            saw_call = true;
+            if macro_call_may_bind(use_index, mc, item_name) {
+                return true;
+            }
+        }
+    }
+    !saw_call
 }
 
 /// 표준 식 전용 매크로 이름이 로컬 매크로에 가려졌을 가능성(#1140 재검증 BLK).
@@ -3973,6 +4057,62 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
         has_unbounded_macro_use: parent_env.has_unbounded_macro_use,
         ..RustUseIndex::default()
     };
+    // 로컬 `macro_rules!` 정의 본문 요약 수집(#1143 이식): 이름 민감
+    // 매크로 불확실성 판정(`macro_scope_may_bind`)의 근거다.
+    {
+        let mut d = 0usize;
+        while d + 3 < toks.len() {
+            if toks[d].is_ident("macro_rules")
+                && toks[d + 1].is_punct("!")
+                && toks[d + 2].kind == RustTokKind::Ident
+                && (toks[d + 3].is_punct("{")
+                    || toks[d + 3].is_punct("(")
+                    || toks[d + 3].is_punct("["))
+            {
+                let (open_ch, close_ch) = match toks[d + 3].text {
+                    "(" => ("(", ")"),
+                    "[" => ("[", "]"),
+                    _ => ("{", "}"),
+                };
+                let body = out
+                    .macro_def_bodies
+                    .entry(toks[d + 2].name().to_string())
+                    .or_default();
+                let mut depth = 0i32;
+                let mut m = d + 3;
+                while m < toks.len() {
+                    if toks[m].is_punct(open_ch) {
+                        depth += 1;
+                    } else if toks[m].is_punct(close_ch) {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if toks[m].kind == RustTokKind::Ident {
+                            body.idents.insert(toks[m].name().to_string());
+                        }
+                        if toks[m].is_punct("*") {
+                            body.has_glob = true;
+                        }
+                        if toks[m].is_punct("!")
+                            && m > d + 3
+                            && toks[m - 1].kind == RustTokKind::Ident
+                            && !toks[m - 1].is_ident("macro_rules")
+                            && toks.get(m + 1).is_some_and(|n| {
+                                n.is_punct("(") || n.is_punct("[") || n.is_punct("{")
+                            })
+                        {
+                            body.has_nested_macro = true;
+                        }
+                    }
+                    m += 1;
+                }
+                d = m;
+            }
+            d += 1;
+        }
+    }
     let mut local_call_arg_idents = std::collections::BTreeSet::new();
     let mut i = 0usize;
     // 현재 토큰을 둘러싼 여는 `{` 의 스택. `use` 별칭의 가시 스코프를 기록한다.
@@ -4041,8 +4181,9 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                 let scope = scope_stack.last().map(|&(s, _)| s).unwrap_or(usize::MAX);
                 let vis = extract_item_vis(toks, start, i);
                 if toks.get(i + 3).is_some_and(|t| t.is_punct(";")) {
-                    out.non_value_bindings
-                        .push((scope, vis, toks[i + 2].name().to_string()));
+                    let bname = toks[i + 2].name().to_string();
+                    out.extern_crate_bindings.insert(bname.clone());
+                    out.non_value_bindings.push((scope, vis, bname));
                     i += 4;
                     continue;
                 } else if toks.get(i + 3).is_some_and(|t| t.is_ident("as"))
@@ -4050,8 +4191,9 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                     && toks.get(i + 5).is_some_and(|t| t.is_punct(";"))
                 {
                     if toks[i + 4].text != "_" {
-                        out.non_value_bindings
-                            .push((scope, vis, toks[i + 4].name().to_string()));
+                        let bname = toks[i + 4].name().to_string();
+                        out.extern_crate_bindings.insert(bname.clone());
+                        out.non_value_bindings.push((scope, vis, bname));
                     }
                     i += 6;
                     continue;
@@ -4168,6 +4310,9 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                     };
                     let mut depth = 0i32;
                     let mut m = j + 2;
+                    let mut arg_idents: Vec<String> = Vec::new();
+                    let mut arg_has_glob = false;
+                    let mut arg_nested_macros: Vec<String> = Vec::new();
                     while m < toks.len() {
                         if toks[m].is_punct(open_ch) {
                             depth += 1;
@@ -4176,15 +4321,51 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                             if depth == 0 {
                                 break;
                             }
-                        } else if toks[m].kind == RustTokKind::Ident
-                            && !is_rust_keyword(toks[m].text)
-                            && toks[m].text != "_"
-                        {
-                            let arg_name = toks[m].name().to_string();
-                            out.macro_arg_idents.insert(arg_name.clone());
-                            local_call_arg_idents.insert(arg_name);
+                        } else {
+                            if toks[m].kind == RustTokKind::Ident
+                                && !is_rust_keyword(toks[m].text)
+                                && toks[m].text != "_"
+                            {
+                                let arg_name = toks[m].name().to_string();
+                                out.macro_arg_idents.insert(arg_name.clone());
+                                local_call_arg_idents.insert(arg_name.clone());
+                                if !arg_idents.contains(&arg_name) {
+                                    arg_idents.push(arg_name);
+                                }
+                            }
+                            // 포워딩 매크로 인자의 직접 글로브·중첩 매크로 호출 수집
+                            // (#1143 R1 BLK-1: `wrap!(mk_glob!();)`, `wrap!(pub use ..::*;)`).
+                            if toks[m].is_punct("*")
+                                && (toks[m - 1].is_punct("::")
+                                    || toks[m - 1].is_ident("use")
+                                    || toks[m - 1].is_punct("{"))
+                            {
+                                arg_has_glob = true;
+                            }
+                            if toks[m].is_punct("!")
+                                && toks[m - 1].kind == RustTokKind::Ident
+                                && !is_rust_keyword(toks[m - 1].text)
+                                && !toks[m - 1].is_ident("macro_rules")
+                                && toks.get(m + 1).is_some_and(|n| {
+                                    n.is_punct("(") || n.is_punct("[") || n.is_punct("{")
+                                })
+                            {
+                                let nm = toks[m - 1].name().to_string();
+                                if !arg_nested_macros.contains(&nm) {
+                                    arg_nested_macros.push(nm);
+                                }
+                            }
                         }
                         m += 1;
+                    }
+                    if is_stmt_boundary {
+                        out.item_macro_calls.push(ItemMacroCall {
+                            scope,
+                            macro_name: toks[j].name().to_string(),
+                            arg_idents,
+                            arg_has_glob,
+                            arg_nested_macros,
+                        });
                     }
                 }
             }
@@ -4865,7 +5046,7 @@ fn first_seg_may_be_locally_shadowed(
         let cur_decl_mod = scope_mod(scopes, cur);
         // 매크로 호출이 있는 모듈은 동명 모듈·별칭·글로브 재수출을 생성할 수 있어
         // 첫 세그먼트가 로컬로 차폐될 가능성을 배제할 수 없다(INV-06 fail-closed).
-        if use_index.macro_item_scopes.contains(&cur) {
+        if macro_scope_may_bind(use_index, cur, seg) {
             return true;
         }
         if scopes
@@ -5297,7 +5478,7 @@ fn resolve_item_in_inline_mod<'a>(
         // 매크로 호출이 있는 모듈은 글로브 재수출·별칭·정의를 생성할 수 있어,
         // 문자 그대로의 항목이 없어도 이 이름이 그 모듈에서 바인딩될 가능성을
         // 배제할 수 없다(INV-06). 매칭으로 취급해 후보 확장을 강제한다.
-        if use_index.macro_item_scopes.contains(&m) {
+        if macro_scope_may_bind(use_index, m, item_name) {
             matched_any = true;
             found_unresolvable_glob = true;
             found_macro_may_bind = true;
@@ -5558,7 +5739,7 @@ fn resolve_item_in_inline_mod<'a>(
                 }
                 // 글로브 대상 모듈 자체가 루트 매크로로 생성됐을 가능성.
                 if g.path.first().is_some_and(|p0| p0 == "crate")
-                    && use_index.macro_item_scopes.contains(&usize::MAX)
+                    && macro_scope_may_bind(use_index, usize::MAX, item_name)
                 {
                     found_macro_may_bind = true;
                 }
@@ -5809,9 +5990,15 @@ fn follow_reexported_alias<'a>(
     // 대상 모듈·단일 세그먼트 대상이 매크로로 생성됐을 가능성: 별칭이 선언된 모듈이나
     // (crate 경로인 경우) 루트에 매크로 호출이 있으면 외부 값으로 확정하지 않는다.
     let macro_may_bind = !ut.leading_colon
-        && (use_index.macro_item_scopes.contains(&from_mod)
+        && (macro_scope_may_bind(use_index, from_mod, &ut.target)
+            || effective_roots
+                .first()
+                .is_some_and(|r| macro_scope_may_bind(use_index, from_mod, r))
             || (effective_roots.first().is_some_and(|r| r == "crate")
-                && use_index.macro_item_scopes.contains(&usize::MAX)));
+                && (macro_scope_may_bind(use_index, usize::MAX, &ut.target)
+                    || effective_roots
+                        .get(1)
+                        .is_some_and(|r| macro_scope_may_bind(use_index, usize::MAX, r)))));
     let term_binds_val = !macro_may_bind
         && !effective_cfg
         && alias_definitely_binds_value(ut, next_viewers, scopes, use_index, defs);
@@ -5875,7 +6062,7 @@ fn collect_active_use_targets<'a>(
         let caller_viewers: ViewerLca = scope_mod(scopes, cur_scope);
         // 이 스코프(모듈/루트)의 매크로 호출이 글로브 재수출·별칭·정의를 생성해
         // `ident` 를 바인딩할 수 있다(INV-06 fail-closed).
-        if use_index.macro_item_scopes.contains(&cur_scope) {
+        if macro_scope_may_bind(use_index, cur_scope, ident) {
             macro_may_bind = true;
             outer_allow_suppress = false;
         }
@@ -6006,11 +6193,9 @@ fn collect_active_use_targets<'a>(
                     glob_unresolvable = true;
                 }
                 // 글로브 대상 모듈 자체가 매크로로 생성됐을 가능성.
-                if use_index
-                    .macro_item_scopes
-                    .contains(&scope_mod(scopes, cur_scope))
+                if macro_scope_may_bind(use_index, scope_mod(scopes, cur_scope), ident)
                     || (g.path.first().is_some_and(|p0| p0 == "crate")
-                        && use_index.macro_item_scopes.contains(&usize::MAX))
+                        && macro_scope_may_bind(use_index, usize::MAX, ident))
                 {
                     macro_may_bind = true;
                 }
@@ -8978,6 +9163,53 @@ fn collect_fn_local_bindings(
 
 /// `::` 직전 토큰 인덱스 `before_colons_idx` 가 같은 파일 로컬 모듈·타입·`Self`/`self`/`super`/`crate`
 /// 자격자인지 판정한다. `S::<Option<u32>>::helper()`(`>>`)와 UFCS `<S as Tr>::helper()`까지 처리한다.
+/// 자격 경로 참조(`crate::a::helper`, `m::helper`, `::std::mem::size_of`)에서
+/// 마지막 세그먼트 앞의 경로 접두사를 추출한다(#1143 R1 BLK-2 이식).
+/// 반환값은 `(선행 :: 여부, 접두사 세그먼트 목록)`이며, 접두사가 식별자 경로가
+/// 아니거나(`Type::<T>::item`, `expr.method::item`) 추출할 수 없으면 `None`이다.
+fn extract_qualified_path_prefix(
+    toks: &[RustTok<'_>],
+    item_idx: usize,
+) -> Option<(bool, Vec<String>)> {
+    if item_idx < 2 || !toks[item_idx - 1].is_punct("::") {
+        return None;
+    }
+    let is_path_seg = |t: &RustTok<'_>| -> bool {
+        t.kind == RustTokKind::Ident
+            && (!is_rust_keyword(t.text)
+                || matches!(t.text, "self" | "super" | "crate" | "Self"))
+    };
+    if !is_path_seg(&toks[item_idx - 2]) {
+        return None;
+    }
+    let mut p = item_idx - 2;
+    while p >= 2 && toks[p - 1].is_punct("::") && is_path_seg(&toks[p - 2]) {
+        p -= 2;
+    }
+    let leading_colon = if p >= 1 && toks[p - 1].is_punct("::") {
+        if p >= 2
+            && (toks[p - 2].is_punct(">")
+                || toks[p - 2].is_punct(">>")
+                || toks[p - 2].is_punct(")")
+                || toks[p - 2].is_punct("]"))
+        {
+            return None;
+        }
+        true
+    } else if p >= 1 && toks[p - 1].is_punct(".") {
+        return None;
+    } else {
+        false
+    };
+    let mut segs = Vec::new();
+    let mut k = p;
+    while k <= item_idx - 2 {
+        segs.push(toks[k].name().to_string());
+        k += 2;
+    }
+    Some((leading_colon, segs))
+}
+
 fn is_local_path_qualifier(
     toks: &[RustTok<'_>],
     before_colons_idx: usize,
@@ -10152,10 +10384,19 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         } else if depth == 0 && toks[idx].is_punct(";") {
                             break;
                         } else if toks[idx].kind == RustTokKind::Ident
-                            && type_names.contains(toks[idx].name())
+                            && !is_rust_keyword(toks[idx].text)
+                            && !(idx > 0 && toks[idx - 1].is_ident("as"))
+                            && (def_kind == "macro"
+                                || type_names.contains(toks[idx].name()))
                         {
+                            // 매크로 정의 본문의 `use crate::deep_h as $dst;` 처럼
+                            // 별칭 이름이 메타변수로 가려진 재수출은 별칭 색인에
+                            // 잡히지 않으므로, 매크로 본문 `use` 경로의 이름은
+                            // fn 정의까지 포함한다(#1143 이식, fail-closed).
                             for (cand_idx, cand) in defs.iter().enumerate() {
-                                if cand.kind != "fn" && cand.name == toks[idx].name() {
+                                if (def_kind == "macro" || cand.kind != "fn")
+                                    && cand.name == toks[idx].name()
+                                {
                                     include_def(
                                         cand_idx,
                                         &defs,
@@ -10292,7 +10533,7 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                     continue;
                 }
 
-                let qualifier_is_local = if prev_is_colons && idx >= 2 {
+                let mut qualifier_is_local = if prev_is_colons && idx >= 2 {
                     is_local_path_qualifier(&toks, idx - 2, &is_local_qual_ident)
                 } else {
                     false
@@ -10307,7 +10548,253 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                 let mut has_definite_value_alias = false;
                 let mut has_definite_suppress_alias = false;
                 let mut has_uncertain_alias = false;
-                if !prev_is_dot && !prev_is_colons {
+                if !prev_is_dot && prev_is_colons {
+                    // 자격 경로 모듈 재수출·글로브 추적(#1143 R1 BLK-2 이식):
+                    // `crate::a::helper()`·`m::helper` 처럼 로컬 인라인 모듈을
+                    // 가리키는 경로는 대상 모듈의 재수출·명시/매크로 글로브를
+                    // 거쳐 원본 정의 이름을 후보에 합류시킨다. 선행 `::` 경로는
+                    // `extern crate` 재결박이 없는 한 외부 크레이트로 확정해
+                    // 동명 로컬 모듈·정의를 끌어오지 않는다.
+                    let mut qual_expand_macro = false;
+                    let mut qual_expand_all = false;
+                    match extract_qualified_path_prefix(&toks, idx) {
+                        None => candidate_names.push(ident),
+                        Some((true, segs))
+                            if !use_index.extern_crate_bindings.contains(&segs[0]) =>
+                        {
+                            qualifier_is_local = false;
+                        }
+                        Some((leading_colon, segs)) => {
+                            let mut eff_segs = segs;
+                            if leading_colon {
+                                eff_segs[0] = "crate".to_string();
+                            }
+                            let origin_scope = enclosing_block.enclosing_block[idx];
+                            let viewer_mod = scope_mod(&enclosing_block, origin_scope);
+                            let (target_mods, path_truncated) = resolve_inline_mod_path(
+                                &enclosing_block,
+                                &use_index,
+                                origin_scope,
+                                &eff_segs,
+                            );
+                            if path_truncated {
+                                qualifier_is_local = true;
+                                qual_expand_all = true;
+                                candidate_names.push(ident);
+                            } else if !target_mods.is_empty() {
+                                qualifier_is_local = true;
+                                let mut qual_val_bound = false;
+                                let mut qual_unres = false;
+                                let mut qual_cfg = false;
+                                let mut qual_definite_external = false;
+                                for (target_mod, target_uncertain) in target_mods {
+                                    let mut hits: AliasTargetList<'_> = Vec::new();
+                                    let mut in_stack: std::collections::BTreeSet<usize> =
+                                        std::collections::BTreeSet::new();
+                                    let mut done: AliasMemoMap<'_> = BTreeMap::new();
+                                    let (
+                                        _matched,
+                                        _free,
+                                        m_val,
+                                        m_unres,
+                                        m_macro,
+                                        m_cfg,
+                                        m_trunc,
+                                    ) = resolve_item_in_inline_mod(
+                                        target_mod,
+                                        viewer_mod,
+                                        target_uncertain,
+                                        ident,
+                                        true,
+                                        &enclosing_block,
+                                        &use_index,
+                                        &defs,
+                                        &mut hits,
+                                        &mut in_stack,
+                                        &mut done,
+                                    );
+                                    qual_val_bound |= m_val;
+                                    qual_unres |= m_unres;
+                                    qual_cfg |= m_cfg;
+                                    if m_macro {
+                                        qual_expand_macro = true;
+                                    }
+                                    if m_trunc {
+                                        qual_expand_all = true;
+                                    }
+                                    for (ut, sup, cfg_u, vw) in hits {
+                                        if ut.leading_colon {
+                                            if sup
+                                                && !cfg_u
+                                                && alias_definitely_binds_value(
+                                                    ut,
+                                                    vw,
+                                                    &enclosing_block,
+                                                    &use_index,
+                                                    &defs,
+                                                )
+                                            {
+                                                qual_definite_external = true;
+                                            }
+                                        } else if !candidate_names
+                                            .contains(&ut.target.as_str())
+                                        {
+                                            candidate_names.push(ut.target.as_str());
+                                        }
+                                    }
+                                }
+                                if qual_definite_external
+                                    && qual_val_bound
+                                    && !qual_unres
+                                    && !qual_cfg
+                                    && !qual_expand_macro
+                                    && !qual_expand_all
+                                {
+                                    // 확정 외부 값 재수출만 있으면 동명 로컬
+                                    // 정의를 후보에 넣지 않는다(억제 유지).
+                                    has_external_use_alias = true;
+                                } else if !candidate_names.contains(&ident) {
+                                    candidate_names.push(ident);
+                                }
+                            } else {
+                                // 매크로가 하위 모듈을 생성한 자격 경로
+                                // (`crate::a::sub::helper()`)도 조상 인라인
+                                // 모듈의 바인딩 가능 매크로 호출을 만나면
+                                // fail-closed 로 후보 확장을 수행한다.
+                                for k in (1..eff_segs.len()).rev() {
+                                    let (anc_mods, _) = resolve_inline_mod_path(
+                                        &enclosing_block,
+                                        &use_index,
+                                        origin_scope,
+                                        &eff_segs[..k],
+                                    );
+                                    if !anc_mods.is_empty() {
+                                        let missing_seg = eff_segs[k].as_str();
+                                        if anc_mods.iter().any(|(anc_mod, _)| {
+                                            macro_scope_may_bind(&use_index, *anc_mod, ident)
+                                                || macro_scope_may_bind(
+                                                    &use_index,
+                                                    *anc_mod,
+                                                    missing_seg,
+                                                )
+                                        }) {
+                                            qualifier_is_local = true;
+                                            qual_expand_macro = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                candidate_names.push(ident);
+                            }
+                        }
+                    }
+                    if qual_expand_macro {
+                        // 매크로 글로브·재수출 불확실성 후보 확장: 비자격 참조의
+                        // `macro_may_bind` 확장과 같은 집합으로 넓힌다(fail-closed).
+                        has_external_use_alias = false;
+                        {
+                            // 이름 큐 확장: 참조 이름에서 시작해 별칭 말단
+                            // 이름을 다시 씨앗으로 넣어 재별칭 체인
+                            // (`my_h -> helper -> deep_h`)까지 따라간다.
+                            let mut seed_queue: Vec<String> = vec![ident.to_string()];
+                            let mut seen_seeds: std::collections::BTreeSet<String> =
+                                std::collections::BTreeSet::new();
+                            while let Some(seed) = seed_queue.pop() {
+                                if !seen_seeds.insert(seed.clone()) {
+                                    continue;
+                                }
+                                if let Some(targets) =
+                                    use_index.aliases.get(seed.as_str())
+                                {
+                                    for ut in targets {
+                                        if !ut.leading_colon {
+                                            if !candidate_names
+                                                .contains(&ut.target.as_str())
+                                            {
+                                                candidate_names.push(ut.target.as_str());
+                                            }
+                                            if !seen_seeds.contains(&ut.target) {
+                                                seed_queue.push(ut.target.clone());
+                                            }
+                                        }
+                                        let mut hits: AliasTargetList<'_> = Vec::new();
+                                        let mut in_stack: std::collections::BTreeSet<usize> =
+                                            std::collections::BTreeSet::new();
+                                        let mut done: AliasMemoMap<'_> = BTreeMap::new();
+                                        follow_reexported_alias(
+                                            ut,
+                                            false,
+                                            scope_mod(
+                                                &enclosing_block,
+                                                enclosing_block.enclosing_block[idx],
+                                            ),
+                                            false,
+                                            &enclosing_block,
+                                            &use_index,
+                                            &defs,
+                                            &mut hits,
+                                            &mut in_stack,
+                                            &mut done,
+                                        );
+                                        for (hut, _, _, _) in hits {
+                                            if !hut.leading_colon {
+                                                if !candidate_names
+                                                    .contains(&hut.target.as_str())
+                                                {
+                                                    candidate_names
+                                                        .push(hut.target.as_str());
+                                                }
+                                                if !seen_seeds.contains(&hut.target) {
+                                                    seed_queue.push(hut.target.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for d in &defs {
+                            if d.kind == "macro"
+                                && !candidate_names.contains(&d.name.as_str())
+                            {
+                                candidate_names.push(d.name.as_str());
+                            }
+                        }
+                        let mut saw_relevant_call = false;
+                        for mc in &use_index.item_macro_calls {
+                            if macro_call_may_bind(&use_index, mc, ident) {
+                                saw_relevant_call = true;
+                                for arg in &mc.arg_idents {
+                                    if !candidate_names.contains(&arg.as_str()) {
+                                        candidate_names.push(arg.as_str());
+                                    }
+                                }
+                            }
+                        }
+                        if !saw_relevant_call {
+                            for arg in &use_index.macro_arg_idents {
+                                if !candidate_names.contains(&arg.as_str()) {
+                                    candidate_names.push(arg.as_str());
+                                }
+                            }
+                        }
+                        if use_index.has_unbounded_macro_use {
+                            for d in &defs {
+                                if !candidate_names.contains(&d.name.as_str()) {
+                                    candidate_names.push(d.name.as_str());
+                                }
+                            }
+                        }
+                    }
+                    if qual_expand_all {
+                        has_external_use_alias = false;
+                        for d in &defs {
+                            if !candidate_names.contains(&d.name.as_str()) {
+                                candidate_names.push(d.name.as_str());
+                            }
+                        }
+                    }
+                } else if !prev_is_dot {
                     let (active_targets, macro_may_bind, chain_truncated) =
                         collect_active_use_targets(
                             ident,
@@ -10431,10 +10918,68 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         // 그 집합으로 후보를 확장하고
                         // 외부 별칭 억제를 끈다(INV-06 fail-closed, 과잉 무효화 허용).
                         has_external_use_alias = false;
-                        for targets in use_index.aliases.values() {
-                            for ut in targets {
-                                if !candidate_names.contains(&ut.target.as_str()) {
-                                    candidate_names.push(ut.target.as_str());
+                        // 이 이름으로 바인딩된 별칭 체인의 말단 이름만 확장한다
+                        // (#1143 이름 민감 확장). 파일 전체 별칭 말단을 넣으면
+                        // 무관한 참조(터보피시 `u8` 등)가 동명 재수출 피호출자를
+                        // 끌어와 음성 대조가 깨진다.
+                        {
+                            // 이름 큐 확장: 참조 이름에서 시작해 별칭 말단
+                            // 이름을 다시 씨앗으로 넣어 재별칭 체인
+                            // (`my_h -> helper -> deep_h`)까지 따라간다.
+                            let mut seed_queue: Vec<String> = vec![ident.to_string()];
+                            let mut seen_seeds: std::collections::BTreeSet<String> =
+                                std::collections::BTreeSet::new();
+                            while let Some(seed) = seed_queue.pop() {
+                                if !seen_seeds.insert(seed.clone()) {
+                                    continue;
+                                }
+                                if let Some(targets) =
+                                    use_index.aliases.get(seed.as_str())
+                                {
+                                    for ut in targets {
+                                        if !ut.leading_colon {
+                                            if !candidate_names
+                                                .contains(&ut.target.as_str())
+                                            {
+                                                candidate_names.push(ut.target.as_str());
+                                            }
+                                            if !seen_seeds.contains(&ut.target) {
+                                                seed_queue.push(ut.target.clone());
+                                            }
+                                        }
+                                        let mut hits: AliasTargetList<'_> = Vec::new();
+                                        let mut in_stack: std::collections::BTreeSet<usize> =
+                                            std::collections::BTreeSet::new();
+                                        let mut done: AliasMemoMap<'_> = BTreeMap::new();
+                                        follow_reexported_alias(
+                                            ut,
+                                            false,
+                                            scope_mod(
+                                                &enclosing_block,
+                                                enclosing_block.enclosing_block[idx],
+                                            ),
+                                            false,
+                                            &enclosing_block,
+                                            &use_index,
+                                            &defs,
+                                            &mut hits,
+                                            &mut in_stack,
+                                            &mut done,
+                                        );
+                                        for (hut, _, _, _) in hits {
+                                            if !hut.leading_colon {
+                                                if !candidate_names
+                                                    .contains(&hut.target.as_str())
+                                                {
+                                                    candidate_names
+                                                        .push(hut.target.as_str());
+                                                }
+                                                if !seen_seeds.contains(&hut.target) {
+                                                    seed_queue.push(hut.target.clone());
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -10443,11 +10988,26 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                 candidate_names.push(d.name.as_str());
                             }
                         }
-                        // 매크로 호출 인자로만 등장하는 원본 이름도 후보에 포함한다
-                        // (`mk_alias!(crate::deep_h)` 의 `deep_h`, #1140 BLK-1).
-                        for arg in &use_index.macro_arg_idents {
-                            if !candidate_names.contains(&arg.as_str()) {
-                                candidate_names.push(arg.as_str());
+                        // 이 이름을 바인딩할 수 있는 매크로 호출 인자로만 등장하는
+                        // 원본 이름도 후보에 포함한다(`mk_reexport!(deep_h, helper)`
+                        // 의 `deep_h`, #1140 BLK-1). 관련 호출 기록이 없으면
+                        // (상위 환경 유입 등) 전체 인자 이름으로 fail-closed 한다.
+                        let mut saw_relevant_call = false;
+                        for mc in &use_index.item_macro_calls {
+                            if macro_call_may_bind(&use_index, mc, ident) {
+                                saw_relevant_call = true;
+                                for arg in &mc.arg_idents {
+                                    if !candidate_names.contains(&arg.as_str()) {
+                                        candidate_names.push(arg.as_str());
+                                    }
+                                }
+                            }
+                        }
+                        if !saw_relevant_call {
+                            for arg in &use_index.macro_arg_idents {
+                                if !candidate_names.contains(&arg.as_str()) {
+                                    candidate_names.push(arg.as_str());
+                                }
                             }
                         }
                         if use_index.has_unbounded_macro_use {
@@ -10513,10 +11073,11 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
 
                 if prev_is_colons {
                     if qualifier_is_local {
-                        // 로컬 자격 경로(`inner::helper()`, `S::<Option<u32>>::helper()`, `x.map(Self::helper)` 등):
-                        // 호출 여부와 무관하게 같은 이름 정의(fn 및 비-fn)를 전부 포함한다(#1060 BLK-2a, BLK-2b).
+                        // 로컬 자격 경로(`inner::helper()`, `crate::a::helper()`, `S::<Option<u32>>::helper()`, `x.map(Self::helper)` 등):
+                        // 호출 여부와 무관하게 후보 이름(모듈 재수출·매크로 글로브
+                        // 확장 포함, #1143 BLK-2) 정의(fn 및 비-fn)를 전부 포함한다(#1060 BLK-2a, BLK-2b).
                         for (cand_idx, cand) in defs.iter().enumerate() {
-                            if cand.name == ident {
+                            if candidate_names.contains(&cand.name.as_str()) {
                                 found = true;
                                 include_def(
                                     cand_idx,
