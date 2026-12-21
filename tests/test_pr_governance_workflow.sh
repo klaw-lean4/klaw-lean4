@@ -22,6 +22,10 @@ grep -Eq '^  kernel-replay:$' "$ci" || fail 'kernel-replay job missing from code
 grep -Fq 'name: CI' "$gov" || fail 'governance workflow must preserve the CI check context'
 grep -Eq '^  push:$' "$gov" || fail 'governance workflow must still run on push'
 grep -Fq 'types: [opened, synchronize, reopened, edited, labeled, unlabeled]' "$gov" || fail 'governance workflow does not cover PR open/sync/reopen/edit/label events'
+# Stack PRs target dev/** bases; without the glob the required governance
+# check never attaches to them (INV-03). Push stays develop/main only.
+grep -Fq 'branches: [develop, main, "dev/**"]' "$gov" || fail 'governance workflow does not attach to dev/** stack PR bases'
+grep -A1 -E '^  push:$' "$gov" | grep -Fq 'branches: [develop, main]' || fail 'governance push trigger widened beyond develop/main'
 grep -Eq '^  governance:$' "$gov" || fail 'governance job missing'
 grep -Fq "if: github.event_name == 'pull_request'" "$gov" || fail 'PR contract step must not run on push'
 ! grep -Eq '^  (check|kernel-replay):' "$gov" || fail 'governance-only workflow must not create code-check jobs'
