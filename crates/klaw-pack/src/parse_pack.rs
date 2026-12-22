@@ -5,7 +5,11 @@
 //!   압축 저장하여 --date 기준일 변경·skeleton()/context_view() 수정 시에도 재사용된다.
 //! - 신규 기록은 자기서술형 KPK3(zstd(2), `CODEC_ZSTD`) 단일 파일 Pack 이다.
 //!   [파일 헤더][레코드들][Footer Index(KIX2)][Footer trailer(KEND)] 순서이며 파일 전체를
-//!   고유 임시 파일 + sync_all + rename 으로 한 번에 원자 교체한다.
+//!   고유 임시 파일 + rename 으로 한 번에 원자 교체한다. 버킷 파일군은 INV-07 등급 C 다:
+//!   파일별 sync 없이 전체 버킷 flush+close+rename -> Linux `syncfs` + 부모 디렉터리
+//!   `sync_all` 배치 장벽 -> `_manifest.json` 등급 A(파일 sync_all+close+rename+디렉터리
+//!   sync_all) 원자 커밋 순서를 엄격히 지킨다(#1163). 장벽 실패 시 매니페스트를 커밋하지
+//!   않으므로(fail-closed) 미증명 버킷은 재개 시 해시 불일치로 재빌드·자가치유된다.
 //! - 레코드 헤더는 코덱·레벨·스키마 버전·청크 크기·프레임 수·원본 길이·원본 SHA-256·
 //!   키 SHA-256·원본 CRC32·전체 길이·헤더 CRC32 를 자기서술형으로 기록하고, 해제 후
 //!   체크섬과 SHA-256 을 다시 검증한다(불일치 시 경고 후 안전 Miss → 재파싱·재기록, 침묵 사용 금지).
@@ -156,45 +160,119 @@ pub fn unique_tmp(dst: &Path) -> PathBuf {
     dst.with_file_name(format!("{name}.{pid}.{seq}.{nanos}.tmp"))
 }
 
-fn sync_parent_dir(_dst: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = _dst.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
+/// INV-07 동기화 등급별 실측 카운터(#1163). 스토어 인스턴스 단위라 병렬 테스트에서도
+/// 결정적으로 셀 수 있다. `file_sync_all` 은 등급 A 매니페스트와 syncfs 폴백에서만,
+/// `dir_sync_all` 은 등급 C 장벽과 등급 A 커밋에서만 증가해야 한다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub tier_c_bucket_writes: u64,
+    pub file_sync_all: u64,
+    pub dir_sync_all: u64,
+    pub syncfs_calls: u64,
+    pub syncfs_fallbacks: u64,
+}
+
+/// 테스트 전용 syncfs 장벽 실패 주입(#1163). 장벽은 `put_batch` 호출 스레드에서
+/// 순차 실행되므로 thread_local 로 충분하고 병렬 테스트와 간섭하지 않는다.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncfsInject {
+    /// syncfs 만 실패시켜 파일별 sync_all 폴백 경로를 강제한다.
+    FailSyncfsOnly,
+    /// syncfs 와 폴백 파일 sync 를 모두 실패시켜 fail-closed 를 강제한다.
+    FailAllBarrierSyncs,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCFS_INJECT: std::cell::Cell<Option<SyncfsInject>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn syncfs_inject() -> Option<SyncfsInject> {
+    SYNCFS_INJECT.with(|c| c.get())
+}
+
+/// 고유 임시 파일을 `create_new` 로만 만든다. 이름 충돌(`AlreadyExists`)이면 새 고유
+/// 이름으로 재시도할 뿐, 기존 파일을 절단하는 `File::create` 폴백은 절대 쓰지 않는다
+/// (#1163: 절단 폴백은 다른 라이터의 임시 파일·스테일 잔재를 침묵 파괴할 수 있다).
+fn create_new_tmp_with<F: FnMut() -> PathBuf>(mut next_candidate: F) -> Result<(PathBuf, File), String> {
+    let mut last_collision: Option<PathBuf> = None;
+    for _ in 0..32 {
+        let tmp = next_candidate();
+        match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(tmp);
+            }
+            Err(e) => {
+                return Err(format!("pack 임시 파일 생성 실패 ({}): {e}", tmp.display()));
             }
         }
     }
+    Err(format!(
+        "pack 임시 파일 create_new 재시도 소진 (마지막 충돌: {})",
+        last_collision.map(|p| p.display().to_string()).unwrap_or_default()
+    ))
 }
 
-fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+fn create_unique_tmp_file(dst: &Path) -> Result<(PathBuf, File), String> {
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("pack 디렉터리 생성 실패 ({}): {e}", parent.display()))?;
         }
     }
-    let tmp = unique_tmp(dst);
-    let res = (|| -> Result<(), String> {
-        let mut f = match OpenOptions::new().create_new(true).write(true).open(&tmp) {
-            Ok(f) => f,
-            Err(_) => File::create(&tmp)
-                .map_err(|e| format!("pack 임시 파일 생성 실패 ({}): {e}", tmp.display()))?,
-        };
-        f.write_all(bytes)
-            .map_err(|e| format!("pack 임시 파일 쓰기 실패 ({}): {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("pack 임시 파일 sync 실패 ({}): {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, dst)
-            .map_err(|e| format!("pack 원자적 교체 실패 ({}): {e}", dst.display()))?;
-        sync_parent_dir(dst);
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    create_new_tmp_with(|| unique_tmp(dst))
+}
+
+/// 디렉터리 항목(rename·삭제)의 내구성을 강제한다. 실패를 침묵 무시하지 않고
+/// 호출자에게 전파해 매니페스트 커밋을 fail-closed 로 막는다(INV-07 등급 A/C 장벽).
+fn sync_dir_strict(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let d = File::open(dir)
+            .map_err(|e| format!("pack 디렉터리 열기 실패 ({}): {e}", dir.display()))?;
+        d.sync_all()
+            .map_err(|e| format!("pack 디렉터리 sync 실패 ({}): {e}", dir.display()))?;
     }
-    res
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Linux `syncfs(2)`: 디렉터리가 속한 파일시스템 전체의 더티 데이터를 한 번에
+/// 내구화한다. 신규 의존성 없이 libc 심볼을 직접 선언한다(공급망 고정 INV-08).
+/// 비-Linux 에서는 `Unsupported` 를 돌려 호출자가 파일별 sync 폴백을 타게 한다.
+fn syncfs_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if syncfs_inject().is_some() {
+        return Err(std::io::Error::other("주입된 syncfs 실패 (#1163 테스트)"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        let d = File::open(dir)?;
+        // SAFETY: fd 는 열린 디렉터리 핸들이며 호출 동안 유효하다. syncfs 는
+        // fd 가 속한 파일시스템을 동기화할 뿐 메모리를 건드리지 않는다.
+        let rc = unsafe { syncfs(d.as_raw_fd()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "syncfs 는 Linux 전용",
+        ))
+    }
 }
 
 fn parse_valid_sha64(sha_hex: &str) -> Option<String> {
@@ -1126,6 +1204,8 @@ pub struct ParsePackStore {
     /// 유효한 `_manifest.json` 의 원시 바이트(`fs::read`) → 파싱 결과 캐시(#1104).
     /// 메타데이터 지문(`stat`)에 의존하지 않고 매번 읽은 원시 바이트가 완전히 같을 때만 `serde_json` 재파싱을 생략한다.
     manifest_cache: Mutex<Option<(Vec<u8>, PackManifest)>>,
+    /// INV-07 등급별 동기화 실측 카운터(#1163).
+    sync_stats: Mutex<SyncStats>,
 }
 
 #[derive(Default)]
@@ -1149,12 +1229,122 @@ impl ParsePackStore {
             idx_sha_cache: Mutex::new(HashMap::new()),
             verified_cache: Mutex::new(HashMap::new()),
             manifest_cache: Mutex::new(None),
+            sync_stats: Mutex::new(SyncStats::default()),
         }
     }
 
     #[allow(dead_code)]
     pub fn root_dir(&self) -> &Path {
         &self.root
+    }
+
+    /// 이 스토어 인스턴스가 수행한 INV-07 동기화 등급별 횟수 스냅샷(#1163 실측).
+    pub fn sync_stats(&self) -> SyncStats {
+        self.sync_stats.lock().map(|g| *g).unwrap_or_default()
+    }
+
+    fn record_sync<F: FnOnce(&mut SyncStats)>(&self, f: F) {
+        if let Ok(mut g) = self.sync_stats.lock() {
+            f(&mut g);
+        }
+    }
+
+    /// 등급 A 원자 커밋(INV-07): create_new tmp -> write -> 파일 sync_all -> close ->
+    /// rename -> 부모 디렉터리 sync_all. `_manifest.json` 전용이며 어느 단계 실패도
+    /// 침묵 통과하지 않는다.
+    fn atomic_write_tier_a(&self, dst: &Path, bytes: &[u8]) -> Result<(), String> {
+        let (tmp, mut f) = create_unique_tmp_file(dst)?;
+        let res = (|| -> Result<(), String> {
+            f.write_all(bytes)
+                .map_err(|e| format!("pack 임시 파일 쓰기 실패 ({}): {e}", tmp.display()))?;
+            f.flush()
+                .map_err(|e| format!("pack 임시 파일 flush 실패 ({}): {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("pack 임시 파일 sync 실패 ({}): {e}", tmp.display()))?;
+            self.record_sync(|st| st.file_sync_all += 1);
+            drop(f);
+            fs::rename(&tmp, dst)
+                .map_err(|e| format!("pack 원자적 교체 실패 ({}): {e}", dst.display()))?;
+            let parent = dst.parent().filter(|p| !p.as_os_str().is_empty());
+            if let Some(parent) = parent {
+                sync_dir_strict(parent)?;
+                self.record_sync(|st| st.dir_sync_all += 1);
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    /// 등급 C 버킷 쓰기(INV-07, #1163): create_new tmp -> write -> flush -> close ->
+    /// rename 만 수행하고 파일·디렉터리 sync 는 하지 않는다. 내구성은 뒤이은
+    /// `tier_c_barrier`(syncfs + 디렉터리 sync_all)와 등급 A 매니페스트 커밋이
+    /// 보장하며, 장벽·커밋 전 크래시 시 버킷은 매니페스트 해시와 불일치해
+    /// 재개 경로에서 재빌드된다(과소무효화 0 > 재개 > 속도).
+    fn atomic_write_tier_c(&self, dst: &Path, bytes: &[u8]) -> Result<(), String> {
+        let (tmp, mut f) = create_unique_tmp_file(dst)?;
+        let res = (|| -> Result<(), String> {
+            f.write_all(bytes)
+                .map_err(|e| format!("pack 임시 파일 쓰기 실패 ({}): {e}", tmp.display()))?;
+            f.flush()
+                .map_err(|e| format!("pack 임시 파일 flush 실패 ({}): {e}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, dst)
+                .map_err(|e| format!("pack 원자적 교체 실패 ({}): {e}", dst.display()))?;
+            self.record_sync(|st| st.tier_c_bucket_writes += 1);
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    /// 등급 C 배치 장벽(INV-07, #1163): 전체 버킷 rename 완료 후, 등급 A 매니페스트
+    /// 커밋 전에 Linux `syncfs` + 부모 디렉터리 `sync_all` 을 수행한다.
+    /// syncfs 오류(미지원 파일시스템·비-Linux 포함) 시 버킷 파일별 `sync_all`
+    /// 폴백으로 내구성을 회복하고, 폴백까지 실패하면 오류를 반환해 매니페스트
+    /// 커밋을 막는다(fail-closed). 버킷 수가 늘어도 장벽 sync 횟수는 상수다.
+    fn tier_c_barrier(&self, bucket_paths: &[PathBuf]) -> Result<(), String> {
+        if bucket_paths.is_empty() {
+            return Ok(());
+        }
+        match syncfs_dir(&self.root) {
+            Ok(()) => {
+                self.record_sync(|st| st.syncfs_calls += 1);
+            }
+            Err(e) => {
+                self.record_sync(|st| {
+                    st.syncfs_calls += 1;
+                    st.syncfs_fallbacks += 1;
+                });
+                eprintln!(
+                    "[주의] parse_pack syncfs 장벽 실패 ({}): {e} — 버킷 파일별 sync 폴백으로 전환합니다",
+                    self.root.display()
+                );
+                for path in bucket_paths {
+                    #[cfg(test)]
+                    if syncfs_inject() == Some(SyncfsInject::FailAllBarrierSyncs) {
+                        return Err(
+                            "pack syncfs 장벽과 파일별 sync 폴백이 모두 실패해 매니페스트 커밋을 중단합니다"
+                                .to_string(),
+                        );
+                    }
+                    let f = File::open(path).map_err(|err| {
+                        format!("pack 버킷 열기 실패 ({}): {err}", path.display())
+                    })?;
+                    f.sync_all().map_err(|err| {
+                        format!("pack 버킷 sync 폴백 실패 ({}): {err}", path.display())
+                    })?;
+                    self.record_sync(|st| st.file_sync_all += 1);
+                }
+            }
+        }
+        sync_dir_strict(&self.root)?;
+        self.record_sync(|st| st.dir_sync_all += 1);
+        Ok(())
     }
 
     fn bucket_path(&self, bucket: u8) -> PathBuf {
@@ -1347,7 +1537,7 @@ impl ParsePackStore {
         }
         let bytes = disk.encode()?;
         self.clear_manifest_cache();
-        atomic_write(&mp, &bytes)?;
+        self.atomic_write_tier_a(&mp, &bytes)?;
         self.cache_valid_manifest(bytes, &disk);
         Ok(())
     }
@@ -1626,7 +1816,9 @@ impl ParsePackStore {
     /// 압축 해제 및 전체 파일 해시 없이 버킷 인덱스와 파일 길이·헤더 경계만으로 live 엔트리 존재 여부를 O(1) 확인한다(#1054 A-NB1/B-NB2).
     /// 절단·누락·경계 위반·매니페스트 미등재·비정준 해시·버전 규격 legacy KPK2 엔트리는 `false` 를 돌려준다.
     /// 주의: 이 값은 O(1) 구조·경계 확인일 뿐 매니페스트 `file_sha256` 바이트 일치(attestation)나 payload 무결성을
-    /// 뜻하지 않으므로 `true` 여도 `get` 은 `None` 일 수 있다. 자가치유 백필 판정은 반드시 `get` 기반 검증을 써야 한다(#1104).
+    /// 뜻하지 않으므로 `true` 여도 `get` 은 `None` 일 수 있다. 이 값 단독으로 쓰기·자가치유를 건너뛰는 것은
+    /// 금지되며(#1163 등급 C 가드), 스킵 판정은 `contains_live_attested_in_process` 또는 `get` 기반
+    /// 전체 해시 검증을 써야 한다(#1104).
     /// klaw-build 테스트가 크레이트 경계를 넘어 쓰므로 `#[cfg(test)]` 로 가두지 않는다.
     pub fn contains_live_bounded(&self, sha_hex: &str) -> bool {
         let Some(norm_sha) = parse_valid_sha64(sha_hex) else {
@@ -1678,6 +1870,41 @@ impl ParsePackStore {
             .offset
             .checked_add(disk_len as u64)
             .is_some_and(|end| end <= file_len)
+    }
+
+    /// 스킵·자가치유 생략 판정 전용 가드(#1163, INV-07 등급 C).
+    /// `contains_live_bounded`(헤더·경계 단독 구조 검사)만으로는 절대 쓰기·치유를
+    /// 건너뛰어서는 안 된다. 이 메서드는 구조 검사에 더해, 유효한 매니페스트의
+    /// 버킷 `file_sha256` 이 이 프로세스 안에서 실제 파일 바이트 해시 대조로
+    /// 검증되어 `idx_sha_cache` 에 결박된 경우에만 `true` 를 돌려준다. 결박은
+    /// 해시를 실검증한 경로(`open_attested_v3_bucket`, `write_bucket_file`,
+    /// committed `put_bucket`)만 기록하므로, 신선 프로세스·손상된 내부 페이지·
+    /// 구세대 버킷 부활 상태에서는 구조 검사가 통과해도 `false` 다.
+    /// 검증 후 외부 변조까지 막지는 못하므로 페이로드 사용은 여전히 `get` 의
+    /// 전체 해시 재대조를 거쳐야 한다(과소무효화 0 > 재개 > 속도).
+    pub fn contains_live_attested_in_process(&self, sha_hex: &str) -> bool {
+        let Some(norm_sha) = parse_valid_sha64(sha_hex) else {
+            return false;
+        };
+        let Some(bucket) = bucket_of_sha(&norm_sha) else {
+            return false;
+        };
+        let (st, m) = self.manifest_state();
+        if st != ManifestState::Valid {
+            return false;
+        }
+        let Some(mb) = m.buckets.get(&format!("{bucket:02x}")) else {
+            return false;
+        };
+        if !is_canonical_lower_sha64(&mb.file_sha256) {
+            return false;
+        }
+        let bound = self
+            .idx_sha_cache
+            .lock()
+            .map(|g| g.get(&bucket).is_some_and(|sha| sha == &mb.file_sha256))
+            .unwrap_or(false);
+        bound && self.contains_live_bounded(&norm_sha)
     }
 
     /// 단일 엔트리를 조회한다. 손상·절단·헤더 체크섬 불일치·해제 후 해시 불일치는 패닉 없이
@@ -1818,12 +2045,23 @@ impl ParsePackStore {
             .into_inner()
             .map_err(|_| "pack 매니페스트 갱신 잠금 실패".to_string())?
             .dirty;
-        let manifest_res = self.commit_manifest_updates(&dirty);
+        // 등급 C 순서(INV-07, #1163): 버킷 rename 전체 완료 -> syncfs+디렉터리
+        // sync 장벽 -> 등급 A 매니페스트 커밋. 버킷 하나라도 실패하면 매니페스트를
+        // 커밋하지 않는다(fail-closed). 이미 rename 된 버킷은 옛 매니페스트 해시와
+        // 불일치하므로 재개 시 재빌드·자가치유되며 침묵 히트하지 않는다.
         let mut written = 0usize;
         for r in results {
             written += r?;
         }
-        manifest_res?;
+        if !dirty.is_empty() {
+            let bucket_paths: Vec<PathBuf> = dirty
+                .keys()
+                .filter_map(|k| u8::from_str_radix(k, 16).ok())
+                .map(|b| self.bucket_path(b))
+                .collect();
+            self.tier_c_barrier(&bucket_paths)?;
+            self.commit_manifest_updates(&dirty)?;
+        }
         Ok(written)
     }
 
@@ -1849,7 +2087,7 @@ impl ParsePackStore {
         let file_bytes = wrap_v3_file(records_area, idx)?;
         let file_sha = sha256_hex(&file_bytes);
         let bpath = self.bucket_path(bucket);
-        atomic_write(&bpath, &file_bytes)?;
+        self.atomic_write_tier_c(&bpath, &file_bytes)?;
         // legacy KPK2 시절의 별도 .idx 는 KPK3 이주 후 남기지 않는다.
         let ipath = self.index_path(bucket);
         if ipath.exists() {
@@ -2286,7 +2524,11 @@ impl ParsePackStore {
             .into_inner()
             .map_err(|_| "pack 매니페스트 갱신 잠금 실패".to_string())?
             .dirty;
-        self.commit_manifest_updates(&dirty)?;
+        // compact 도 등급 C 버킷 교체이므로 장벽 -> 등급 A 매니페스트 순서를 지킨다.
+        if !dirty.is_empty() {
+            self.tier_c_barrier(std::slice::from_ref(&bpath))?;
+            self.commit_manifest_updates(&dirty)?;
+        }
         Ok(true)
     }
 }
@@ -4085,6 +4327,273 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+
+    /// syncfs 실패 주입을 테스트 종료 시 반드시 해제한다(패닉 시에도).
+    struct SyncfsInjectGuard;
+    impl SyncfsInjectGuard {
+        fn set(v: SyncfsInject) -> Self {
+            SYNCFS_INJECT.with(|c| c.set(Some(v)));
+            Self
+        }
+    }
+    impl Drop for SyncfsInjectGuard {
+        fn drop(&mut self) {
+            SYNCFS_INJECT.with(|c| c.set(None));
+        }
+    }
+
+    #[test]
+    fn inv10_issue1163_tier_c_256_bucket_sync_counts_are_constant() {
+        // 양성: 256버킷 일괄 기록에서 파일별 sync 는 등급 A 매니페스트 1회뿐이고
+        // 장벽은 syncfs 1회 + 디렉터리 sync 1회(+매니페스트 디렉터리 sync 1회)로 상수다.
+        let dir = mk_tmp("issue1163_256buckets");
+        let store = ParsePackStore::new(dir.clone());
+        let entries: Vec<(String, Vec<u8>)> = (0u16..=255)
+            .map(|b| {
+                (
+                    format!("{b:02x}{}", "0".repeat(62)),
+                    format!(r#"{{"bucket":{b}}}"#).into_bytes(),
+                )
+            })
+            .collect();
+        assert_eq!(store.put_batch(&entries).unwrap(), 256);
+        let stats = store.sync_stats();
+        eprintln!("[#1163 실측] 256버킷 put_batch sync 통계: {stats:?}");
+        assert_eq!(stats.tier_c_bucket_writes, 256);
+        assert_eq!(stats.syncfs_calls, 1, "장벽 syncfs 는 버킷 수와 무관하게 1회");
+        assert_eq!(stats.dir_sync_all, 2, "장벽 디렉터리 sync 1회 + 등급 A 매니페스트 디렉터리 sync 1회");
+        if stats.syncfs_fallbacks == 0 {
+            assert_eq!(
+                stats.file_sync_all, 1,
+                "등급 C 버킷은 파일별 sync 없이 매니페스트 등급 A sync 1회만 수행"
+            );
+        } else {
+            // syncfs 미지원 파일시스템에서는 설계된 폴백(버킷별 sync)으로 내구성을 지킨다.
+            assert_eq!(stats.syncfs_fallbacks, 1);
+            assert_eq!(stats.file_sync_all, 257);
+        }
+        // 양성 대조: 신선 스토어에서 전 버킷 조회 히트(매니페스트 해시 증명 경유).
+        let fresh = ParsePackStore::new(dir.clone());
+        for (k, v) in &entries {
+            assert_eq!(fresh.get(k).as_deref(), Some(v.as_slice()));
+        }
+        // 음성 대조: 동일 배치 재기록은 해시 검증 후 스킵되어 sync 가 전혀 늘지 않는다.
+        assert_eq!(store.put_batch(&entries).unwrap(), 0);
+        assert_eq!(store.sync_stats(), stats, "검증된 스킵은 추가 sync 를 만들지 않는다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1163_syncfs_error_fallback_and_fail_closed() {
+        let base = mk_tmp("issue1163_syncfs");
+        let entries: Vec<(String, Vec<u8>)> = ["10", "20", "30", "40"]
+            .iter()
+            .map(|pfx| (format!("{pfx}{}", "1".repeat(62)), br#"{"v":1}"#.to_vec()))
+            .collect();
+
+        // 양성: syncfs 만 실패하면 버킷 파일별 sync 폴백으로 커밋까지 완료한다.
+        let dir_fb = base.join("parse_ctx_v_1111111111111111");
+        let store_fb = ParsePackStore::new(dir_fb.clone());
+        {
+            let _guard = SyncfsInjectGuard::set(SyncfsInject::FailSyncfsOnly);
+            assert_eq!(store_fb.put_batch(&entries).unwrap(), 4);
+        }
+        let stats = store_fb.sync_stats();
+        assert_eq!(stats.syncfs_calls, 1);
+        assert_eq!(stats.syncfs_fallbacks, 1);
+        assert_eq!(stats.file_sync_all, 5, "폴백 버킷 sync 4회 + 매니페스트 등급 A sync 1회");
+        assert_eq!(stats.dir_sync_all, 2);
+        let fresh_fb = ParsePackStore::new(dir_fb.clone());
+        for (k, v) in &entries {
+            assert_eq!(fresh_fb.get(k).as_deref(), Some(v.as_slice()), "폴백 커밋 후 조회 히트");
+        }
+
+        // 음성: syncfs 와 폴백이 모두 실패하면 매니페스트를 커밋하지 않는다(fail-closed).
+        let dir_fc = base.join("parse_ctx_v_2222222222222222");
+        let store_fc = ParsePackStore::new(dir_fc.clone());
+        {
+            let _guard = SyncfsInjectGuard::set(SyncfsInject::FailAllBarrierSyncs);
+            assert!(
+                store_fc.put_batch(&entries).is_err(),
+                "장벽 전체 실패 시 put_batch 는 오류여야 한다"
+            );
+        }
+        assert!(
+            !dir_fc.join(MANIFEST_FILE).exists(),
+            "fail-closed: 장벽 실패 시 등급 A 매니페스트가 존재하면 안 된다"
+        );
+        let fresh_fc = ParsePackStore::new(dir_fc.clone());
+        for (k, _) in &entries {
+            assert!(fresh_fc.get(k).is_none(), "미증명 버킷은 침묵 히트하면 안 된다");
+            assert!(!fresh_fc.contains_live_attested_in_process(k));
+        }
+        // 양성 복구: 장벽이 회복되면 재기록으로 자가치유되고 매니페스트가 커밋된다.
+        assert_eq!(store_fc.put_batch(&entries).unwrap(), 4);
+        assert!(dir_fc.join(MANIFEST_FILE).exists());
+        for (k, v) in &entries {
+            assert_eq!(store_fc.get(k).as_deref(), Some(v.as_slice()));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1163_corrupt_inner_page_and_stale_generation_never_skip_heal() {
+        let base = mk_tmp("issue1163_guard");
+        let mkkey = |pfx: &str, ch: char| format!("{pfx}{}", ch.to_string().repeat(62));
+
+        // (1) 내부 페이지(레코드 payload) 손상: 구조 검사는 통과해도 attested 가드는
+        // false 이고 get 은 미스하며, put_batch 가 스킵 없이 자가치유한다.
+        let dir = base.join("parse_ctx_v_3333333333333333");
+        let k1 = mkkey("4e", '1');
+        let k2 = mkkey("4e", '2');
+        let p1 = br#"{"id":"INNER_PAGE_ONE"}"#.to_vec();
+        let p2 = br#"{"id":"INNER_PAGE_TWO"}"#.to_vec();
+        let store = ParsePackStore::new(dir.clone());
+        store
+            .put_batch(&[(k1.clone(), p1.clone()), (k2.clone(), p2.clone())])
+            .unwrap();
+        // 양성: 기록한 프로세스에서는 매니페스트 해시가 결박되어 attested true.
+        assert!(store.contains_live_attested_in_process(&k1));
+        let ent = store.load_index(0x4e).live[&k1].clone();
+        let bpath = dir.join(bucket_filename(0x4e));
+        let mut bytes = fs::read(&bpath).unwrap();
+        bytes[ent.offset as usize + ent.comp_len as usize - 1] ^= 0xff;
+        fs::write(&bpath, &bytes).unwrap();
+
+        let reader = ParsePackStore::new(dir.clone());
+        assert!(
+            reader.contains_live_bounded(&k1),
+            "음성 전제: 헤더·경계 구조 검사는 내부 손상을 통과시킨다"
+        );
+        assert!(
+            !reader.contains_live_attested_in_process(&k1),
+            "가드: 프로세스 내 해시 검증 없이는 스킵 판정 true 가 되면 안 된다"
+        );
+        assert!(reader.get(&k1).is_none(), "손상 레코드는 미스여야 한다");
+        reader
+            .put_batch(&[(k1.clone(), p1.clone()), (k2.clone(), p2.clone())])
+            .unwrap();
+        assert_eq!(reader.get(&k1).as_deref(), Some(p1.as_slice()), "자가치유 후 히트");
+        assert_eq!(reader.get(&k2).as_deref(), Some(p2.as_slice()), "형제 보존");
+        assert!(reader.contains_live_attested_in_process(&k1), "치유·검증 후 attested true");
+        // 양성 대조: 신선 스토어도 get(전체 해시 검증) 후에는 attested true 가 된다.
+        let fresh = ParsePackStore::new(dir.clone());
+        assert!(!fresh.contains_live_attested_in_process(&k1), "검증 전 신선 프로세스는 false");
+        assert_eq!(fresh.get(&k1).as_deref(), Some(p1.as_slice()));
+        assert!(fresh.contains_live_attested_in_process(&k1), "get 해시 검증 후 true");
+
+        // (2) 구세대 버킷 부활: v2 매니페스트 아래 v1 버킷 바이트를 되돌리면
+        // 구조 검사는 통과해도 attested false, get 미스, 재기록 시 v2 바이트 0-Diff 복원.
+        let dir_g = base.join("parse_ctx_v_4444444444444444");
+        let kg = mkkey("5a", '1');
+        let payload_old = br#"{"gen":"OLD"}"#.to_vec();
+        let payload_new = br#"{"gen":"NEW"}"#.to_vec();
+        let writer = ParsePackStore::new(dir_g.clone());
+        writer.put_batch(&[(kg.clone(), payload_old.clone())]).unwrap();
+        let bpath_g = dir_g.join(bucket_filename(0x5a));
+        let v1_bytes = fs::read(&bpath_g).unwrap();
+        writer.put_batch(&[(kg.clone(), payload_new.clone())]).unwrap();
+        let v2_bytes = fs::read(&bpath_g).unwrap();
+        assert_ne!(v1_bytes, v2_bytes);
+        fs::write(&bpath_g, &v1_bytes).unwrap();
+
+        let reader_g = ParsePackStore::new(dir_g.clone());
+        assert!(reader_g.contains_live_bounded(&kg), "음성 전제: 구세대 버킷도 구조 검사는 통과");
+        assert!(!reader_g.contains_live_attested_in_process(&kg));
+        assert!(reader_g.get(&kg).is_none(), "부활한 구세대 레코드를 서빙하면 안 된다");
+        reader_g.put_batch(&[(kg.clone(), payload_new.clone())]).unwrap();
+        assert_eq!(reader_g.get(&kg).as_deref(), Some(payload_new.as_slice()));
+        // append 이력이 있는 v2 바이트가 아니라, 최종 엔트리만으로 콜드 빌드한
+        // 정준 버킷 바이트와 0-Diff 여야 한다(재빌드는 dead 레코드를 남기지 않는다).
+        let dir_cold = base.join("cold").join("parse_ctx_v_4444444444444444");
+        ParsePackStore::new(dir_cold.clone())
+            .put_batch(&[(kg.clone(), payload_new.clone())])
+            .unwrap();
+        assert_eq!(
+            fs::read(&bpath_g).unwrap(),
+            fs::read(dir_cold.join(bucket_filename(0x5a))).unwrap(),
+            "재개 재빌드는 콜드 빌드 버킷 바이트와 0-Diff 여야 한다"
+        );
+        assert_ne!(fs::read(&bpath_g).unwrap(), v1_bytes, "구세대 바이트로 되돌아가면 안 된다");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1163_crash_before_manifest_commit_resumes_zero_diff() {
+        // 크래시 창 재현: 버킷 rename 은 끝났으나 매니페스트 커밋 전(v1 매니페스트 +
+        // v2 버킷) 상태에서 재개하면 최종 버킷·매니페스트가 무크래시 참조와 0-Diff 다.
+        let base = mk_tmp("issue1163_crash_resume");
+        let mkkey = |pfx: &str, ch: char| format!("{pfx}{}", ch.to_string().repeat(62));
+        let k_old = mkkey("10", '1');
+        let k_new = mkkey("20", '2');
+        let v1_entries = vec![(k_old.clone(), br#"{"v":1}"#.to_vec())];
+        let v2_entries = vec![
+            (k_old.clone(), br#"{"v":1}"#.to_vec()),
+            (k_new.clone(), br#"{"v":2}"#.to_vec()),
+        ];
+
+        let ref_dir = base.join("ref").join("parse_ctx_v_5555555555555555");
+        ParsePackStore::new(ref_dir.clone())
+            .put_batch(&v2_entries)
+            .unwrap();
+        let ref_manifest = fs::read(ref_dir.join(MANIFEST_FILE)).unwrap();
+        let ref_b10 = fs::read(ref_dir.join(bucket_filename(0x10))).unwrap();
+        let ref_b20 = fs::read(ref_dir.join(bucket_filename(0x20))).unwrap();
+
+        let crash_dir = base.join("crash").join("parse_ctx_v_5555555555555555");
+        let crash_store = ParsePackStore::new(crash_dir.clone());
+        crash_store.put_batch(&v1_entries).unwrap();
+        let v1_manifest = fs::read(crash_dir.join(MANIFEST_FILE)).unwrap();
+        crash_store.put_batch(&v2_entries).unwrap();
+        // 매니페스트 커밋 전 크래시: v2 버킷은 남고 매니페스트만 v1 로 되돌아간다.
+        fs::write(crash_dir.join(MANIFEST_FILE), &v1_manifest).unwrap();
+
+        let resumed = ParsePackStore::new(crash_dir.clone());
+        assert!(
+            !resumed.contains_live_bounded(&k_new),
+            "음성 전제: v1 매니페스트에 미등재된 미커밋 버킷은 구조 검사에서도 미스다"
+        );
+        assert!(!resumed.contains_live_attested_in_process(&k_new));
+        assert!(resumed.get(&k_new).is_none(), "미커밋 버킷은 재개 전 히트하면 안 된다");
+        resumed.put_batch(&v2_entries).unwrap();
+        assert_eq!(resumed.get(&k_new).as_deref(), Some(br#"{"v":2}"#.as_slice()));
+        assert_eq!(fs::read(crash_dir.join(MANIFEST_FILE)).unwrap(), ref_manifest, "매니페스트 0-Diff");
+        assert_eq!(fs::read(crash_dir.join(bucket_filename(0x10))).unwrap(), ref_b10, "버킷 0x10 0-Diff");
+        assert_eq!(fs::read(crash_dir.join(bucket_filename(0x20))).unwrap(), ref_b20, "버킷 0x20 0-Diff");
+
+        // 양성 대조: 커밋 후 재개(동일 배치 재기록)는 스킵되어 바이트가 변하지 않는다.
+        assert_eq!(resumed.put_batch(&v2_entries).unwrap(), 0);
+        assert_eq!(fs::read(crash_dir.join(MANIFEST_FILE)).unwrap(), ref_manifest);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1163_create_new_retry_never_truncates_existing_tmp() {
+        // 양성: 후보 충돌 시 기존 임시 파일을 절단하지 않고 다음 고유 이름으로 재시도한다.
+        let dir = mk_tmp("issue1163_create_new");
+        let existing = dir.join("b00.pack.1.0.0.tmp");
+        fs::write(&existing, b"sentinel-do-not-truncate").unwrap();
+        let fresh = dir.join("b00.pack.1.1.0.tmp");
+        let mut candidates = std::collections::VecDeque::from([existing.clone(), fresh.clone()]);
+        let (tmp, mut f) =
+            create_new_tmp_with(|| candidates.pop_front().expect("후보가 남아 있어야 한다")).unwrap();
+        assert_eq!(tmp, fresh);
+        f.write_all(b"new-bucket").unwrap();
+        drop(f);
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            b"sentinel-do-not-truncate",
+            "충돌한 기존 임시 파일은 절단되면 안 된다"
+        );
+        assert_eq!(fs::read(&fresh).unwrap(), b"new-bucket");
+
+        // 음성: 모든 후보가 충돌하면 절단 폴백 없이 오류를 반환하고 원본을 보존한다.
+        let always_existing = existing.clone();
+        assert!(create_new_tmp_with(|| always_existing.clone()).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"sentinel-do-not-truncate");
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }
