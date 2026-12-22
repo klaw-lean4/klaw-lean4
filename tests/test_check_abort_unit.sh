@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 단위 시험: scripts/check.sh 에 인라인된 abort_pending_checks / cleanup_check 안전망 검증.
-# 정본 klaw-infra ops/check_runner.sh (klaw-infra#50 @ 560886ba) 의 호출자 계약
+# 정본 klaw-infra ops/check_runner.sh (klaw-infra#50 @ fd3d98f1) 의 호출자 계약
 # (record_failure + 상태 변수)과 동기화된 동작을 양성·음성 대조로 확인한다.
 # - 양성 1: 빈 pending 상태에서 set -u 멱등 통과, tmp_log 삭제, 인라인 함수 전부 정의
 # - 양성 2 (INV-07/INV-10): set -euo pipefail 호출자 EXIT 경로(cleanup_check)에서
@@ -343,5 +343,153 @@ if [ ! -d "$ro_target" ]; then
   echo "FAIL: rm 실패 대상 디렉터리가 사라짐" >&2
   exit 1
 fi
+
+# 5. 신호 경계 음성 대조(INV-03/INV-10):
+# 5a. set -u 하에서 pending 배열이 부분 갱신(pending_pids 에는 있으나 나머지 배열이 짧거나 비어 있는 중간 상태)일 때
+#     abort_pending_checks 가 unbound variable 크래시 없이 커밋된 슬롯만 안전 회수한다.
+# 5b. _check_runner_done_pids 에 이미 등록된 완료 작업은 중복 실패로 덮어쓰지 않고 건너뛴다.
+# 5c. queue_check 의 pending_pids 커밋 직전 신호 경계(_check_runner_inflight_pid 만 설정된 상태)에서도
+#     실제 프로세스 그룹을 끝까지 회수(고아 누수 0), 임시 파일을 정리하고 exit 0→1 로 승격한다.
+log5a="$TMP_DIR/job5a.log"
+st5a="$TMP_DIR/job5a.status"
+to5a="${st5a}.timed_out"
+printf 'log\n' > "$log5a"
+printf '0 1\n' > "$st5a"
+
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  _check_kill_job() { :; }
+  _check_wait_group_gone() { return 0; }
+  # 인덱스 0 은 정상 커밋, 인덱스 1 은 pending_pids 만 있고 pending_statuses 가 누락된 반쪽 상태 모사
+  pending_names=("committed_job")
+  pending_logs=("$log5a")
+  pending_statuses=("$st5a")
+  pending_pids=("999991" "999992")
+  pending_count=2
+  ( exit 0 )
+  cleanup_check
+) 2>"$TMP_DIR/sec5a.err"
+rc5a=$?
+set -e
+if [ "$rc5a" -ne 1 ]; then
+  echo "FAIL: 5a 부분 배열 경계에서 cleanup_check 가 크래시 없이 exit 1 로 닫히지 않음 (got $rc5a): $(cat "$TMP_DIR/sec5a.err")" >&2
+  exit 1
+fi
+if grep -qi 'unbound variable' "$TMP_DIR/sec5a.err"; then
+  echo "FAIL: 5a 부분 배열 경계에서 unbound variable 발생: $(cat "$TMP_DIR/sec5a.err")" >&2
+  exit 1
+fi
+if ! grep -q 'ERROR: committed_job (aborted, exit 125)' "$TMP_DIR/sec5a.err"; then
+  echo "FAIL: 5a 커밋 슬롯 abort 기록 누락: $(cat "$TMP_DIR/sec5a.err")" >&2
+  exit 1
+fi
+if [ -e "$log5a" ] || [ -e "$st5a" ] || [ -e "$to5a" ]; then
+  echo "FAIL: 5a 커밋 슬롯 임시 파일 미정리" >&2
+  exit 1
+fi
+
+# 5b. _check_runner_done_pids 에 등록된 완료 PASS 작업은 abort_pending_checks 가 실패로 덮어쓰지 않음
+log5b="$TMP_DIR/job5b.log"
+st5b="$TMP_DIR/job5b.status"
+printf 'ok\n' > "$log5b"
+printf '0 1\n' > "$st5b"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  _check_kill_job() { echo "UNEXPECTED_KILL:$1" >&2; }
+  pending_names=("already_done_pass")
+  pending_logs=("$log5b")
+  pending_statuses=("$st5b")
+  pending_pids=("999993")
+  pending_count=1
+  _check_runner_done_pids=" 999993 "
+  ( exit 0 )
+  cleanup_check
+) 2>"$TMP_DIR/sec5b.err"
+rc5b=$?
+set -e
+if [ "$rc5b" -ne 0 ]; then
+  echo "FAIL: 5b 이미 완료된 작업(_check_runner_done_pids)이 실패로 오판됨 (got $rc5b): $(cat "$TMP_DIR/sec5b.err")" >&2
+  exit 1
+fi
+if [ -s "$TMP_DIR/sec5b.err" ]; then
+  echo "FAIL: 5b 완료 작업에 불필요한 kill/오류 출력 발생: $(cat "$TMP_DIR/sec5b.err")" >&2
+  exit 1
+fi
+rm -f "$log5b" "$st5b"
+
+# 5c. _check_runner_inflight_pid 만 설정되고 pending_pids 미커밋인 신호 경계 고아 회수 실측
+log5c="$TMP_DIR/job5c.log"
+st5c="$TMP_DIR/job5c.status"
+to5c="${st5c}.timed_out"
+pgid5c_f="$TMP_DIR/job5c.pgid"
+printf 'inflight\n' > "$log5c"
+printf '0 0\n' > "$st5c"
+printf '1\n' > "$to5c"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set -m
+  (
+    trap '' TERM
+    bash -c "trap '' TERM; sleep 30" >/dev/null 2>&1 &
+    wait
+  ) >/dev/null 2>&1 &
+  inf_pgid=$!
+  set +m
+  printf '%s\n' "$inf_pgid" > "$pgid5c_f"
+  sleep 0.2
+  # pending_names/logs 만 올라가고 pending_pids 커밋 직전에 신호가 끼어든 상태
+  pending_names=("inflight_orphan_job")
+  pending_logs=("$log5c")
+  pending_pids=()
+  pending_statuses=()
+  pending_count=0
+  _check_runner_inflight_pid="${inf_pgid}|${log5c}|${st5c}|inflight_orphan_job"
+  ( exit 0 )
+  cleanup_check
+) 2>"$TMP_DIR/sec5c.err"
+rc5c=$?
+set -e
+if [ "$rc5c" -ne 1 ]; then
+  echo "FAIL: 5c inflight 미커밋 경계 작업이 exit 0→1 로 승격되지 않음 (got $rc5c): $(cat "$TMP_DIR/sec5c.err")" >&2
+  exit 1
+fi
+if grep -qi 'unbound variable' "$TMP_DIR/sec5c.err"; then
+  echo "FAIL: 5c inflight 경계에서 unbound variable 발생: $(cat "$TMP_DIR/sec5c.err")" >&2
+  exit 1
+fi
+if ! grep -q 'ERROR: inflight_orphan_job (aborted, exit 125)' "$TMP_DIR/sec5c.err"; then
+  echo "FAIL: 5c inflight 작업 abort 실패 기록 누락: $(cat "$TMP_DIR/sec5c.err")" >&2
+  exit 1
+fi
+inf_pgid="$(cat "$pgid5c_f")"
+set +e
+(
+  set +e
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  _check_wait_group_gone "$inf_pgid" 0 20
+)
+inf_gone_rc=$?
+set -e
+if [ "$inf_gone_rc" -ne 0 ]; then
+  kill -KILL -- "-$inf_pgid" 2>/dev/null || :
+  echo "FAIL: 5c inflight 프로세스 그룹($inf_pgid) 고아 누수 발생" >&2
+  exit 1
+fi
+for f in "$log5c" "$st5c" "$to5c"; do
+  if [ -e "$f" ]; then
+    echo "FAIL: 5c inflight 임시 파일 미정리: $f" >&2
+    exit 1
+  fi
+done
 
 echo "test_check_abort_unit: ALL OK"

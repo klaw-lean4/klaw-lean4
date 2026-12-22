@@ -10,14 +10,15 @@ cd "$ROOT"
 # (klaw-infra#31 결정). 이 저장소에는 사본을 두지 않으며, 아래 코드는
 # check.sh 실행 경로상 필수한 최소 부분집합만 정본에서 인라인한 것이다.
 # 동기화 기준 정본: klaw-lean4/klaw-infra#50 head
-#   560886bac9a13a558fa311f62bdeed12682ebec8 의 ops/check_runner.sh
+#   fd3d98f1e192a3c8d6764927021ff62a6e0b5445 의 ops/check_runner.sh
 # 인라인 함수 6개: _check_group_has_live, _check_group_live_pids,
 #   _check_wait_group_gone, _check_kill_job, _check_terminate_group,
 #   abort_pending_checks.
 # 정본의 해당 부분이 바뀌면 이 부분집합도 함께 동기화한다.
 #
 # 정본 abort_pending_checks 는 정본 헤더의 호출자 계약대로 record_failure 와
-# 상태 변수(_check_runner_waiting, _check_runner_aborted_pids)를 요구한다.
+# 상태 변수(_check_runner_waiting, _check_runner_aborted_pids,
+# _check_runner_done_pids, _check_runner_inflight_pid)를 요구한다.
 # check.sh 는 queue_check/wait_checks 없이 이 부분집합만 쓰므로 pending_* 는
 # 늘 비어 있지만, 정본 함수를 바이트 일치로 유지하기 위해 아래 최소 호환
 # 정의를 둔다: record_failure 는 실패를 stderr 로 남기고
@@ -33,6 +34,8 @@ if [ -z "${_check_runner_loaded:-}" ]; then
   pending_statuses=()
   _check_runner_waiting=0
   _check_runner_aborted_pids=" "
+  _check_runner_done_pids=" "
+  _check_runner_inflight_pid=""
   check_counter=0
   pending_count=0
   _check_runner_loaded=1
@@ -151,21 +154,64 @@ _check_terminate_group() {
 # 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 각 작업은 queue_check 가
 # 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
 abort_pending_checks() {
-  local i pid rc=0 job_rc job_elapsed
+  local i n pid rc=0 job_rc job_elapsed inflight=""
   local -a snap_names=() snap_pids=() snap_logs=() snap_statuses=()
-  if [ "$pending_count" -gt 0 ]; then
-    snap_names=("${pending_names[@]}")
-    snap_pids=("${pending_pids[@]}")
-    snap_logs=("${pending_logs[@]}")
-    snap_statuses=("${pending_statuses[@]}")
-  fi
-  # 전역 pending 을 먼저 비워, 정리 도중 신호가 다시 들어와 abort 가
+  inflight=${_check_runner_inflight_pid:-}
+  _check_runner_inflight_pid=""
+  # pending_pids 가 항상 가장 마지막에 append 되고 가장 먼저 비워지므로,
+  # pending_pids 기준 커밋된 항목만 스냅샷하고 _check_runner_done_pids 에
+  # 이미 등록된 완료 작업은 건너뛴다 (중간 상태 unbound variable 및 이중 기록 차단, INV-03).
+  n=${#pending_pids[@]}
+  local a_pid a_name a_log a_status
+  for ((i = 0; i < n; i++)); do
+    a_pid=${pending_pids[$i]-}
+    a_name=${pending_names[$i]-}
+    a_log=${pending_logs[$i]-}
+    a_status=${pending_statuses[$i]-}
+    [ -n "$a_pid" ] && [ -n "${pending_statuses[$i]+x}" ] || break
+    if [ "$a_pid" = "$inflight" ]; then
+      inflight=""
+    fi
+    case "${_check_runner_done_pids:- }" in
+      *" ${a_pid} "*) continue ;;
+    esac
+    snap_names+=("$a_name")
+    snap_pids+=("$a_pid")
+    snap_logs+=("$a_log")
+    snap_statuses+=("$a_status")
+  done
+  # 전역 pending_pids 와 pending_count 를 먼저 비워, 정리 도중 신호가 다시 들어와 abort 가
   # 재진입해도 같은 작업을 중복 처리하거나 소멸한 배열을 참조해 죽지 않는다.
-  pending_names=()
   pending_pids=()
+  pending_count=0
+  pending_names=()
   pending_logs=()
   pending_statuses=()
-  pending_count=0
+  if [ -n "$inflight" ]; then
+    local inf_pid=${inflight%%|*} inf_rest=${inflight#*|} inf_log inf_status inf_name found_inf=0
+    inf_log=${inf_rest%%|*}
+    inf_rest=${inf_rest#*|}
+    inf_status=${inf_rest%%|*}
+    inf_name=${inf_rest#*|}
+    for i in "${!snap_pids[@]}"; do
+      if [ "${snap_pids[$i]}" = "$inf_pid" ]; then
+        found_inf=1
+        break
+      fi
+    done
+    if [ "$found_inf" -eq 0 ]; then
+      case "${_check_runner_done_pids:- }" in
+        *" ${inf_pid} "*) ;;
+        *)
+          snap_names+=("$inf_name")
+          snap_pids+=("$inf_pid")
+          snap_logs+=("$inf_log")
+          snap_statuses+=("$inf_status")
+          ;;
+      esac
+    fi
+  fi
+  _check_runner_done_pids=" "
   for i in "${!snap_pids[@]}"; do
     _check_kill_job "${snap_pids[$i]}" TERM
   done
