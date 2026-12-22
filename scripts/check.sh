@@ -5,8 +5,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # 백그라운드 검사 정리(abort_pending_checks, #917). 대기 중 검사가 있을 때
-# 신호·EXIT 경로에서 후손까지 정리하는 안전망이다. 구 check_runner.sh에서
-# 실사용 부분만 옮겼다.
+# 신호·EXIT 경로에서 후손까지 정리하는 안전망이다.
+# check_runner.sh 정본은 klaw-infra 저장소의 ops/check_runner.sh 다
+# (klaw-infra#31 결정). 이 저장소에는 사본을 두지 않으며, 아래 코드는
+# check.sh 실행 경로상 필수한 최소 부분집합만 정본에서 인라인한 것이다.
+# 정본의 해당 부분이 바뀌면 이 부분집합도 함께 동기화한다.
 pending_names=()
 pending_pids=()
 pending_logs=()
@@ -116,8 +119,8 @@ _check_terminate_group() {
 }
 
 # 대기 중인 백그라운드 검사를 모두 끝내고 임시 파일을 지운다 (#917).
-# 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 각 작업은 queue_check 가
-# 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
+# 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 정본의 queue_check 가
+# 각 작업을 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
 abort_pending_checks() {
   local i pid rc=0
   for i in "${!pending_pids[@]}"; do
