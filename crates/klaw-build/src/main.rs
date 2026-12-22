@@ -8055,7 +8055,6 @@ fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
         "detc_faults",
         "detc_unreadable",
         "detc_skipped",
-        "junyong_edges",
         "parse_failed_count",
         "duplicate_skipped_count",
         "superseded_skipped_count",
@@ -8097,6 +8096,13 @@ fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
             validate_count_map(v, &at("faults"))?;
         } else {
             as_nonneg_i64(v, &at("faults"))?;
+        }
+    }
+    if let Some(v) = obj.get("junyong_edges") {
+        if v.is_object() {
+            validate_count_map(v, &at("junyong_edges"))?;
+        } else {
+            as_nonneg_i64(v, &at("junyong_edges"))?;
         }
     }
     if let Some(v) = obj.get("expiry") {
@@ -8219,6 +8225,13 @@ fn validate_coverage_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
             if !sv.is_string() {
                 return Err(format!("{}.{ek} 가 문자열이 아닙니다: {sv}", at("law_errors")));
             }
+        }
+    }
+    if let Some(v) = obj.get("junyong_edges") {
+        if v.is_object() {
+            validate_count_map(v, &at("junyong_edges"))?;
+        } else {
+            as_nonneg_i64(v, &at("junyong_edges"))?;
         }
     }
     Ok(())
@@ -16085,6 +16098,114 @@ mod tests {
         assert_eq!(mc["conflicts"], 2);
         assert_eq!(mc["group_size"]["max"], 4);
         assert!((mc["coverage"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_shard_summaries_supports_object_and_integer_junyong_edges() {
+        let base_cov_with_je = |units: i64, parsed: i64, je: Value| {
+            json!({
+                "grammar_version": "v1",
+                "np_layer": true,
+                "conflict_group_schema": 2,
+                "units": units,
+                "parsed": parsed,
+                "coverage": parsed as f64 / units as f64,
+                "coverage_defined": true,
+                "junyong_edges": je
+            })
+        };
+
+        // 1. 양성(객체형, prec_merge 실형상): {rows, kept, no_subs, outside, cyclic} 필드를 샤드 간 정확히 합산한다.
+        let dir = mk_temp_dir("merge_junyong_edges_obj");
+        let je0 = json!({"rows": 5, "kept": 3, "no_subs": 1, "outside": 1, "cyclic": 0});
+        let je1 = json!({"rows": 4, "kept": 2, "no_subs": 0, "outside": 1, "cyclic": 1});
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"doc": "prec", "laws": 2, "law_articles": {"P1": 1, "P2": 1}, "junyong_edges": je0.clone()}),
+            base_cov_with_je(10, 8, je0),
+        );
+        write_shard_files(
+            &dir,
+            "p01",
+            json!({"doc": "prec", "laws": 3, "law_articles": {"P3": 2, "P4": 1, "P5": 1}, "junyong_edges": je1.clone()}),
+            base_cov_with_je(10, 6, je1),
+        );
+        merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        let mc = read_json(&dir.join("coverage.json")).unwrap();
+        let expected_obj = json!({"rows": 9, "kept": 5, "no_subs": 1, "outside": 2, "cyclic": 1});
+        assert_eq!(ms["junyong_edges"], expected_obj);
+        assert_eq!(mc["junyong_edges"], expected_obj);
+
+        // 2. 양성(정수형): 기존 정수형 junyong_edges 샤드도 그대로 합산한다.
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1, "junyong_edges": 3}),
+            base_cov_with_je(5, 5, json!(3)),
+        );
+        write_shard_files(
+            &dir,
+            "p01",
+            json!({"laws": 1, "junyong_edges": 4}),
+            base_cov_with_je(5, 5, json!(4)),
+        );
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        assert_eq!(read_json(&dir.join("summary.json")).unwrap()["junyong_edges"], 7);
+        assert_eq!(read_json(&dir.join("coverage.json")).unwrap()["junyong_edges"], 7);
+
+        // 3. 양성(단일 샤드 및 한쪽 샤드에만 존재하는 객체형): 손실 없이 보존한다.
+        let single_je = json!({"rows": 2, "kept": 2, "no_subs": 0, "outside": 0, "cyclic": 0});
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1}),
+            base_cov_with_je(4, 4, single_je.clone()),
+        );
+        write_shard_files(
+            &dir,
+            "p01",
+            json!({"laws": 1, "junyong_edges": single_je.clone()}),
+            base_cov_with_je(4, 4, single_je.clone()),
+        );
+        merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).unwrap();
+        assert_eq!(read_json(&dir.join("summary.json")).unwrap()["junyong_edges"], single_je);
+
+        // 4. 음성(INV-10): 객체형 vs 정수형 혼합(양방향), 음수, 실수, 문자열, 배열, i64 오버플로는 모두 거부한다.
+        for (s0, s1) in [
+            (json!({"rows": 1, "kept": 1}), json!(2)),
+            (json!(2), json!({"rows": 1, "kept": 1})),
+            (json!({"rows": i64::MAX}), json!({"rows": 1})),
+        ] {
+            write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": s0}), base_cov_with_je(2, 2, json!(0)));
+            write_shard_files(&dir, "p01", json!({"laws": 1, "junyong_edges": s1}), base_cov_with_je(2, 2, json!(0)));
+            assert!(
+                merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).is_err(),
+                "혼합 타입·오버플로는 실패해야 함"
+            );
+            assert!(!dir.join("summary.json").exists(), "실패 시 낡은 병합본을 남기지 않는다");
+        }
+        for bad in [
+            json!({"rows": -1, "kept": 0}),
+            json!({"rows": 1.5, "kept": 0}),
+            json!({"rows": "1"}),
+            json!([1, 2]),
+            json!("invalid"),
+            json!(null),
+        ] {
+            write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": bad.clone()}), base_cov_with_je(2, 2, json!(0)));
+            assert!(
+                merge_shard_summaries(&dir, &["p00".into()], false).is_err(),
+                "단일 샤드 summary 비정수 junyong_edges 도 거부해야 함: {bad}"
+            );
+            write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov_with_je(2, 2, bad.clone()));
+            assert!(
+                merge_shard_summaries(&dir, &["p00".into()], false).is_err(),
+                "단일 샤드 coverage 비정수 junyong_edges 도 거부해야 함: {bad}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
