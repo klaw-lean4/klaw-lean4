@@ -1316,11 +1316,9 @@ impl ParsePackStore {
         res
     }
 
-    /// 등급 C 배치 장벽(INV-07, #1163): 전체 버킷 rename 완료 후, 등급 A 매니페스트
-    /// 커밋 전에 Linux `syncfs` + 부모 디렉터리 `sync_all` 을 수행한다.
-    /// syncfs 오류(미지원 파일시스템·비-Linux 포함) 시 버킷 파일별 `sync_all`
-    /// 폴백으로 내구성을 회복하고, 폴백까지 실패하면 오류를 반환해 매니페스트
-    /// 커밋을 막는다(fail-closed). 버킷 수가 늘어도 장벽 sync 횟수는 상수다.
+    /// 더티 버킷 맵의 키(`00`..`ff`, 2자리 소문자 16진수)를 검증해 등급 C 장벽 대상
+    /// 버킷 파일 경로 목록을 수집한다. 비정규 키나 개수 불일치가 있으면 오류를 반환해
+    /// 매니페스트 커밋을 중단한다(fail-closed, INV-07).
     fn collect_dirty_bucket_paths(
         &self,
         dirty: &BTreeMap<String, ManifestBucket>,
@@ -1345,6 +1343,11 @@ impl ParsePackStore {
         Ok(paths)
     }
 
+    /// 등급 C 배치 장벽(INV-07, #1163): 전체 버킷 rename 완료 후, 등급 A 매니페스트
+    /// 커밋 전에 Linux `syncfs` + 부모 디렉터리 `sync_all` 을 수행한다.
+    /// syncfs 오류(미지원 파일시스템·비-Linux 포함) 시 버킷 파일별 `sync_all`
+    /// 폴백으로 내구성을 회복하고, 폴백까지 실패하면 오류를 반환해 매니페스트
+    /// 커밋을 막는다(fail-closed). 버킷 수가 늘어도 장벽 sync 횟수는 상수다.
     fn tier_c_barrier(&self, bucket_paths: &[PathBuf]) -> Result<(), String> {
         if bucket_paths.is_empty() {
             return Err(
@@ -4825,5 +4828,4 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&base);
     }
-
 }
