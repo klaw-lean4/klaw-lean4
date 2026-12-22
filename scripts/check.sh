@@ -136,7 +136,7 @@ abort_pending_checks() {
       fi
     fi
     wait "$pid" 2>/dev/null || :
-    rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
+    rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}" "${pending_statuses[$i]}.timed_out"
   done
   pending_names=()
   pending_pids=()
@@ -150,6 +150,9 @@ abort_pending_checks() {
 tmp_log=""
 cleanup_check() {
   local st=$?
+  # bash 5.2 의 set -e 하에서는 if ! ... 안에서도 $(<"/proc/<pid>/stat") 대상이
+  # 스캔 도중 소멸하면 셸이 즉시 비정상 종료하므로 EXIT 정리 진입 시 errexit 를 끈다.
+  set +e
   if ! abort_pending_checks; then
     echo "ERROR: 백그라운드 검사 후손 정리 실패" >&2
     [ "$st" -eq 0 ] && st=1
@@ -186,6 +189,9 @@ cargo test --locked --workspace
 
 echo "[check] 4b. bash tests/test_lake_gate_unit.sh"
 bash tests/test_lake_gate_unit.sh
+
+echo "[check] 4c. bash tests/test_check_abort_unit.sh"
+bash tests/test_check_abort_unit.sh
 
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
