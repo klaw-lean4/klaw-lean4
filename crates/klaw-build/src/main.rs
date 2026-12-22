@@ -23189,6 +23189,97 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
+    fn inv10_1151_nonleading_rebind_glob_consumer_in_submodule() {
+        // #1151 신규 BLK-1 (INV-10): 하위 모듈에서 비선행 재결박 글로브
+        // 소비자(`use myroot::sub::*;`)를 해소하면 extern prelude 폴백의
+        // 차폐 검사가 같은 글로브를 재해소해 무한 재귀(스택 오버플로
+        // abort)했다. 함수 블록·모듈 스코프 소비자, 바깥 확정 별칭 결합,
+        // 서로 다른 재결박 글로브 쌍 모두 abort 없이 깊은 대상 변이에
+        // 회전해야 한다(후보 보존, 과소무효화 0).
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1151_rebind_glob_consumer");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r1151_rebind_glob_{idx}.rs"));
+            let rmeta = dir.join(format!("libr1151_rebind_glob_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let pos_pairs: [(&str, &str, &str); 4] = [
+            (
+                "fn_block_glob_consumer",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+            ),
+            (
+                "module_scope_glob_consumer",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as helper; } pub mod inner { use myroot::sub::*; pub fn main_fn() -> u32 { helper() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as helper; } pub mod inner { use myroot::sub::*; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            (
+                "outer_definite_alias_plus_inner_glob",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn other_h() -> u32 { 10 } pub mod sub { pub use crate::deep as helper; } pub mod inner { use crate::other_h as helper; pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub fn other_h() -> u32 { 10 } pub mod sub { pub use crate::deep as helper; } pub mod inner { use crate::other_h as helper; pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+            ),
+            (
+                "cross_rebind_glob_pair",
+                "extern crate self as aroot; extern crate self as broot; pub fn deep() -> u32 { 1 } pub fn deep2() -> u32 { 10 } pub mod sub { pub use crate::deep as helper; } pub mod sub2 { pub use crate::deep2 as helper2; } pub mod inner { use aroot::sub::*; use broot::sub2::*; pub fn main_fn() -> u32 { helper() + helper2() } }",
+                "extern crate self as aroot; extern crate self as broot; pub fn deep() -> u32 { 2 } pub fn deep2() -> u32 { 10 } pub mod sub { pub use crate::deep as helper; } pub mod sub2 { pub use crate::deep2 as helper2; } pub mod inner { use aroot::sub::*; use broot::sub2::*; pub fn main_fn() -> u32 { helper() + helper2() } }",
+            ),
+        ];
+        let mut idx = 0usize;
+        for (name, a, b) in pos_pairs {
+            assert_valid_rust(idx, a);
+            assert_valid_rust(idx + 1, b);
+            idx += 2;
+            let sa = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let sb = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
+            assert_ne!(
+                sa, sb,
+                "#1151 BLK-1 nonleading rebind glob consumer POS ({name}) must rotate:\nsa={sa}\nsb={sb}"
+            );
+        }
+        // NEG 1: unrelated fn mutation must not rotate the fn-block glob consumer.
+        let neg_unrelated = (
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn unrelated() -> u32 { 10 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn unrelated() -> u32 { 20 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+        );
+        assert_valid_rust(idx, neg_unrelated.0);
+        assert_valid_rust(idx + 1, neg_unrelated.1);
+        idx += 2;
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_unrelated.0, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_unrelated.1, &["main_fn"]).unwrap(),
+            "#1151 BLK-1 NEG: unrelated fn body mutation must not rotate rebind glob consumer"
+        );
+        // NEG 2: a definite local `myroot` module shadows the extern
+        // prelude rebind, so the glob consumer must not rotate on the
+        // root `deep` mutation (확정 차폐 정밀도 유지).
+        let neg_definite_shadow = (
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub mod myroot { pub mod sub { pub fn helper() -> u32 { 7 } } } pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+            "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub mod myroot { pub mod sub { pub fn helper() -> u32 { 7 } } } pub fn main_fn() -> u32 { use myroot::sub::*; helper() } }",
+        );
+        assert_valid_rust(idx, neg_definite_shadow.0);
+        assert_valid_rust(idx + 1, neg_definite_shadow.1);
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_definite_shadow.0, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_definite_shadow.1, &["main_fn"]).unwrap(),
+            "#1151 BLK-1 NEG: definite local myroot shadow must not rotate on root deep mutation"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1143_validnb2_no_duplicate_too_many_arguments_attrs() {
         let count_attr_in_prelude = |src: &str, fn_name: &str| {
             let lines: Vec<&str> = src.lines().collect();

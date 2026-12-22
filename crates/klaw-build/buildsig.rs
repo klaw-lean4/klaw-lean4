@@ -4845,6 +4845,7 @@ fn dedup_mod_candidates(mut cands: Vec<(usize, bool)>) -> Vec<(usize, bool)> {
 /// 과잉무효화로 떨어뜨리게 한다(fail-closed, #1125 재검증 A NB-1).
 /// 절단 뒤에는 결과가 확정으로 승격될 수 없으므로 남은 별칭·글로브·큐
 /// 스캔을 단락한다(#1128 재검증 A validNB-2).
+#[allow(clippy::too_many_arguments)]
 fn resolve_child_mod_in_scope(
     scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
@@ -4853,6 +4854,7 @@ fn resolve_child_mod_in_scope(
     seg: &str,
     active_alias_ptrs: &mut std::collections::BTreeSet<usize>,
     active_mod_lookups: &mut std::collections::BTreeSet<(usize, String)>,
+    active_extern_fallbacks: &mut std::collections::BTreeSet<String>,
 ) -> (Vec<(usize, bool)>, bool) {
     let guard_key = (start_scope, seg.to_string());
     if !active_mod_lookups.insert(guard_key.clone()) {
@@ -4947,6 +4949,7 @@ fn resolve_child_mod_in_scope(
                         rebased.as_deref().unwrap_or(eff),
                         active_alias_ptrs,
                         active_mod_lookups,
+                        active_extern_fallbacks,
                     );
                     active_alias_ptrs.remove(&ut_ptr);
                     truncated |= res_truncated;
@@ -5011,6 +5014,7 @@ fn resolve_child_mod_in_scope(
                 rebased.as_deref().unwrap_or(&g.path),
                 active_alias_ptrs,
                 active_mod_lookups,
+                active_extern_fallbacks,
             );
             truncated |= g_truncated;
             for (gm, gm_uncertain) in gms {
@@ -5035,6 +5039,7 @@ fn resolve_child_mod_in_scope(
     (dedup_mod_candidates(found), truncated)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_inline_mod_path_inner(
     scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
@@ -5042,6 +5047,7 @@ fn resolve_inline_mod_path_inner(
     segs: &[String],
     active_alias_ptrs: &mut std::collections::BTreeSet<usize>,
     active_mod_lookups: &mut std::collections::BTreeSet<(usize, String)>,
+    active_extern_fallbacks: &mut std::collections::BTreeSet<String>,
 ) -> (Vec<(usize, bool)>, bool) {
     let viewer_mod = scope_mod(scopes, origin_scope);
     if segs.is_empty() {
@@ -5088,6 +5094,7 @@ fn resolve_inline_mod_path_inner(
                         seg,
                         active_alias_ptrs,
                         active_mod_lookups,
+                        active_extern_fallbacks,
                     );
                     truncated |= res_truncated;
                     let certain = res.iter().any(|(_, uncertain)| !uncertain);
@@ -5108,6 +5115,7 @@ fn resolve_inline_mod_path_inner(
                         seg,
                         active_alias_ptrs,
                         active_mod_lookups,
+                        active_extern_fallbacks,
                     );
                     truncated |= res_truncated;
                     for (m, uncertain) in res {
@@ -5123,60 +5131,86 @@ fn resolve_inline_mod_path_inner(
                 && !resolved.iter().any(|(_, uncertain)| !uncertain)
             {
                 if let Some(&root_self_cfg) = use_index.extern_crate_self_bindings.get(seg) {
-                    let vis_scopes = collect_visible_lexical_scopes(scopes, origin_scope);
+                    // 차폐 검사가 가시 스코프 글로브 경로를 재해소하므로, 글로브 첫
+                    // 세그먼트가 해소 중인 재결박 이름 자체이거나(`use myroot::sub::*;`
+                    // 소비자) 서로 다른 재결박 글로브가 순환하면 같은 폴백으로
+                    // 재진입해 무한 재귀(스택 오버플로 abort)가 된다(#1151 신규
+                    // BLK-1). `active_mod_lookups` 가드는 폴백 진입 전에 해제되므로
+                    // 폴백 전용 재진입 가드(`active_extern_fallbacks`)를 차폐 검사
+                    // 동안 유지하고, 재진입·깊이 상한·자기 세그먼트 글로브는
+                    // 해소하지 않고 불확실 후보로 떨어뜨린다(fail-closed,
+                    // 과소무효화 0). 불확실 후보는 호출자의 차폐 판정과 후보
+                    // 보존을 모두 강제하므로 절단 신호 없이도 안전하다.
                     let mut may_be_shadowed = !resolved.is_empty();
-                    for sc in vis_scopes {
-                        let sc_mod = scope_mod(scopes, sc);
-                        if macro_scope_may_bind(use_index, sc, seg)
-                            || use_index.non_value_bindings.iter().any(|(bs, bvis, bname)| {
-                                *bs == sc
-                                    && *bs != usize::MAX
-                                    && bname == seg
-                                    && vis_may_expose(*bvis, scopes, sc_mod, viewer_mod)
-                            })
-                            || use_index.aliases.get(seg).is_some_and(|cands| {
-                                cands.iter().any(|cand| {
-                                    cand.scope == sc
-                                        && vis_may_expose(cand.vis, scopes, sc_mod, viewer_mod)
+                    if active_extern_fallbacks.len() >= 256
+                        || !active_extern_fallbacks.insert(seg.to_string())
+                    {
+                        may_be_shadowed = true;
+                    } else {
+                        let vis_scopes = collect_visible_lexical_scopes(scopes, origin_scope);
+                        for sc in vis_scopes {
+                            let sc_mod = scope_mod(scopes, sc);
+                            if macro_scope_may_bind(use_index, sc, seg)
+                                || use_index.non_value_bindings.iter().any(|(bs, bvis, bname)| {
+                                    *bs == sc
+                                        && *bs != usize::MAX
+                                        && bname == seg
+                                        && vis_may_expose(*bvis, scopes, sc_mod, viewer_mod)
                                 })
-                            })
-                        {
-                            may_be_shadowed = true;
-                            break;
-                        }
-                        for g in &use_index.scoped_globs {
-                            if g.scope == sc
-                                && vis_may_expose(g.vis, scopes, sc_mod, viewer_mod)
+                                || use_index.aliases.get(seg).is_some_and(|cands| {
+                                    cands.iter().any(|cand| {
+                                        cand.scope == sc
+                                            && vis_may_expose(cand.vis, scopes, sc_mod, viewer_mod)
+                                    })
+                                })
                             {
-                                let rebased = rebase_extern_self_path(
-                                    scopes,
-                                    use_index,
-                                    g.scope,
-                                    g.leading_colon,
-                                    &g.path,
-                                );
-                                if g.leading_colon && rebased.is_none() {
-                                    may_be_shadowed = true;
-                                    break;
-                                }
-                                let (gms, g_trunc) = resolve_inline_mod_path_inner(
-                                    scopes,
-                                    use_index,
-                                    g.scope,
-                                    rebased.as_deref().unwrap_or(&g.path),
-                                    active_alias_ptrs,
-                                    active_mod_lookups,
-                                );
-                                truncated |= g_trunc;
-                                if gms.is_empty() || gms.iter().any(|(_, u)| *u) {
-                                    may_be_shadowed = true;
-                                    break;
+                                may_be_shadowed = true;
+                                break;
+                            }
+                            for g in &use_index.scoped_globs {
+                                if g.scope == sc
+                                    && vis_may_expose(g.vis, scopes, sc_mod, viewer_mod)
+                                {
+                                    let rebased = rebase_extern_self_path(
+                                        scopes,
+                                        use_index,
+                                        g.scope,
+                                        g.leading_colon,
+                                        &g.path,
+                                    );
+                                    if g.leading_colon && rebased.is_none() {
+                                        may_be_shadowed = true;
+                                        break;
+                                    }
+                                    let eff_path = rebased.as_deref().unwrap_or(&g.path);
+                                    // 글로브가 해소 중인 재결박 이름으로 시작하면
+                                    // 재해소가 같은 폴백으로 재진입한다. 해소하지
+                                    // 않고 차폐 가능성을 불확실로 보존한다(BLK-1).
+                                    if eff_path.first().is_some_and(|p0| p0 == seg) {
+                                        may_be_shadowed = true;
+                                        break;
+                                    }
+                                    let (gms, g_trunc) = resolve_inline_mod_path_inner(
+                                        scopes,
+                                        use_index,
+                                        g.scope,
+                                        eff_path,
+                                        active_alias_ptrs,
+                                        active_mod_lookups,
+                                        active_extern_fallbacks,
+                                    );
+                                    truncated |= g_trunc;
+                                    if gms.is_empty() || gms.iter().any(|(_, u)| *u) {
+                                        may_be_shadowed = true;
+                                        break;
+                                    }
                                 }
                             }
+                            if may_be_shadowed {
+                                break;
+                            }
                         }
-                        if may_be_shadowed {
-                            break;
-                        }
+                        active_extern_fallbacks.remove(seg);
                     }
                     resolved.push((usize::MAX, root_self_cfg || may_be_shadowed));
                 }
@@ -5199,6 +5233,7 @@ fn resolve_inline_mod_path(
 ) -> (Vec<(usize, bool)>, bool) {
     let mut active_alias_ptrs = std::collections::BTreeSet::new();
     let mut active_mod_lookups = std::collections::BTreeSet::new();
+    let mut active_extern_fallbacks = std::collections::BTreeSet::new();
     resolve_inline_mod_path_inner(
         scopes,
         use_index,
@@ -5206,6 +5241,7 @@ fn resolve_inline_mod_path(
         segs,
         &mut active_alias_ptrs,
         &mut active_mod_lookups,
+        &mut active_extern_fallbacks,
     )
 }
 
@@ -12697,6 +12733,7 @@ mod tests {
             "a",
             &mut std::collections::BTreeSet::new(),
             &mut std::collections::BTreeSet::new(),
+            &mut std::collections::BTreeSet::new(),
         )
     }
 
@@ -12765,6 +12802,7 @@ mod tests {
                 "a",
                 &mut active_alias_ptrs,
                 &mut active_mod_lookups,
+                &mut std::collections::BTreeSet::new(),
             )
         };
         let (found, truncated) = resolve_from_target(255, 0);
