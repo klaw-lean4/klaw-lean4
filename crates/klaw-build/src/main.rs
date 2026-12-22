@@ -8028,6 +8028,29 @@ fn validate_count_map(v: &Value, path: &str) -> R<()> {
     Ok(())
 }
 
+const JUNYONG_EDGES_KEYS: [&str; 5] = ["rows", "kept", "no_subs", "outside", "cyclic"];
+
+/// `junyong_edges` 는 `klaw-sem` 생산자 계약상 고정 5키 객체(`{rows, kept, no_subs, outside, cyclic}`)이며,
+/// 구 정수형 샤드 하위 호환을 위해 음이 아닌 단일 `i64` 도 허용한다 (`INV-01`, `#1165`).
+fn validate_junyong_edges(v: &Value, path: &str) -> R<()> {
+    if let Some(m) = v.as_object() {
+        for k in m.keys() {
+            if !JUNYONG_EDGES_KEYS.contains(&k.as_str()) {
+                return Err(format!("{path} 에 허용되지 않은 키가 있습니다: {k}"));
+            }
+        }
+        for k in JUNYONG_EDGES_KEYS {
+            let x = m
+                .get(k)
+                .ok_or_else(|| format!("{path}.{k} 가 없습니다"))?;
+            as_nonneg_i64(x, &format!("{path}.{k}"))?;
+        }
+        Ok(())
+    } else {
+        as_nonneg_i64(v, path).map(|_| ())
+    }
+}
+
 /// 샤드 summary 한 벌의 꼴 검사. 병합 전에 전 샤드에 적용해 첫 샤드·단일 샤드
 /// 전용 필드도 검증 없이 병합본으로 넘어가지 않게 한다 (#865 리뷰).
 fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
@@ -8099,11 +8122,7 @@ fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
         }
     }
     if let Some(v) = obj.get("junyong_edges") {
-        if v.is_object() {
-            validate_count_map(v, &at("junyong_edges"))?;
-        } else {
-            as_nonneg_i64(v, &at("junyong_edges"))?;
-        }
+        validate_junyong_edges(v, &at("junyong_edges"))?;
     }
     if let Some(v) = obj.get("expiry") {
         let m = v
@@ -8228,11 +8247,7 @@ fn validate_coverage_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
         }
     }
     if let Some(v) = obj.get("junyong_edges") {
-        if v.is_object() {
-            validate_count_map(v, &at("junyong_edges"))?;
-        } else {
-            as_nonneg_i64(v, &at("junyong_edges"))?;
-        }
+        validate_junyong_edges(v, &at("junyong_edges"))?;
     }
     Ok(())
 }
@@ -16173,37 +16188,118 @@ mod tests {
         merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).unwrap();
         assert_eq!(read_json(&dir.join("summary.json")).unwrap()["junyong_edges"], single_je);
 
-        // 4. 음성(INV-10): 객체형 vs 정수형 혼합(양방향), 음수, 실수, 문자열, 배열, i64 오버플로는 모두 거부한다.
-        for (s0, s1) in [
-            (json!({"rows": 1, "kept": 1}), json!(2)),
-            (json!(2), json!({"rows": 1, "kept": 1})),
-            (json!({"rows": i64::MAX}), json!({"rows": 1})),
+        // 4. 음성(INV-10): 유효한 5키 객체 vs 정수형 혼합(양방향, summary·coverage) 및 i64 오버플로는 병합 단계에서 거부한다.
+        let valid_obj = json!({"rows": 1, "kept": 1, "no_subs": 0, "outside": 0, "cyclic": 0});
+        let max_obj = json!({"rows": i64::MAX, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0});
+        let one_obj = json!({"rows": 1, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0});
+        for (s0, s1, expected_err) in [
+            (valid_obj.clone(), json!(2), "샤드 병합 타입 불일치"),
+            (json!(2), valid_obj.clone(), "샤드 병합 타입 불일치"),
+            (max_obj.clone(), one_obj.clone(), "샤드 병합 정수 덧셈 오버플로"),
         ] {
-            write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": s0}), base_cov_with_je(2, 2, json!(0)));
-            write_shard_files(&dir, "p01", json!({"laws": 1, "junyong_edges": s1}), base_cov_with_je(2, 2, json!(0)));
+            write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": s0.clone()}), base_cov_with_je(2, 2, json!(0)));
+            write_shard_files(&dir, "p01", json!({"laws": 1, "junyong_edges": s1.clone()}), base_cov_with_je(2, 2, json!(0)));
+            let err = merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "summary 혼합 타입·오버플로 오류 불일치 ({expected_err}): {err}"
+            );
+            assert!(!dir.join("summary.json").exists(), "실패 시 낡은 summary.json 을 남기지 않는다");
+            assert!(!dir.join("coverage.json").exists(), "실패 시 낡은 coverage.json 을 남기지 않는다");
+
+            write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov_with_je(2, 2, s0));
+            write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov_with_je(2, 2, s1));
+            let cov_err = merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).unwrap_err();
+            assert!(
+                cov_err.contains(expected_err),
+                "coverage 혼합 타입·오버플로 오류 불일치 ({expected_err}): {cov_err}"
+            );
+            assert!(!dir.join("summary.json").exists(), "실패 시 낡은 summary.json 을 남기지 않는다");
+            assert!(!dir.join("coverage.json").exists(), "실패 시 낡은 coverage.json 을 남기지 않는다");
+        }
+
+        // 5. 음성(INV-01·INV-10, 고정 5키 스키마 강제): 빈 객체, 필수 5키 각각의 단독 누락, 부분 키 샤드 병합, 미지/오타 키를 모두 거부한다.
+        for (bad_schema, expected_err) in [
+            (json!({}), ".rows 가 없습니다"),
+            (json!({"kept": 1, "no_subs": 0, "outside": 0, "cyclic": 0}), ".rows 가 없습니다"),
+            (json!({"rows": 1, "no_subs": 0, "outside": 0, "cyclic": 0}), ".kept 가 없습니다"),
+            (json!({"rows": 1, "kept": 1, "outside": 0, "cyclic": 0}), ".no_subs 가 없습니다"),
+            (json!({"rows": 1, "kept": 1, "no_subs": 0, "cyclic": 0}), ".outside 가 없습니다"),
+            (json!({"rows": 1, "kept": 1, "no_subs": 0, "outside": 0}), ".cyclic 가 없습니다"),
+            (
+                json!({"rows": 1, "kept": 1, "no_subs": 0, "outside": 0, "cyclic": 0, "extra": 0}),
+                "에 허용되지 않은 키가 있습니다: extra",
+            ),
+            (
+                json!({"row": 1, "kept": 1, "no_subs": 0, "outside": 0, "cyclic": 0}),
+                "에 허용되지 않은 키가 있습니다: row",
+            ),
+        ] {
+            write_shard_files(
+                &dir,
+                "p00",
+                json!({"laws": 1, "junyong_edges": bad_schema.clone()}),
+                base_cov_with_je(2, 2, json!(0)),
+            );
+            let err = merge_shard_summaries(&dir, &["p00".into()], false).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "단일 샤드 summary 고정 5키 스키마 위반을 거부해야 함 ({expected_err}): {err}"
+            );
+            write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov_with_je(2, 2, bad_schema.clone()));
+            let cov_err = merge_shard_summaries(&dir, &["p00".into()], false).unwrap_err();
+            assert!(
+                cov_err.contains(expected_err),
+                "단일 샤드 coverage 고정 5키 스키마 위반을 거부해야 함 ({expected_err}): {cov_err}"
+            );
+        }
+        let partial_obj = json!({"rows": 4, "kept": 2});
+        for (p0, p1) in [
+            (valid_obj.clone(), partial_obj.clone()),
+            (partial_obj, valid_obj),
+        ] {
+            write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": p0.clone()}), base_cov_with_je(2, 2, json!(0)));
+            write_shard_files(&dir, "p01", json!({"laws": 1, "junyong_edges": p1.clone()}), base_cov_with_je(2, 2, json!(0)));
             assert!(
                 merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).is_err(),
-                "혼합 타입·오버플로는 실패해야 함"
+                "부분 키 샤드 summary 침묵 합산을 거부해야 함"
             );
-            assert!(!dir.join("summary.json").exists(), "실패 시 낡은 병합본을 남기지 않는다");
+            write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov_with_je(2, 2, p0));
+            write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov_with_je(2, 2, p1));
+            assert!(
+                merge_shard_summaries(&dir, &["p00".into(), "p01".into()], false).is_err(),
+                "부분 키 샤드 coverage 침묵 합산을 거부해야 함"
+            );
         }
+
+        // 6. 음성(INV-10): 5키 객체 내부의 비정수·음수·u64 오버플로 값 및 비객체 비정수 값은 단일 샤드에서도 모두 거부한다.
         for bad in [
-            json!({"rows": -1, "kept": 0}),
-            json!({"rows": 1.5, "kept": 0}),
-            json!({"rows": "1"}),
+            json!({"rows": -1, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0}),
+            json!({"rows": 1.5, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0}),
+            json!({"rows": 0, "kept": "1", "no_subs": 0, "outside": 0, "cyclic": 0}),
+            json!({"rows": 0, "kept": 0, "no_subs": null, "outside": 0, "cyclic": 0}),
+            json!({"rows": 0, "kept": 0, "no_subs": 0, "outside": true, "cyclic": 0}),
+            json!({"rows": 0, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": [1]}),
+            json!({"rows": {}, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0}),
+            json!({"rows": u64::MAX, "kept": 0, "no_subs": 0, "outside": 0, "cyclic": 0}),
+            json!(-1),
+            json!(0.0),
+            json!(1.5),
             json!([1, 2]),
             json!("invalid"),
+            json!(true),
             json!(null),
+            json!(u64::MAX),
         ] {
             write_shard_files(&dir, "p00", json!({"laws": 1, "junyong_edges": bad.clone()}), base_cov_with_je(2, 2, json!(0)));
             assert!(
                 merge_shard_summaries(&dir, &["p00".into()], false).is_err(),
-                "단일 샤드 summary 비정수 junyong_edges 도 거부해야 함: {bad}"
+                "단일 샤드 summary 손상 junyong_edges 도 거부해야 함: {bad}"
             );
             write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov_with_je(2, 2, bad.clone()));
             assert!(
                 merge_shard_summaries(&dir, &["p00".into()], false).is_err(),
-                "단일 샤드 coverage 비정수 junyong_edges 도 거부해야 함: {bad}"
+                "단일 샤드 coverage 손상 junyong_edges 도 거부해야 함: {bad}"
             );
         }
         let _ = fs::remove_dir_all(&dir);
