@@ -2247,6 +2247,126 @@ fn dockerfile_mount_from_values(spec: &str) -> Vec<String> {
     out
 }
 
+/// 명령행에서 앞선 공백 구분 토큰 `n`개를 건너뛴 나머지 원문 슬라이스를 돌려준다.
+fn dockerfile_skip_ws_tokens(s: &str, n: usize) -> &str {
+    let mut rest = s.trim_start();
+    for _ in 0..n {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        rest = &trimmed[end..];
+        if rest.is_empty() {
+            return "";
+        }
+    }
+    rest.trim_start()
+}
+
+/// Dockerfile JSON 배열 형식(`["src", "dest"]`)의 문자열 원소를 해석한다.
+/// `\/`·`\uXXXX` 등 JSON 이스케이프도 복원하며, 형식 오류는 fail-closed로 돌려준다.
+fn parse_dockerfile_json_array(s: &str) -> Result<Vec<String>, String> {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err(format!("JSON 배열은 `[` 로 시작해야 함: `{t}`"));
+    }
+    let mut i = 1usize;
+    let mut items: Vec<String> = Vec::new();
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+        skip_ws(&mut i);
+        if i != bytes.len() {
+            return Err(format!("JSON 배열 뒤에 불필요한 문자가 있음: `{t}`"));
+        }
+        return Ok(items);
+    }
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return Err(format!("JSON 배열 원소는 문자열이어야 함: `{t}`"));
+        }
+        i += 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            let ch = t[i..].chars().next().unwrap();
+            if ch == '"' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if ch == '\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err("끝나지 않은 JSON 문자열 이스케이프".to_string());
+                }
+                let esc = t[i..].chars().next().unwrap();
+                i += esc.len_utf8();
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        if i + 4 > bytes.len() {
+                            return Err("짧은 JSON \\u 이스케이프".to_string());
+                        }
+                        let hex = &t[i..i + 4];
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(format!("유효하지 않은 JSON \\u 이스케이프: `{hex}`"));
+                        }
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| format!("유효하지 않은 JSON \\u 이스케이프: `{hex}`"))?;
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            format!("유효하지 않은 JSON \\u 코드포인트: {code:04x}")
+                        })?;
+                        out.push(decoded);
+                        i += 4;
+                    }
+                    other => return Err(format!("지원하지 않는 JSON 이스케이프: \\{other}")),
+                }
+                continue;
+            }
+            if (ch as u32) < 0x20 {
+                return Err("JSON 문자열에 제어 문자가 있음".to_string());
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if !closed {
+            return Err(format!("닫히지 않은 JSON 문자열: `{t}`"));
+        }
+        items.push(out);
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err(format!("JSON 배열이 `]` 로 닫히지 않음: `{t}`"));
+        }
+        match bytes[i] {
+            b',' => {
+                i += 1;
+            }
+            b']' => {
+                i += 1;
+                skip_ws(&mut i);
+                if i != bytes.len() {
+                    return Err(format!("JSON 배열 뒤에 불필요한 문자가 있음: `{t}`"));
+                }
+                return Ok(items);
+            }
+            _ => return Err(format!("JSON 배열에 `,` 또는 `]` 가 필요함: `{t}`")),
+        }
+    }
+}
+
 fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>) {
     let text = match fs::read_to_string(dockerfile_path) {
         Ok(t) => t,
@@ -2372,7 +2492,10 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                     .chars()
                     .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
                     .collect();
-                if let Some(src) = normalized.strip_prefix("--from=") {
+                let normalized_lower = normalized.to_ascii_lowercase();
+                if let Some(from_lower) = normalized_lower.strip_prefix("--from=") {
+                    // Dockerfile 명령·옵션은 대소문자를 무시하므로 `COPY --FROM=`도 동일하게 검사한다.
+                    let src = &normalized[normalized.len() - from_lower.len()..];
                     if src.parse::<usize>().is_err()
                         && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
                     {
@@ -2409,11 +2532,35 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
             }
         } else if instr.eq_ignore_ascii_case("add") {
             // 원격 ADD(`http(s)://...`)는 `--checksum=` 고정이 있을 때만 허용한다.
+            // 공백 구분 형식과 JSON 배열 형식(`ADD ["https://...", "/x"]`) 모두 검사한다.
             let (opts, next_idx) = dockerfile_leading_options(&tokens);
             let has_checksum = opts.iter().any(|(name, val)| {
                 name == "--checksum" && val.as_deref().is_some_and(|v| !v.trim().is_empty())
             });
-            if tokens.len() > next_idx + 1 {
+            let skip = next_idx + if onbuild { 1 } else { 0 };
+            let remainder = dockerfile_skip_ws_tokens(line, skip);
+            if remainder.starts_with('[') {
+                match parse_dockerfile_json_array(remainder) {
+                    Ok(items) if items.len() >= 2 => {
+                        for src in &items[..items.len() - 1] {
+                            let lower = src.to_ascii_lowercase();
+                            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                                && !has_checksum
+                            {
+                                errs.push(format!(
+                                    "{rel}: Dockerfile 원격 `ADD` 소스 `{src}` 에 `--checksum=` 고정이 없음 (#1001)"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(_) => errs.push(format!(
+                        "{rel}: Dockerfile JSON 배열 `ADD` 는 원본과 대상 2개 이상의 문자열이 필요함 (#1001)"
+                    )),
+                    Err(e) => errs.push(format!(
+                        "{rel}: Dockerfile JSON 배열 `ADD` 파싱 실패: {e} (#1001)"
+                    )),
+                }
+            } else if tokens.len() > next_idx + 1 {
                 for tok in &tokens[next_idx..tokens.len() - 1] {
                     let src: String = tok.chars().filter(|c| *c != '"' && *c != '\'').collect();
                     let lower = src.to_ascii_lowercase();
@@ -2678,7 +2825,126 @@ fn flush_service_track(rel: &str, svc: &mut Option<ServiceTrack>, errs: &mut Vec
     }
 }
 
-/// `permissions:` 스칼라가 `write-all` 인지 검사한다.
+/// 워크플로 파일별로 허용된 쓰기 권한 스코프(#1001 validNB-1).
+/// 실재 워크플로(codeql.yml, repos-bump.yml, roadmap-digest.yml)가 필요로 하는 스코프만 허용하고
+/// 나머지 파일·스코프의 `write` 는 fail-closed로 차단한다.
+fn allowed_write_scopes_for(rel: &str) -> &'static [&'static str] {
+    match rel {
+        ".github/workflows/codeql.yml" => &["security-events"],
+        ".github/workflows/repos-bump.yml" => &["contents", "pull-requests"],
+        ".github/workflows/roadmap-digest.yml" => &["issues"],
+        _ => &[],
+    }
+}
+
+/// 단일행 `permissions: { scope: level, ... }` 흐름 매핑을 해석한다.
+/// 형식 오류·중첩 매핑은 fail-closed로 오류를 돌려준다.
+fn parse_yaml_permissions_flow_mapping(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(format!("단일행 `{{...}}` 흐름 매핑이어야 함: `{t}`"));
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts = split_top_level(inner, ',');
+    let last = parts.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            if idx == last {
+                continue;
+            }
+            return Err(format!("빈 흐름 매핑 항목: `{t}`"));
+        }
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut colon_pos = None;
+        for (ci, ch) in part.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            } else if ch == ':' {
+                colon_pos = Some(ci);
+                break;
+            }
+        }
+        let Some(ci) = colon_pos else {
+            return Err(format!("흐름 매핑 항목에 `:` 가 없음: `{part}`"));
+        };
+        let key = part[..ci].trim();
+        let val = part[ci + 1..].trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("흐름 매핑 항목의 키/값이 비어 있음: `{part}`"));
+        }
+        if key.contains(['{', '}']) || val.contains(['{', '}']) {
+            return Err(format!("중첩 흐름 매핑은 허용되지 않음: `{part}`"));
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    Ok(out)
+}
+
+/// `permissions` 항목 하나(`scope: level`)를 파일별 허용목록과 대조한다.
+fn check_permission_scope_entry(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    scope_raw: &str,
+    level_raw: &str,
+    errs: &mut Vec<String>,
+) {
+    let scope = match unquote_yaml_scalar(scope_raw.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 스코프 파싱 실패: {e} (#1001)"
+            ));
+            return;
+        }
+    };
+    let level = match unquote_yaml_scalar(level_raw.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 권한 수준 파싱 실패: {e} (#1001)"
+            ));
+            return;
+        }
+    };
+    let scope = scope.trim();
+    let level = level.trim();
+    if scope.is_empty() || scope.chars().any(char::is_whitespace) {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions:` 스코프 이름이 유효하지 않음: `{scope_raw}` (#1001)"
+        ));
+        return;
+    }
+    match level.to_ascii_lowercase().as_str() {
+        "read" | "none" => {}
+        "write" => {
+            if !allowed_write_scopes_for(rel).contains(&scope) {
+                errs.push(format!(
+                    "{rel}:{line_no}: {context} `permissions.{scope}: write` 는 이 워크플로 파일의 쓰기 허용목록에 없음 (#1001)"
+                ));
+            }
+        }
+        _ => errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions.{scope}: {level}` 권한 수준은 허용되지 않음 (read/write/none 만 허용, #1001)"
+        )),
+    }
+}
+
+/// `permissions:` 스칼라가 `write-all` 인지 검사하고, 흐름 매핑은 파일별 스코프 허용목록으로 대조한다.
 /// 따옴표 스칼라는 복원해 비교하고, 블록 스칼라(`>`/`|` 등)는 호출부에서 fail-closed로 거부한다.
 fn check_permissions_write_all(
     rel: &str,
@@ -2688,13 +2954,26 @@ fn check_permissions_write_all(
     errs: &mut Vec<String>,
 ) {
     let t = val.trim();
-    if t.is_empty() || is_yaml_block_scalar_header(t) || t.starts_with('{') {
+    if t.is_empty() || is_yaml_block_scalar_header(t) {
         return;
     }
     if t.starts_with('!') {
         errs.push(format!(
             "{rel}:{line_no}: {context} `permissions: {t}` YAML 태그는 허용되지 않음 (#1001)"
         ));
+        return;
+    }
+    if t.starts_with('{') {
+        match parse_yaml_permissions_flow_mapping(t) {
+            Ok(entries) => {
+                for (scope, level) in entries {
+                    check_permission_scope_entry(rel, line_no, context, &scope, &level, errs);
+                }
+            }
+            Err(e) => errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 흐름 매핑 파싱 실패: {e} (#1001)"
+            )),
+        }
         return;
     }
     match unquote_yaml_scalar(t) {
@@ -2779,6 +3058,7 @@ fn scan_yaml_file(
 
     let mut block_scalar_indent: Option<usize> = None;
     let mut on_block_indent: Option<usize> = None;
+    let mut permissions_block: Option<(usize, &'static str)> = None;
     let mut pending_uses_indent: Option<(usize, usize)> = None;
     let mut saw_top_permissions = false;
     let mut in_jobs = false;
@@ -2816,8 +3096,14 @@ fn scan_yaml_file(
             continue;
         }
         if let Some(oi) = on_block_indent {
-            if indent <= oi {
+            // 들여쓰기 없는 블록 시퀀스(`on:\n- push`)는 indent == oi 목록 항목도 `on:` 소속으로 유지한다.
+            if indent < oi || (indent == oi && !trimmed.starts_with('-')) {
                 on_block_indent = None;
+            }
+        }
+        if let Some((p_indent, _)) = permissions_block {
+            if indent <= p_indent {
+                permissions_block = None;
             }
         }
 
@@ -2915,9 +3201,24 @@ fn scan_yaml_file(
             continue;
         }
 
-        // 최상위 `on:` 블록 시퀀스(`on:\n  - pull_request_target`)도 트리거 목록이므로 검사한다.
+        // `permissions:` 블록 매핑 자식 줄 검사(`permissions:\n  write-all` 평문 스칼라 차단 + 파일별 쓰기 스코프 허용목록).
+        if let Some((p_indent, ctx)) = permissions_block {
+            if indent > p_indent {
+                let Some((pk, pv)) = split_yaml_kv(candidate) else {
+                    errs.push(format!(
+                        "{rel}:{line_no}: {ctx} `permissions:` 블록 안의 비매핑 줄은 허용되지 않음: `{candidate}` (#1001)"
+                    ));
+                    continue;
+                };
+                check_permission_scope_entry(&rel, line_no, ctx, pk, pv, errs);
+                continue;
+            }
+        }
+
+        // 최상위 `on:` 블록 시퀀스(`on:\n  - pull_request_target`, `on:\n- pull_request_target`)도
+        // 트리거 목록이므로 검사한다. 비매핑·비목록 평문 스칼라 줄(`on:\n  pull_request_target`)도 차단한다.
         if let Some(oi) = on_block_indent {
-            if indent > oi && is_list_item {
+            if indent >= oi && is_list_item {
                 let item = candidate.trim();
                 if is_yaml_block_scalar_header(item) {
                     errs.push(format!(
@@ -2938,6 +3239,19 @@ fn scan_yaml_file(
                         "{rel}:{line_no}: `on:` 목록 항목 파싱 실패: {e} (#1001)"
                     )),
                 }
+                continue;
+            } else if indent > oi && !is_list_item && split_yaml_kv(candidate).is_none() {
+                if candidate
+                    .to_ascii_lowercase()
+                    .contains("pull_request_target")
+                {
+                    errs.push(format!(
+                        "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                    ));
+                }
+                errs.push(format!(
+                    "{rel}:{line_no}: `on:` 블록 안의 비매핑·비목록 평문 스칼라 줄은 허용되지 않음: `{candidate}` (#1001)"
+                ));
                 continue;
             }
         }
@@ -2989,6 +3303,9 @@ fn scan_yaml_file(
             if key == "permissions" {
                 saw_top_permissions = true;
                 check_permissions_write_all(&rel, line_no, "최상위", val, errs);
+                if val.is_empty() {
+                    permissions_block = Some((key_indent, "최상위"));
+                }
             } else if key == "on" {
                 check_on_trigger_value(&rel, line_no, val, errs);
                 if val.is_empty() {
@@ -3091,6 +3408,9 @@ fn scan_yaml_file(
                     let jpi = *job_prop_indent.get_or_insert(key_indent);
                     if key_indent == jpi && key == "permissions" {
                         check_permissions_write_all(&rel, line_no, "작업(job)", val, errs);
+                        if val.is_empty() {
+                            permissions_block = Some((key_indent, "작업(job)"));
+                        }
                     }
                     if key_indent == jpi && (key == "container" || key == "services") {
                         if key == "container" {
@@ -6058,6 +6378,125 @@ mod tests {
     }
 
     #[test]
+    fn inv10_issue1001_dockerfile_json_array_add_and_copy_from_case() {
+        let tree = valid_tree("docker_json_add_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        // validNB-2: JSON 배열 ADD 원격 소스(대소문자·이스케이프·옵션 조합 포함)는 --checksum 없이 통과하지 못한다.
+        for (label, add_line) in [
+            (
+                "json array spaced",
+                "ADD [\"https://example.com/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array compact",
+                "ADD [\"https://example.com/x.tar.gz\",\"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array escaped slashes",
+                "ADD [\"https:\\/\\/example.com\\/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array unicode escape",
+                "ADD [\"https:\\u002f\\u002fexample.com\\u002fx.tar.gz\", \"/x\"]\n",
+            ),
+            (
+                "json array after boolean --link",
+                "ADD --link [\"https://example.com/x.tar.gz\", \"/x\"]\n",
+            ),
+            (
+                "json array http",
+                "ADD [\"http://example.com/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["원격 `ADD`", "--checksum="]),
+                "json array ADD probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 형식 오류 JSON 배열 ADD 는 fail-closed로 거부한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("{pinned}ADD [\"https://example.com/x.tar.gz\", \"/x.tar.gz\"\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["JSON 배열 `ADD`"]),
+            "malformed json array ADD must fail closed: {errs:?}"
+        );
+
+        // 양성 대조: 로컬 JSON 배열 ADD 와 체크섬 고정 원격 JSON 배열 ADD 는 통과한다.
+        let checked_add = format!(
+            "ADD --checksum=sha256:{DIGEST_64} [\"https://example.com/x.tar.gz\", \"/x\"]\n"
+        );
+        for (label, add_line) in [
+            (
+                "local json array",
+                "ADD [\"local.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            ("remote json array with checksum", checked_add.as_str()),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "json array ADD probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        // validNB-2: `COPY --FROM=` 대소문자 무시 정규화 후 다이제스트/로컬 stage 검사를 적용한다.
+        for (label, copy_line) in [
+            (
+                "COPY uppercase FROM unpinned",
+                "COPY --FROM=nginx:latest /a /b\n",
+            ),
+            (
+                "COPY uppercase From unpinned",
+                "COPY --From=nginx:latest /a /b\n",
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{copy_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["COPY --from", "must pin `@sha256:"]),
+                "COPY uppercase --from probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        for (label, df_body) in [
+            (
+                "COPY uppercase FROM stage name",
+                format!("{pinned}COPY --FROM=0 /a /b\n"),
+            ),
+            (
+                "COPY uppercase FROM earlier stage",
+                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\n"),
+            ),
+            (
+                "COPY lowercase FROM unpinned still rejected",
+                format!("{pinned}COPY --from=nginx:latest /a /b\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            if label.contains("still rejected") {
+                assert!(
+                    has_err(&errs, &["COPY --from", "must pin `@sha256:"]),
+                    "COPY probe `{label}` must fail closed: {errs:?}"
+                );
+            } else {
+                assert!(errs.is_empty(), "COPY probe `{label}` must pass: {errs:?}");
+            }
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
     fn inv10_issue1001_workflow_permissions_and_pr_target_variants_rejected() {
         let tree = valid_tree("wf_perms_1001");
         let base_ci = valid_ci_yml();
@@ -6211,6 +6650,256 @@ mod tests {
                 "safe on probe `{label}` must pass: {errs:?}"
             );
         }
+
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_permissions_plain_multiline_and_scope_allowlist() {
+        let tree = valid_tree("wf_perms_scope_1001");
+        let base_ci = valid_ci_yml();
+        let base_perms = "permissions:\n  contents: read\n";
+
+        // blk-4: 표준 YAML 평문 다중행 스칼라 `permissions:\n  write-all` 을 최상위·job-level 모두 차단한다.
+        for (label, replacement) in [
+            (
+                "top plain multiline scalar",
+                "permissions:\n  write-all\n".to_string(),
+            ),
+            (
+                "top plain multiline scalar deeper",
+                "permissions:\n    write-all\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "비매핑 줄"]),
+                "permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        for (label, job_perms) in [
+            (
+                "job plain multiline scalar",
+                "    permissions:\n      write-all\n",
+            ),
+            (
+                "job plain multiline scalar deeper",
+                "    permissions:\n        write-all\n",
+            ),
+        ] {
+            let wf = base_ci.replacen(
+                "    runs-on: ubuntu-latest\n",
+                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                1,
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "비매핑 줄"]),
+                "job permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // validNB-1: ci.yml 허용목록 밖 쓰기 권한(블록·흐름 매핑·job-level)은 차단한다.
+        for (label, replacement) in [
+            (
+                "top contents write block",
+                "permissions:\n  contents: write\n".to_string(),
+            ),
+            (
+                "top actions write block",
+                "permissions:\n  actions: write\n".to_string(),
+            ),
+            (
+                "top flow mapping contents write",
+                "permissions: { contents: write, actions: write }\n".to_string(),
+            ),
+            (
+                "top flow mapping compact",
+                "permissions: {contents:write}\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "허용목록에 없음"]),
+                "scope probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        let job_write = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &job_write);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["permissions", "허용목록에 없음"]),
+            "job-level contents write in ci.yml must fail: {errs:?}"
+        );
+
+        // 형식 오류 흐름 매핑·알 수 없는 권한 수준은 fail-closed로 차단한다.
+        for (label, replacement, needle) in [
+            (
+                "unclosed flow mapping",
+                "permissions: { contents: write\n".to_string(),
+                "흐름 매핑 파싱 실패",
+            ),
+            (
+                "unknown permission level",
+                "permissions:\n  contents: admin\n".to_string(),
+                "권한 수준은 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "permissions malformed probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: ci.yml 의 읽기 전용 권한(블록·흐름 매핑·빈 매핑)은 통과한다.
+        for (label, replacement) in [
+            (
+                "read block",
+                "permissions:\n  contents: read\n  actions: none\n".to_string(),
+            ),
+            (
+                "read flow mapping",
+                "permissions: { contents: read, actions: read }\n".to_string(),
+            ),
+            ("empty flow mapping", "permissions: {}\n".to_string()),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe permissions probe `{label}` must pass: {errs:?}"
+            );
+        }
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+
+        // validNB-1 파일별 스코프 허용목록: 실재 워크플로의 쓰기 스코프만 허용하고,
+        // 같은 스코프라도 파일이 다르면 차단한다.
+        let wf_with_top = |perms: &str| valid_ci_yml().replacen(base_perms, perms, 1);
+        for (rel, allowed_perms, denied_perms) in [
+            (
+                ".github/workflows/codeql.yml",
+                "permissions:\n  actions: read\n  contents: read\n  security-events: write\n",
+                "permissions:\n  contents: write\n",
+            ),
+            (
+                ".github/workflows/repos-bump.yml",
+                "permissions:\n  contents: write\n  pull-requests: write\n",
+                "permissions:\n  issues: write\n",
+            ),
+            (
+                ".github/workflows/roadmap-digest.yml",
+                "permissions:\n  issues: write\n  contents: read\n",
+                "permissions:\n  contents: write\n",
+            ),
+        ] {
+            write(&tree.root, rel, &wf_with_top(allowed_perms));
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "allowlisted write scope for `{rel}` must pass: {errs:?}"
+            );
+            write(&tree.root, rel, &wf_with_top(denied_perms));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "허용목록에 없음"]),
+                "non-allowlisted write scope for `{rel}` must fail: {errs:?}"
+            );
+            fs::remove_file(tree.root.join(rel)).unwrap();
+        }
+
+        // 허용 파일의 흐름 매핑·job-level 쓰기 스코프는 허용목록 안이면 통과한다.
+        write(
+            &tree.root,
+            ".github/workflows/repos-bump.yml",
+            &wf_with_top("permissions: { contents: write, pull-requests: read }\n"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let allowed_job = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      security-events: write\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/codeql.yml", &allowed_job);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        fs::remove_file(tree.root.join(".github/workflows/repos-bump.yml")).unwrap();
+        fs::remove_file(tree.root.join(".github/workflows/codeql.yml")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_on_indentless_sequence_and_plain_scalar() {
+        let tree = valid_tree("wf_on_indentless_1001");
+        let base_ci = valid_ci_yml();
+        let base_on = "on:\n  push:\n    branches: [develop]\n";
+
+        // blk-5a/5b: 들여쓰기 없는 블록 시퀀스와 평문 다중행 스칼라는 모두 차단한다.
+        for (label, replacement) in [
+            (
+                "indentless sequence",
+                "on:\n- push\n- pull_request_target\n".to_string(),
+            ),
+            (
+                "indentless sequence target only",
+                "on:\n- pull_request_target\n".to_string(),
+            ),
+            (
+                "plain multiline scalar",
+                "on:\n  pull_request_target\n".to_string(),
+            ),
+            (
+                "plain multiline scalar deeper",
+                "on:\n    pull_request_target\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_on, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["pull_request_target", "트리거"]),
+                "on trigger probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 안전한 들여쓰기 없는/들여쓴 블록 시퀀스와 매핑 트리거는 통과한다.
+        for (label, replacement) in [
+            ("safe indentless sequence", "on:\n- push\n- pull_request\n"),
+            (
+                "safe indented sequence",
+                "on:\n  - push\n  - pull_request\n",
+            ),
+            ("safe mapping", "on:\n  push:\n    branches: [develop]\n"),
+        ] {
+            let wf = base_ci.replacen(base_on, replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe on probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        // 비매핑·비목록 평문 스칼라 줄은 트리거 이름과 무관하게 fail-closed로 거부한다.
+        let plain = base_ci.replacen(base_on, "on:\n  push\n", 1);
+        write(&tree.root, ".github/workflows/ci.yml", &plain);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["on:", "비매핑·비목록 평문 스칼라"]),
+            "plain on scalar line must fail closed: {errs:?}"
+        );
 
         write(&tree.root, ".github/workflows/ci.yml", &base_ci);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
