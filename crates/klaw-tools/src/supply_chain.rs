@@ -3879,6 +3879,30 @@ struct DependabotEntry {
     seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// `lower` 안에 자동 병합 금지 토큰(`auto-merge`/`automerge`)이 식별자 경계에서
+/// 정확히 나타나는지 본다. 식별자 문자(`[a-z0-9_-]`) 안의 부분 문자열은 잡지 않으므로
+/// `patterns: ["auto-merge-helper"]` 같은 무관한 의존성·패턴 이름은 허용하고,
+/// `auto-merge: true`·`automerge: true`·`"auto-merge"`·`"auto-merge*"` 처럼 자동 병합을
+/// 설정하는 정확한 토큰만 거부한다 (#1155 validNB-1).
+fn has_auto_merge_token(lower: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let bytes = lower.as_bytes();
+    for needle in ["auto-merge", "automerge"] {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(needle) {
+            let start = from + pos;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
 fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
     let alt = root.join(".github").join("dependabot.yaml");
     if fs::symlink_metadata(&alt).is_ok() {
@@ -3932,7 +3956,7 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
         }
         let indent = leading.len();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("auto-merge") || lower.contains("automerge") {
+        if has_auto_merge_token(&lower) {
             errs.push(format!(
                 ".github/dependabot.yml:{line_no}: 자동 병합(`auto-merge`) 설정은 금지됨: `{trimmed}`"
             ));
@@ -5154,27 +5178,39 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             }
         }
         if let Some(repos) = &repos_lock {
-            if let Some(obj) = repos.get("repos").and_then(Value::as_object) {
-                for (name, info) in obj {
-                    let repo_url = info.get("url").and_then(Value::as_str).unwrap_or("");
-                    if normalize_url(repo_url) != *url {
-                        continue;
-                    }
-                    let repo_tag = info.get("tag").and_then(Value::as_str);
-                    let repo_rev = info.get("rev").and_then(Value::as_str).unwrap_or("");
-                    if let Some(tag) = tag {
-                        if repo_tag != Some(tag.as_str()) {
-                            errs.push(format!(
-                                "repos.lock.json {name}: 태그({repo_tag:?})가 Cargo.toml 의 태그({tag})와 다름"
-                            ));
-                        }
-                    }
-                    if repo_rev != locked_rev {
+            // 매칭 항목이 하나도 없으면 정책 우회이므로 fail-closed 로 거부한다 (#1155 BLK-1).
+            let Some(obj) = repos.get("repos").and_then(Value::as_object) else {
+                errs.push(format!(
+                    "repos.lock.json: `repos` 객체가 없어 git 의존성 {url} 의 항목을 대조할 수 없음 (#1001)"
+                ));
+                continue;
+            };
+            let mut matched_any = false;
+            for (name, info) in obj {
+                let repo_url = info.get("url").and_then(Value::as_str).unwrap_or("");
+                if normalize_url(repo_url) != *url {
+                    continue;
+                }
+                matched_any = true;
+                let repo_tag = info.get("tag").and_then(Value::as_str);
+                let repo_rev = info.get("rev").and_then(Value::as_str).unwrap_or("");
+                if let Some(tag) = tag {
+                    if repo_tag != Some(tag.as_str()) {
                         errs.push(format!(
-                            "repos.lock.json {name}: 커밋({repo_rev})이 Cargo.lock 커밋({locked_rev})과 다름"
+                            "repos.lock.json {name}: 태그({repo_tag:?})가 Cargo.toml 의 태그({tag})와 다름"
                         ));
                     }
                 }
+                if repo_rev != locked_rev {
+                    errs.push(format!(
+                        "repos.lock.json {name}: 커밋({repo_rev})이 Cargo.lock 커밋({locked_rev})과 다름"
+                    ));
+                }
+            }
+            if !matched_any {
+                errs.push(format!(
+                    "repos.lock.json 에 git 의존성 {url} 항목이 없음 (Cargo.toml·Cargo.lock 과 같은 태그·커밋으로 고정한다, #1001)"
+                ));
             }
         }
     }
@@ -7735,5 +7771,106 @@ mod tests {
         for good in [">=1, <2", ">=0.14, <0.15", ">=0.0.3, <0.0.4"] {
             assert!(!is_wildcard_version_req(good), "{good} must pass");
         }
+    }
+
+    #[test]
+    fn inv10_issue1155_repos_lock_matching_entry_required() {
+        // 음성 대조: 유효한 JSON 이지만 URL 매칭 항목이 없으면 정책 우회이므로 fail-closed 로 거부한다.
+        for (label, body) in [
+            ("empty repos object", "{\"repos\": {}}\n".to_string()),
+            (
+                "unrelated repository only",
+                format!(
+                    "{{\"repos\": {{\"other\": {{\"url\": \"https://github.com/klaw-lean4/other.git\", \"tag\": \"v0.1.0\", \"rev\": \"{GIT_SHA}\"}}}}}}\n"
+                ),
+            ),
+            ("missing repos object", "{}\n".to_string()),
+            ("repos is not an object", "{\"repos\": []}\n".to_string()),
+        ] {
+            let tree = valid_tree("repos_match_1155");
+            write(&tree.root, "repos.lock.json", &body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["repos.lock.json", "klaw-ingest", "없음"]),
+                "repos.lock.json probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: URL 매칭 항목이 있으면 통과하고, 무관한 추가 항목은 무시한다.
+        let tree = valid_tree("repos_match_ok_1155");
+        let with_unrelated = format!(
+            "{{\n  \"schema\": 1,\n  \"repos\": {{\n    \"other\": {{\"url\": \"https://github.com/klaw-lean4/other.git\", \"tag\": \"v9.9.9\", \"rev\": \"{}\"}},\n    \"klaw-ingest\": {{\"url\": \"{GIT_URL}.git\", \"tag\": \"v0.1.0\", \"rev\": \"{GIT_SHA}\", \"bins\": [\"klaw-xml\"]}}\n  }}\n}}\n",
+            "b".repeat(40)
+        );
+        write(&tree.root, "repos.lock.json", &with_unrelated);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        write(&tree.root, "repos.lock.json", &repos_lock());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_dependabot_auto_merge_token_boundary() {
+        let base_dep = valid_dependabot_yml();
+
+        // 음성 대조: 실제 자동 병합 설정/패턴(정확한 토큰)은 계속 거부한다.
+        let anchored = [
+            (
+                "key auto-merge",
+                format!("{base_dep}    auto-merge: true\n"),
+                "자동 병합",
+            ),
+            (
+                "key automerge",
+                format!("{base_dep}    automerge: true\n"),
+                "자동 병합",
+            ),
+            (
+                "quoted auto-merge key",
+                format!("{base_dep}    \"auto-merge\": true\n"),
+                "자동 병합",
+            ),
+            (
+                "exact auto-merge pattern",
+                base_dep.replace(
+                    "          - \"md-5\"\n",
+                    "          - \"md-5\"\n          - \"auto-merge\"\n",
+                ),
+                "자동 병합",
+            ),
+            (
+                "auto-merge glob pattern",
+                base_dep.replace(
+                    "        patterns:\n          - \"sha2\"\n          - \"md-5\"",
+                    "        patterns: [\"sha2\", \"md-5\", \"auto-merge*\"]",
+                ),
+                "자동 병합",
+            ),
+        ];
+        for (label, mutated, needle) in anchored {
+            let tree = valid_tree("dep_auto_merge_neg_1155");
+            write(&tree.root, ".github/dependabot.yml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "dependabot auto-merge probe `{label}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        // 양성 대조: auto-merge 를 이름 일부로만 담은 무관한 패턴/그룹은 허용한다.
+        let tree = valid_tree("dep_auto_merge_pos_1155");
+        let helper_patterns = base_dep.replace(
+            "          - \"md-5\"\n",
+            "          - \"md-5\"\n          - \"auto-merge-helper\"\n          - \"automerge-helper\"\n",
+        );
+        write(&tree.root, ".github/dependabot.yml", &helper_patterns);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        let helper_group = base_dep.replace(
+            "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n",
+            "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n      auto-merge-helper:\n        patterns:\n          - \"auto-merge-helper\"\n",
+        );
+        write(&tree.root, ".github/dependabot.yml", &helper_group);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 }
