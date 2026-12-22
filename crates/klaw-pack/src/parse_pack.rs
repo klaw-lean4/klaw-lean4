@@ -195,6 +195,29 @@ fn syncfs_inject() -> Option<SyncfsInject> {
     SYNCFS_INJECT.with(|c| c.get())
 }
 
+// 테스트 전용 디렉터리 sync 실패 주입(#1163 validNB-1). 카운트다운이 `Some(0)`이면
+// 이번 `sync_dir_strict` 호출이 실패하고, `Some(n)`이면 n회를 통과시킨 뒤 실패한다.
+// 장벽 디렉터리 sync(1번째, n=0)와 등급 A 매니페스트 디렉터리 sync(2번째, n=1)를
+// 구분해 각각의 오류 전파를 음성 대조할 수 있다. syncfs 주입과 독립이라
+// "syncfs 성공 + 디렉터리 sync 실패" 경로를 만들 수 있다.
+#[cfg(test)]
+thread_local! {
+    static DIR_SYNC_FAIL_COUNTDOWN: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn dir_sync_should_fail() -> bool {
+    DIR_SYNC_FAIL_COUNTDOWN.with(|c| match c.get() {
+        Some(0) => true,
+        Some(n) => {
+            c.set(Some(n - 1));
+            false
+        }
+        None => false,
+    })
+}
+
 /// 고유 임시 파일을 `create_new` 로만 만든다. 이름 충돌(`AlreadyExists`)이면 새 고유
 /// 이름으로 재시도할 뿐, 기존 파일을 절단하는 `File::create` 폴백은 절대 쓰지 않는다
 /// (#1163: 절단 폴백은 다른 라이터의 임시 파일·스테일 잔재를 침묵 파괴할 수 있다).
@@ -233,6 +256,13 @@ fn create_unique_tmp_file(dst: &Path) -> Result<(PathBuf, File), String> {
 /// 실제 디렉터리 `sync_all` 을 수행한 Unix 에서는 `Ok(true)`, 디렉터리 핸들 fsync 가
 /// 없는 비-Unix 타깃에서는 `Ok(false)` 를 반환해 `dir_sync_all` 통계가 실수행과 일치하게 한다.
 fn sync_dir_strict(dir: &Path) -> Result<bool, String> {
+    #[cfg(test)]
+    if dir_sync_should_fail() {
+        return Err(format!(
+            "pack 디렉터리 sync 실패 ({}): 주입된 디렉터리 sync 실패 (#1163 테스트)",
+            dir.display()
+        ));
+    }
     #[cfg(unix)]
     {
         let d = File::open(dir)
@@ -4385,6 +4415,22 @@ mod tests {
         }
     }
 
+    /// 디렉터리 sync 실패 주입을 테스트 종료 시 반드시 해제한다(패닉 시에도).
+    struct DirSyncInjectGuard;
+    impl DirSyncInjectGuard {
+        /// `pass`회의 디렉터리 sync를 통과시킨 뒤 다음 호출부터 실패시킨다.
+        /// 0 = 등급 C 장벽 디렉터리 sync, 1 = 등급 A 매니페스트 디렉터리 sync.
+        fn fail_after(pass: u32) -> Self {
+            DIR_SYNC_FAIL_COUNTDOWN.with(|c| c.set(Some(pass)));
+            Self
+        }
+    }
+    impl Drop for DirSyncInjectGuard {
+        fn drop(&mut self) {
+            DIR_SYNC_FAIL_COUNTDOWN.with(|c| c.set(None));
+        }
+    }
+
     #[test]
     fn inv10_issue1163_tier_c_256_bucket_sync_counts_are_constant() {
         // 양성: 256버킷 일괄 기록에서 파일별 sync 는 등급 A 매니페스트 1회뿐이고
@@ -4826,6 +4872,104 @@ mod tests {
                 "재개 후 버킷 0x{b:02x} 콜드 빌드 대비 0-Diff"
             );
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1163_dir_sync_failure_propagates_and_blocks_manifest_commit() {
+        // validNB-1: syncfs가 성공해도 디렉터리 sync가 실패하면 오류가 전파돼
+        // 매니페스트 커밋이 fail-closed로 막혀야 한다(INV-07/INV-10). 장벽
+        // 디렉터리 sync 오류를 삼키는 변이(unwrap_or(false))가 기존 테스트를
+        // 전부 통과하던 회귀 공백을 메운다.
+        let base = mk_tmp("issue1163_dirsync");
+        let mkkey = |pfx: &str, ch: char| format!("{pfx}{}", ch.to_string().repeat(62));
+        let k1 = mkkey("10", 'a');
+        let k2 = mkkey("20", 'b');
+        let v1 = vec![(k1.clone(), br#"{"v":1}"#.to_vec())];
+        let v2 = vec![
+            (k1.clone(), br#"{"v":2}"#.to_vec()),
+            (k2.clone(), br#"{"v":2}"#.to_vec()),
+        ];
+        let dir = base.join("parse_ctx_v_7777777777777777");
+        let store = ParsePackStore::new(dir.clone());
+
+        // 양성 대조: 주입이 없으면 커밋·조회 히트, 디렉터리 sync 2회(장벽+매니페스트).
+        assert_eq!(store.put_batch(&v1).unwrap(), 1);
+        assert_eq!(store.get(&k1).as_deref(), Some(br#"{"v":1}"#.as_slice()));
+        assert_eq!(
+            store.sync_stats().dir_sync_all,
+            if cfg!(unix) { 2 } else { 0 }
+        );
+        let v1_manifest = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let stats_v1 = store.sync_stats();
+
+        // 음성 1(장벽): syncfs 성공 후 장벽 디렉터리 sync만 실패하면 Err가 전파되고
+        // 기존 매니페스트가 그대로 보존돼야 한다.
+        let err = {
+            let _guard = DirSyncInjectGuard::fail_after(0);
+            store.put_batch(&v2).unwrap_err()
+        };
+        assert!(
+            err.contains("디렉터리 sync 실패"),
+            "장벽 디렉터리 sync 오류가 전파돼야 한다: {err}"
+        );
+        assert_eq!(
+            fs::read(dir.join(MANIFEST_FILE)).unwrap(),
+            v1_manifest,
+            "fail-closed: 장벽 디렉터리 sync 실패 시 매니페스트가 커밋되면 안 된다"
+        );
+        let stats = store.sync_stats();
+        assert_eq!(
+            stats.syncfs_calls,
+            stats_v1.syncfs_calls + 1,
+            "음성 전제: syncfs 자체는 수행됐고 실패 지점은 디렉터리 sync다"
+        );
+        assert_eq!(
+            stats.dir_sync_all, stats_v1.dir_sync_all,
+            "실패한 디렉터리 sync는 성공 횟수에 세지 않는다"
+        );
+        let mid = ParsePackStore::new(dir.clone());
+        assert!(
+            mid.get(&k1).is_none(),
+            "미커밋 버킷 레코드는 침묵 히트하면 안 된다"
+        );
+        assert!(
+            mid.get(&k2).is_none(),
+            "미커밋 신규 버킷 레코드는 침묵 히트하면 안 된다"
+        );
+
+        // 양성 복구: 주입 해제 후 재기록하면 커밋되고 조회 히트한다.
+        assert_eq!(store.put_batch(&v2).unwrap(), 2);
+        assert_eq!(store.get(&k1).as_deref(), Some(br#"{"v":2}"#.as_slice()));
+        assert_eq!(store.get(&k2).as_deref(), Some(br#"{"v":2}"#.as_slice()));
+        let v2_manifest = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let stats_v2 = store.sync_stats();
+
+        // 음성 2(등급 A): 장벽 디렉터리 sync는 통과하고 매니페스트 디렉터리 sync만
+        // 실패해도 Err가 전파돼야 한다(rename 이후라 매니페스트 바이트는 이미 바뀜).
+        let v3 = vec![(k1.clone(), br#"{"v":3}"#.to_vec())];
+        let err = {
+            let _guard = DirSyncInjectGuard::fail_after(1);
+            store.put_batch(&v3).unwrap_err()
+        };
+        assert!(
+            err.contains("디렉터리 sync 실패"),
+            "등급 A 매니페스트 디렉터리 sync 오류가 전파돼야 한다: {err}"
+        );
+        assert_ne!(
+            fs::read(dir.join(MANIFEST_FILE)).unwrap(),
+            v2_manifest,
+            "음성 전제: 실패 지점은 매니페스트 rename 이후 디렉터리 sync다"
+        );
+        assert_eq!(
+            store.sync_stats().dir_sync_all,
+            stats_v2.dir_sync_all + if cfg!(unix) { 1 } else { 0 },
+            "장벽 디렉터리 sync만 성공으로 계수되고 매니페스트 디렉터리 sync는 세지 않는다"
+        );
+
+        // 양성 복구: 주입 해제 후 재기록이 성공하고 조회 히트한다.
+        store.put_batch(&v3).unwrap();
+        assert_eq!(store.get(&k1).as_deref(), Some(br#"{"v":3}"#.as_slice()));
         let _ = fs::remove_dir_all(&base);
     }
 }
