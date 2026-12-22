@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-22
+
+- [기여와 협업 규칙(한·영) / contributing-and-workflow] 멘션 감사 정본을 `klaw-spec`의 `klaw-gov mention-audit`로 확정하고 이 저장소의 `klaw-tools mention-audit` 사본 안내를 정본 참조로 바꿨습니다. (klaw-lean4/klaw-spec#7)
+- [contributing-and-workflow] Made `klaw-gov mention-audit` in `klaw-spec` the canonical mention audit and replaced the local `klaw-tools mention-audit` copy reference with a pointer to it. (klaw-lean4/klaw-spec#7)
+
 ## 2026-12-20
 
 - [Lean 기초·용어집(en)·자주 묻는 질문(한·영) / lean-basics, glossary, faq] 표 열 수와 제목 단계를 맞췄습니다 — ko 05 연산자 표의 `||` 는 `\|\|` 로 이스케이프하고, en 90 용어표 두 행은 3열로 합치고, ko·en 91 질문 제목은 `###` 에서 `##` 로 올렸습니다. 본문 구조 검사(표 행 열 수·제목 단계 건너뜀)도 함께 추가했습니다. (#789)

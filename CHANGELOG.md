@@ -25,6 +25,7 @@
 - 법령 원문 수집기 `rust/klaw-fetch`와 `scripts/fetch/` 래퍼, 스냅샷 목록 도구 `klaw-tools snapshot-manifest`. 릴리스에는 원문 대신 스냅샷 목록이 들어감(#155).
 
 ### 바뀜
+- 멘션 감사 정본을 `klaw-spec`의 `klaw-gov mention-audit`로 확정해 `klaw-tools mention-audit` 사본을 제거함(klaw-lean4/klaw-spec#7). 정본이 아직 저장소 단위 감사 모드를 갖추지 못해, 이 PR은 정본 이식·태그 상향 전에는 병합하면 안 됨.
 - `lean/KLawC/Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장(#499).
 - 규범 충돌 후보를 조문 쌍 단위로 묶어 보고(`conflict_groups.jsonl`).
 - 기여 규칙: 이슈 먼저, `dev/<카테고리>-<작업명>` 브랜치, 리뷰를 끝내는 조건, develop 자동 머지.

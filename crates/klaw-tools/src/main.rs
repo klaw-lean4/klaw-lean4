@@ -7,7 +7,6 @@
 //! - `release-check <check|bump|prepare|notes> [options]`
 //! - `guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]`
 //! - `guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]`
-//! - `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]`
 //! - `compare-build OLD_OUT NEW_OUT`
 //! - `supply-chain-check [--root <dir>]`
 //! - `pr-check --event <file> | --self-test`
@@ -22,7 +21,6 @@ mod ir_findings;
 mod ir_metrics;
 mod ir_report;
 mod make_brand;
-mod mention_audit;
 mod migrate_cache;
 mod pr_check;
 mod propose_norm_rules;
@@ -47,7 +45,6 @@ fn usage() {
            release-check <check|bump|prepare|notes> [options]\n\
            guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]\n\
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
-           mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
            compare-build [--strict-bytes] OLD_OUT NEW_OUT\n\
            migrate-cache [--build <OUT_DIR>] [--ctx-pkl <FILE> --ctx-pack <DIR> --ctx-ver <VER>]\n\
            make-brand <out-dir>\n\
@@ -88,7 +85,6 @@ fn main() -> ExitCode {
         "release-check" => release_check::run(rest),
         "guide-check" => guide_check::run(rest),
         "guide-build" => guide_build::run(rest),
-        "mention-audit" => mention_audit::run(rest),
         "compare-build" => compare_build::run(rest),
         "migrate-cache" => migrate_cache::run(rest),
         "make-brand" => make_brand::run(rest),
