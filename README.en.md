@@ -12,7 +12,7 @@
 [![Axioms Audited (law+admrul)](https://img.shields.io/badge/Axioms_Audited_law%2Badmrul-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
-[한국어](README.md) · **English** · [Project Website](https://klaw-lean4.github.io/klaw-lean4/en/) · [Reader Guide](docs/guide/README.md) · [Developer Guide](docs/DEVELOPER.md)
+[한국어](README.md) · **English** · [Project Website](https://klaw-lean4.github.io/klaw-lean4/en/) · [Reader Guide](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [Developer Guide](docs/DEVELOPER.md)
 
 </div>
 

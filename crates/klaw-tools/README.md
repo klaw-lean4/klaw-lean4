@@ -18,7 +18,7 @@ cargo test -p klaw-tools
 | `sensitive-guard [--self-test]` | 민감 정보(내부 IP, 계정명, 토큰, 로컬 경로 등) 사전 차단 |
 | `readme-sync <corpus|build|check> [options]` | `README.md`·`README.en.md` 자동 블록 동기화 및 정합 검사 |
 | `release-check <check|bump|prepare|notes> [options]` | 릴리스 버전·체인지로그·노트 점검 |
-| `guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]` | 해설서(`docs/guide`) 구조·링크·PDF 검사 |
+| `guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]` | 해설서(정본: klaw-web `docs/guide`) 구조·링크·PDF 검사 |
 | `guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]` | 해설서 마크다운·PDF 빌드 |
 | `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]` | GitHub 멘션·응답 현황 감사 |
 | `compare-build OLD_OUT NEW_OUT` | 두 빌드 출력의 결정성·차이 비교 |
