@@ -93,6 +93,7 @@ impl Default for DepSpec {
 #[derive(Debug, Clone)]
 struct LockPkg {
     name: String,
+    version: Option<String>,
     source: Option<String>,
 }
 
@@ -855,6 +856,7 @@ fn parse_lock(text: &str) -> Vec<LockPkg> {
         if line == "[[package]]" {
             out.push(LockPkg {
                 name: String::new(),
+                version: None,
                 source: None,
             });
             in_package = true;
@@ -876,6 +878,7 @@ fn parse_lock(text: &str) -> Vec<LockPkg> {
         if let Ok(s) = parse_string(val.trim()) {
             match key.trim() {
                 "name" => pkg.name = s,
+                "version" => pkg.version = Some(s),
                 "source" => pkg.source = Some(s),
                 _ => {}
             }
@@ -1212,7 +1215,37 @@ fn member_dep_sections(doc: &TomlDoc) -> Vec<String> {
     roots.into_iter().collect()
 }
 
+/// 멤버 디렉터리(canonicalize 된 `base`) 기준 상대 경로를 심볼릭 링크를 따라 해소한다.
+/// 존재하는 구성 요소는 canonicalize 하고, 아직 없는 구성 요소는 어휘적으로 붙인다.
+/// 끊긴 심볼릭 링크·해소 실패·파일을 경유하는 경로는 None(fail-closed).
+fn resolve_target_through_symlinks(base: &Path, raw: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut cur = base.to_path_buf();
+    let comps: Vec<Component> = Path::new(raw).components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if fs::symlink_metadata(&cur).is_ok() {
+                    cur = fs::canonicalize(&cur).ok()?;
+                    if idx + 1 < comps.len() && !cur.is_dir() {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
 /// 명시 타깃(`[[bin]]`·`[lib]`·인라인 배열·`package.build`)의 path 가 멤버 디렉터리 안인지 검사한다.
+/// 어휘적 `../` 탈출뿐 아니라 멤버 안 심볼릭 링크(`src/` 자체나 `src/main.rs`)를 경유한
+/// 탈출도 canonicalize 후 멤버 디렉터리와 대조해 차단한다.
 fn check_target_path_inside_member(
     rel: &str,
     label: &str,
@@ -1231,6 +1264,18 @@ fn check_target_path_inside_member(
     if !target.starts_with(&base) || target == base {
         errs.push(format!(
             "{rel}: {label} path `{raw}` 가 멤버 디렉터리 밖으로 탈출함 (#1001)"
+        ));
+        return;
+    }
+    let resolved = fs::canonicalize(member_dir)
+        .ok()
+        .and_then(|canonical_base| {
+            resolve_target_through_symlinks(&canonical_base, raw)
+                .filter(|t| t.starts_with(&canonical_base) && t != &canonical_base)
+        });
+    if resolved.is_none() {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 가 멤버 디렉터리 밖으로 탈출함 (심볼릭 링크 경유 포함, #1001)"
         ));
     }
 }
@@ -1342,17 +1387,131 @@ fn is_wildcard_version_req(ver: &str) -> bool {
                 return true;
             }
             // 상한은 하한의 다음 파괴 경계(메이저>0이면 메이저+1, 0.x면 마이너+1, 0.0.x면 패치+1)를 넘을 수 없다.
+            // 경계 계산이 오버플로하면(예: `>=0.18446744073709551615, <1`) 패닉 대신 fail-closed 로 거부한다.
             let boundary = if lo[0] > 0 {
-                vec![lo[0] + 1, 0, 0]
+                lo[0].checked_add(1).map(|n| vec![n, 0, 0])
             } else if lo[1] > 0 {
-                vec![0, lo[1] + 1, 0]
+                lo[1].checked_add(1).map(|n| vec![0, n, 0])
             } else {
-                vec![0, 0, lo[2] + 1]
+                lo[2].checked_add(1).map(|n| vec![0, 0, n])
             };
-            hi > boundary
+            match boundary {
+                Some(boundary) => hi > boundary,
+                None => true,
+            }
         }
         _ => true,
     }
+}
+
+/// `idx` 위치 구성 요소를 1 올린 경계 버전을 만든다. 오버플로하면 None(상한 없음으로 취급할지는 호출자가 정한다).
+fn version_boundary(v: &[u64], idx: usize) -> Option<Vec<u64>> {
+    let mut out = vec![0u64; 3];
+    out[..idx].copy_from_slice(&v[..idx]);
+    out[idx] = v[idx].checked_add(1)?;
+    Some(out)
+}
+
+/// Cargo.lock 에 고정된 버전이 선언된 버전 요구 범위를 만족하는지 판정한다.
+/// 해석 불가·프리릴리스 lock 버전(정확 고정 제외)은 fail-closed 로 불만족 처리한다.
+fn lock_version_satisfies_req(req: &str, lock_version: &str) -> bool {
+    let lock_trimmed = lock_version.trim();
+    let lock_core = lock_trimmed.split('+').next().unwrap_or("");
+    if lock_core.contains('-') {
+        // 프리릴리스 lock 버전은 정확히 그 버전을 고정한 요구만 만족한다.
+        return req
+            .split(',')
+            .any(|comp| comp.trim().strip_prefix('=').map(str::trim) == Some(lock_core));
+    }
+    let Some(lock) = parse_version_core(lock_trimmed) else {
+        return false;
+    };
+    if lock_core.split('.').count() != 3 {
+        return false;
+    }
+    let trimmed = req.trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return false;
+    }
+    for comp in trimmed.split(',') {
+        let comp = comp.trim();
+        if comp.is_empty() {
+            return false;
+        }
+        let (op, core) = if let Some(rest) = comp.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = comp.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = comp.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = comp.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = comp.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = comp.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = comp.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("^", comp)
+        };
+        let core = core.trim();
+        if core.contains('-') {
+            return false;
+        }
+        let Some(v) = parse_version_core(core) else {
+            return false;
+        };
+        let precision = core
+            .split('+')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .count()
+            .min(3);
+        // 경계가 오버플로하면 상한 비교는 항상 참, 하한 경계 비교는 항상 거짓이다.
+        let below_boundary = |idx: usize| match version_boundary(&v, idx) {
+            Some(boundary) => lock < boundary,
+            None => true,
+        };
+        let at_or_above_boundary = |idx: usize| match version_boundary(&v, idx) {
+            Some(boundary) => lock >= boundary,
+            None => false,
+        };
+        let ok = match op {
+            "^" => {
+                // 캐럿: 명시 범위 안에서 0이 아닌 첫 구성 요소가 파괴 경계다.
+                // 전부 0이면 명시된 마지막 구성 요소가 경계다(^0.0 := <0.1.0).
+                let idx = (0..precision).find(|&i| v[i] > 0).unwrap_or(precision - 1);
+                lock >= v && below_boundary(idx)
+            }
+            "~" => {
+                let idx = if precision == 1 { 0 } else { 1 };
+                lock >= v && below_boundary(idx)
+            }
+            "=" => lock >= v && below_boundary(precision - 1),
+            ">=" => lock >= v,
+            ">" => {
+                if precision == 3 {
+                    lock > v
+                } else {
+                    at_or_above_boundary(precision - 1)
+                }
+            }
+            "<" => lock < v,
+            _ => {
+                if precision == 3 {
+                    lock <= v
+                } else {
+                    below_boundary(precision - 1)
+                }
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_dep_version_pin(where_label: &str, dep: &str, spec: &DepSpec, errs: &mut Vec<String>) {
@@ -2142,19 +2301,38 @@ fn has_yaml_anchor_token(s: &str) -> bool {
     let chars: Vec<char> = s.chars().collect();
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for (i, &ch) in chars.iter().enumerate() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
             } else if q == '"' && ch == '\\' {
                 escaped = true;
             } else if ch == q {
-                quote = None;
+                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                    // 단일 따옴표 스칼라 안의 `''` 는 이스케이프된 따옴표다.
+                    i += 1;
+                } else {
+                    quote = None;
+                }
             }
+            i += 1;
             continue;
         }
         if ch == '"' || ch == '\'' {
-            quote = Some(ch);
+            // 따옴표는 스칼라 시작 위치(줄 시작, `:`/`-`/`[`/`{`/`,`/`?` 뒤)에서만 연다.
+            // plain scalar 내부의 아포스트로피(`don't`)가 따옴표 상태를 열어 뒤의
+            // 앵커(`[don't, &a ..]`)를 가리는 desync 우회를 막는다.
+            let prev_non_ws = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+            let scalar_start = match prev_non_ws {
+                None => true,
+                Some(p) => matches!(p, ':' | '-' | '[' | '{' | ',' | '?'),
+            };
+            if scalar_start {
+                quote = Some(ch);
+            }
+            i += 1;
             continue;
         }
         if ch == '&' || ch == '*' {
@@ -2168,6 +2346,7 @@ fn has_yaml_anchor_token(s: &str) -> bool {
                 return true;
             }
         }
+        i += 1;
     }
     false
 }
@@ -4750,10 +4929,19 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 check_dep_version_pin(&sec_where, &dep, &spec, &mut errs);
                 if spec.workspace {
                     used_ws_deps.insert(dep.clone());
-                } else if ws_deps.contains_key(&dep) {
-                    errs.push(format!(
-                        "{rel}: 의존성 {dep} 은 [workspace.dependencies] 핀이 있는데 workspace = true 상속 없이 직접 선언됨 (핀 이탈 금지, #1001)"
-                    ));
+                } else {
+                    // 핀 대조는 별칭이 아니라 실제 패키지 이름(effective name) 기준이다.
+                    // `sj = { package = "serde_json", .. }` 같은 rename 으로 핀을 우회할 수 없다.
+                    let direct_effective = spec.package.as_deref().unwrap_or(&dep);
+                    let pin_exists = ws_deps.iter().any(|(pin_name, pin_spec)| {
+                        pin_name == &dep
+                            || pin_spec.package.as_deref().unwrap_or(pin_name) == direct_effective
+                    });
+                    if pin_exists {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} (실제 패키지 {direct_effective}) 은 [workspace.dependencies] 핀이 있는데 workspace = true 상속 없이 직접 선언됨 (핀 이탈 금지, #1001)"
+                        ));
+                    }
                 }
                 if spec.workspace {
                     if spec.default_features_explicit == Some(false) {
@@ -4806,20 +4994,38 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                     spec.clone()
                 };
                 let effective_name = effective.package.clone().unwrap_or_else(|| dep.clone());
-                if effective.version.is_some()
-                    && effective.git.is_none()
-                    && effective.path.is_none()
-                    && !lock_pkgs.iter().any(|pkg| {
-                        pkg.name == effective_name
-                            && pkg
-                                .source
+                if let Some(req) = &effective.version {
+                    if effective.git.is_none() && effective.path.is_none() {
+                        let lock_matches: Vec<&LockPkg> = lock_pkgs
+                            .iter()
+                            .filter(|pkg| {
+                                pkg.name == effective_name
+                                    && pkg
+                                        .source
+                                        .as_deref()
+                                        .is_some_and(|src| src.starts_with("registry+"))
+                            })
+                            .collect();
+                        if lock_matches.is_empty() {
+                            errs.push(format!(
+                                "{rel}: 레지스트리 의존성 {effective_name} 이 Cargo.lock 에 없음 (lock 없는 의존성 추가 금지, #1001)"
+                            ));
+                        } else if !lock_matches.iter().any(|pkg| {
+                            pkg.version
                                 .as_deref()
-                                .is_some_and(|src| src.starts_with("registry+"))
-                    })
-                {
-                    errs.push(format!(
-                        "{rel}: 레지스트리 의존성 {effective_name} 이 Cargo.lock 에 없음 (lock 없는 의존성 추가 금지, #1001)"
-                    ));
+                                .is_some_and(|v| lock_version_satisfies_req(req, v))
+                        }) {
+                            // 이름만 같고 lock 버전이 요구 범위를 벗어난 경우(rename 우회 포함)도 거부한다.
+                            let lock_versions: Vec<&str> = lock_matches
+                                .iter()
+                                .filter_map(|pkg| pkg.version.as_deref())
+                                .collect();
+                            errs.push(format!(
+                                "{rel}: 레지스트리 의존성 {effective_name} 의 Cargo.lock 버전({})이 요구 범위 {req:?} 를 만족하지 않음 (lock 버전 불일치, #1001)",
+                                lock_versions.join(", ")
+                            ));
+                        }
+                    }
                 }
                 if let Some(git) = &effective.git {
                     if let Some(branch) = &effective.branch {
@@ -4974,6 +5180,18 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
     }
 
     // 8. [workspace.dependencies] 의 버전 와일드카드·소스(path/registry)·git 선언 규칙을 본다.
+    {
+        // 같은 실제 패키지를 가리키는 핀이 둘 이상이면 어느 핀이 정본인지 모호하므로 거부한다.
+        let mut ws_effective: BTreeMap<String, String> = BTreeMap::new();
+        for (dep, spec) in &ws_deps {
+            let effective = spec.package.clone().unwrap_or_else(|| dep.clone());
+            if let Some(prev) = ws_effective.insert(effective.clone(), dep.clone()) {
+                errs.push(format!(
+                    "[workspace.dependencies] {prev} 와 {dep} 가 같은 실제 패키지 {effective} 를 가리킴 (핀 중복 금지, #1001)"
+                ));
+            }
+        }
+    }
     for (dep, spec) in &ws_deps {
         if spec.git.is_some() && !used_ws_deps.contains(dep) {
             errs.push(format!(
@@ -7368,5 +7586,154 @@ mod tests {
         let errs = check_root(&tree.root);
         assert!(has_err(&errs, &["unused-git", "사용하지 않음"]), "{errs:?}");
         assert!(has_err(&errs, &["unused-git", "비어 있음"]), "{errs:?}");
+    }
+    #[test]
+    fn inv10_issue1155_anchor_apostrophe_desync_rejected() {
+        // plain scalar 내부 아포스트로피가 따옴표 상태를 열어 뒤 앵커를 가리면 안 된다.
+        assert!(has_yaml_anchor_token("os: [don't, &a pull_request_target]"));
+        assert!(has_yaml_anchor_token("on: [*a]"));
+        assert!(has_yaml_anchor_token(
+            "os: [say\"hi, &a pull_request_target]"
+        ));
+        // 양성 대조: 스칼라 시작 위치의 따옴표 안 앵커 모양은 앵커가 아니다.
+        assert!(!has_yaml_anchor_token("name: \"&a not an anchor\""));
+        assert!(!has_yaml_anchor_token("- '&a not an anchor'"));
+        assert!(!has_yaml_anchor_token("name: 'it''s &a not an anchor'"));
+        assert!(!has_yaml_anchor_token("name: don't"));
+
+        let tree = valid_tree("anchor_desync_1155");
+        write(
+            &tree.root,
+            ".github/workflows/ci.yml",
+            &format!(
+                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["앵커"]), "{errs:?}");
+        // 양성 대조: 정준 워크플로는 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_rename_pin_bypass_and_lock_version_mismatch_rejected() {
+        // 요구 범위 판정 단위 대조.
+        assert!(lock_version_satisfies_req("1", "1.0.157"));
+        assert!(!lock_version_satisfies_req("2", "1.0.157"));
+        assert!(lock_version_satisfies_req("0.14", "0.14.5"));
+        assert!(!lock_version_satisfies_req("0.14", "0.15.0"));
+        assert!(!lock_version_satisfies_req("~1.2", "1.3.0"));
+        assert!(lock_version_satisfies_req(">=1, <2", "1.5.0"));
+        assert!(!lock_version_satisfies_req(">=1, <2", "2.0.0"));
+
+        // rename 으로 workspace 핀(serde_json = "1")을 우회하고 lock 1.x 와 어긋난 "2" 를 선언.
+        let tree = valid_tree("rename_bypass_1155");
+        let deps = "klaw-xml.workspace = true\nsj = { package = \"serde_json\", version = \"2\" }\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["sj", "serde_json", "핀 이탈"]), "{errs:?}");
+        assert!(
+            has_err(&errs, &["serde_json", "Cargo.lock 버전", "만족하지 않음"]),
+            "{errs:?}"
+        );
+
+        // 핀이 없는 패키지도 lock 버전이 요구 범위를 벗어나면 거부한다.
+        let tree = valid_tree("lock_version_mismatch_1155");
+        write(
+            &tree.root,
+            "Cargo.lock",
+            &format!(
+                "{}\n[[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                lockfile()
+            ),
+        );
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nitoa = \"2\"\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["itoa", "Cargo.lock 버전", "만족하지 않음"]),
+            "{errs:?}"
+        );
+
+        // 양성 대조: 핀이 없는 패키지의 rename 이 lock 버전과 맞으면 통과한다.
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nit = { package = \"itoa\", version = \"1\" }\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1155_target_path_symlink_escape_rejected() {
+        // src/ 디렉터리 자체가 멤버 밖을 가리키는 심볼릭 링크.
+        let tree = valid_tree("target_symlink_dir_1155");
+        let outside = tree.root.join("outside_src");
+        fs::create_dir_all(&outside).unwrap();
+        write(&outside, "main.rs", "fn main() {}\n");
+        std::os::unix::fs::symlink(&outside, tree.root.join("crates/a/src")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/a", "멤버 디렉터리 밖"]),
+            "symlinked src/ must be rejected: {errs:?}"
+        );
+        // 양성 대조: 실제 src/main.rs 가 멤버 안에 있으면 통과한다.
+        fs::remove_file(tree.root.join("crates/a/src")).unwrap();
+        write(&tree.root, "crates/a/src/main.rs", "fn main() {}\n");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // src/main.rs 파일 자체가 멤버 밖을 가리키는 심볼릭 링크.
+        let tree = valid_tree("target_symlink_file_1155");
+        let outside_file = tree.root.join("outside_main.rs");
+        write(&tree.root, "outside_main.rs", "fn main() {}\n");
+        fs::create_dir_all(tree.root.join("crates/a/src")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, tree.root.join("crates/a/src/main.rs")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/a", "멤버 디렉터리 밖"]),
+            "symlinked src/main.rs must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_issue1155_wildcard_boundary_overflow_fail_closed() {
+        // 경계 +1 이 오버플로하는 범위는 패닉 없이 거부한다.
+        for bad in [
+            ">=0.18446744073709551615, <1",
+            ">=18446744073709551615, <18446744073709551615.0.1",
+            ">=0.0.18446744073709551615, <0.1",
+        ] {
+            assert!(is_wildcard_version_req(bad), "{bad} must be rejected");
+        }
+        // 양성 대조: 정상 범위는 통과한다.
+        for good in [">=1, <2", ">=0.14, <0.15", ">=0.0.3, <0.0.4"] {
+            assert!(!is_wildcard_version_req(good), "{good} must pass");
+        }
     }
 }
