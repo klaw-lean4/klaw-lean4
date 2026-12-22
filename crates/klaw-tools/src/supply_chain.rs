@@ -208,6 +208,42 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     parts
 }
 
+fn decode_toml_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<char, String> {
+    let Some(esc) = chars.next() else {
+        return Err("문자열 이스케이프가 끝나지 않음".to_string());
+    };
+    match esc {
+        'b' => Ok('\u{8}'),
+        't' => Ok('\t'),
+        'n' => Ok('\n'),
+        'f' => Ok('\u{c}'),
+        'r' => Ok('\r'),
+        'e' => Ok('\u{1b}'),
+        '"' => Ok('"'),
+        '\\' => Ok('\\'),
+        kind @ ('x' | 'u' | 'U') => {
+            let digits = match kind {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let hex: String = chars.by_ref().take(digits).collect();
+            if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}"
+                ));
+            }
+            let code = u32::from_str_radix(&hex, 16)
+                .map_err(|_| format!("유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}"))?;
+            char::from_u32(code)
+                .ok_or_else(|| format!("유효하지 않은 TOML 유니코드 스칼라: \\{kind}{hex}"))
+        }
+        other => Err(format!("지원하지 않는 TOML 문자열 이스케이프: \\{other}")),
+    }
+}
+
 fn parse_string(s: &str) -> Result<String, String> {
     let t = s.trim();
     // 작은따옴표 리터럴 문자열은 이스케이프가 없다.
@@ -221,48 +257,415 @@ fn parse_string(s: &str) -> Result<String, String> {
         return Err(format!("문자열이 따옴표로 닫히지 않음: {t}"));
     };
     let mut out = String::new();
-    let mut chars = inner.chars();
+    let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            match chars.next() {
-                Some('b') => out.push('\u{8}'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('f') => out.push('\u{c}'),
-                Some('r') => out.push('\r'),
-                Some('e') => out.push('\u{1b}'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(kind @ ('x' | 'u' | 'U')) => {
-                    let digits = match kind {
-                        'x' => 2,
-                        'u' => 4,
-                        _ => 8,
-                    };
-                    let hex: String = chars.by_ref().take(digits).collect();
-                    if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                        return Err(format!(
-                            "유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}"
-                        ));
-                    }
-                    let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                        format!("유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}")
-                    })?;
-                    let decoded = char::from_u32(code).ok_or_else(|| {
-                        format!("유효하지 않은 TOML 유니코드 스칼라: \\{kind}{hex}")
-                    })?;
-                    out.push(decoded);
-                }
-                Some(other) => {
-                    return Err(format!("지원하지 않는 TOML 문자열 이스케이프: \\{other}"));
-                }
-                None => return Err("문자열 이스케이프가 끝나지 않음".to_string()),
-            }
+            out.push(decode_toml_escape(&mut chars)?);
         } else {
             out.push(ch);
         }
     }
     Ok(out)
+}
+
+/// TOML 다중행 문자열(`"""..."""` / `'''...'''`)을 해석한다.
+fn parse_multiline_string(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("\"\"\"") {
+        let Some(inner) = rest.strip_suffix("\"\"\"") else {
+            return Err(format!("다중행 문자열이 닫히지 않음: {t}"));
+        };
+        // 여는 구분자 바로 뒤의 개행은 TOML 이 잘라낸다.
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.peek() {
+                    Some('\n') | Some('\r') => {
+                        // 라인 끝 백슬래시: 개행과 이어지는 공백·개행을 모두 제거한다.
+                        while let Some(&c) = chars.peek() {
+                            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    _ => out.push(decode_toml_escape(&mut chars)?),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = t.strip_prefix("'''") {
+        let Some(inner) = rest.strip_suffix("'''") else {
+            return Err(format!("다중행 리터럴 문자열이 닫히지 않음: {t}"));
+        };
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        return Ok(inner.to_string());
+    }
+    Err(format!("다중행 문자열이 아님: {t}"))
+}
+
+/// TOML 문서를 논리 문장(표제 또는 `key = value`) 단위로 나눈다.
+///
+/// `"""`/`'''` 다중행 문자열과 이스케이프·단일행 문자열을 추적해 문자열 안의 `#`·개행·
+/// 표제 모양 텍스트를 주석·구문으로 오인하지 않는다. 문자열 밖의 `#` 주석은 제거하고,
+/// 배열·인라인 표(`[...]`/`{...}`)가 계속되는 동안의 개행은 공백으로 접는다.
+fn split_toml_statements(text: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Normal,
+        Basic,
+        Literal,
+        BasicMulti,
+        LiteralMulti,
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut statements: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth: i32 = 0;
+    let mut mode = Mode::Normal;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match mode {
+            Mode::Normal => match ch {
+                '#' => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    if i + 2 < chars.len() && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                        cur.push_str("\"\"\"");
+                        mode = Mode::BasicMulti;
+                        i += 3;
+                    } else {
+                        cur.push('"');
+                        mode = Mode::Basic;
+                        i += 1;
+                    }
+                }
+                '\'' => {
+                    if i + 2 < chars.len() && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                        cur.push_str("'''");
+                        mode = Mode::LiteralMulti;
+                        i += 3;
+                    } else {
+                        cur.push('\'');
+                        mode = Mode::Literal;
+                        i += 1;
+                    }
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                    i += 1;
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(format!("TOML 괄호 짝이 맞지 않음: `{}`", cur.trim()));
+                    }
+                    cur.push(ch);
+                    i += 1;
+                }
+                '\n' => {
+                    if depth == 0 {
+                        let stmt = cur.trim();
+                        if !stmt.is_empty() {
+                            statements.push(stmt.to_string());
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push(' ');
+                    }
+                    i += 1;
+                }
+                '\r' => {
+                    i += 1;
+                }
+                _ => {
+                    cur.push(ch);
+                    i += 1;
+                }
+            },
+            Mode::Basic => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\\' {
+                    if i >= chars.len() {
+                        return Err(format!(
+                            "TOML 문자열 이스케이프가 끝나지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    if chars[i] == '\n' || chars[i] == '\r' {
+                        return Err(format!(
+                            "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                } else if ch == '"' {
+                    mode = Mode::Normal;
+                } else if ch == '\n' {
+                    return Err(format!(
+                        "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                        cur.trim()
+                    ));
+                }
+            }
+            Mode::Literal => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\'' {
+                    mode = Mode::Normal;
+                } else if ch == '\n' {
+                    return Err(format!(
+                        "단일행 TOML 리터럴 문자열이 닫히지 않음: `{}`",
+                        cur.trim()
+                    ));
+                }
+            }
+            Mode::BasicMulti => {
+                if ch == '\\' {
+                    cur.push(ch);
+                    i += 1;
+                    if i >= chars.len() {
+                        return Err(format!(
+                            "TOML 다중행 문자열 이스케이프가 끝나지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '"' {
+                        n += 1;
+                    }
+                    if n >= 3 {
+                        if n > 5 {
+                            return Err(format!(
+                                "TOML 다중행 문자열 닫는 따옴표가 과다함: `{}`",
+                                cur.trim()
+                            ));
+                        }
+                        for _ in 0..n {
+                            cur.push('"');
+                        }
+                        i += n;
+                        mode = Mode::Normal;
+                    } else {
+                        for _ in 0..n {
+                            cur.push('"');
+                        }
+                        i += n;
+                    }
+                    continue;
+                }
+                cur.push(ch);
+                i += 1;
+            }
+            Mode::LiteralMulti => {
+                if ch == '\'' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '\'' {
+                        n += 1;
+                    }
+                    if n >= 3 {
+                        if n > 5 {
+                            return Err(format!(
+                                "TOML 다중행 리터럴 문자열 닫는 따옴표가 과다함: `{}`",
+                                cur.trim()
+                            ));
+                        }
+                        for _ in 0..n {
+                            cur.push('\'');
+                        }
+                        i += n;
+                        mode = Mode::Normal;
+                    } else {
+                        for _ in 0..n {
+                            cur.push('\'');
+                        }
+                        i += n;
+                    }
+                    continue;
+                }
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    match mode {
+        Mode::Normal => {}
+        Mode::Basic | Mode::Literal => {
+            return Err(format!(
+                "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+        Mode::BasicMulti => {
+            return Err(format!(
+                "TOML 다중행 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+        Mode::LiteralMulti => {
+            return Err(format!(
+                "TOML 다중행 리터럴 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+    }
+    if depth != 0 {
+        return Err(format!("TOML 값이 닫히지 않음: `{}`", cur.trim()));
+    }
+    let stmt = cur.trim();
+    if !stmt.is_empty() {
+        statements.push(stmt.to_string());
+    }
+    Ok(statements)
+}
+
+/// TOML 배열·인라인 표 안을 최상위 구분자로 자른다(다중행 문자열 포함).
+fn split_toml_top_level(s: &str, sep: char) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Q {
+        None,
+        Basic,
+        Literal,
+        BasicMulti,
+        LiteralMulti,
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut q = Q::None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match q {
+            Q::None => {
+                if ch == '"' {
+                    if i + 2 < chars.len() && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                        cur.push_str("\"\"\"");
+                        q = Q::BasicMulti;
+                        i += 3;
+                    } else {
+                        cur.push(ch);
+                        q = Q::Basic;
+                        i += 1;
+                    }
+                } else if ch == '\'' {
+                    if i + 2 < chars.len() && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                        cur.push_str("'''");
+                        q = Q::LiteralMulti;
+                        i += 3;
+                    } else {
+                        cur.push(ch);
+                        q = Q::Literal;
+                        i += 1;
+                    }
+                } else if ch == '[' || ch == '{' {
+                    depth += 1;
+                    cur.push(ch);
+                    i += 1;
+                } else if ch == ']' || ch == '}' {
+                    depth -= 1;
+                    cur.push(ch);
+                    i += 1;
+                } else if ch == sep && depth == 0 {
+                    parts.push(cur.trim().to_string());
+                    cur.clear();
+                    i += 1;
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+            Q::Basic => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\\' && i < chars.len() {
+                    cur.push(chars[i]);
+                    i += 1;
+                } else if ch == '"' {
+                    q = Q::None;
+                }
+            }
+            Q::Literal => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\'' {
+                    q = Q::None;
+                }
+            }
+            Q::BasicMulti => {
+                if ch == '\\' {
+                    cur.push(ch);
+                    i += 1;
+                    if i < chars.len() {
+                        cur.push(chars[i]);
+                        i += 1;
+                    }
+                } else if ch == '"' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '"' {
+                        n += 1;
+                    }
+                    for _ in 0..n {
+                        cur.push('"');
+                    }
+                    i += n;
+                    if n >= 3 {
+                        q = Q::None;
+                    }
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+            Q::LiteralMulti => {
+                if ch == '\'' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '\'' {
+                        n += 1;
+                    }
+                    for _ in 0..n {
+                        cur.push('\'');
+                    }
+                    i += n;
+                    if n >= 3 {
+                        q = Q::None;
+                    }
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+        }
+    }
+    if !cur.trim().is_empty() || !parts.is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
 }
 
 fn split_toml_dotted_raw(s: &str) -> Vec<String> {
@@ -344,6 +747,10 @@ fn split_toml_key_segments(canonical: &str) -> Vec<String> {
 
 fn parse_value(s: &str) -> Result<TomlVal, String> {
     let t = s.trim();
+    // 다중행 문자열(`"""`/`'''`)은 다중행 해석기로 보낸다.
+    if t.starts_with("\"\"\"") || t.starts_with("'''") {
+        return Ok(TomlVal::Str(parse_multiline_string(t)?));
+    }
     // 큰따옴표 문자열과 작은따옴표 리터럴을 모두 parse_string 으로 보낸다.
     if t.starts_with('"') || t.starts_with('\'') {
         return Ok(TomlVal::Str(parse_string(t)?));
@@ -356,7 +763,7 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
     }
     if let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
         let mut items = Vec::new();
-        for part in split_top_level(inner, ',') {
+        for part in split_toml_top_level(inner, ',') {
             if part.is_empty() {
                 continue;
             }
@@ -366,7 +773,7 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
     }
     if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
         let mut table = BTreeMap::new();
-        for part in split_top_level(inner, ',') {
+        for part in split_toml_top_level(inner, ',') {
             if part.is_empty() {
                 continue;
             }
@@ -397,13 +804,11 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
 
 /// Cargo.toml·rust-toolchain.toml·deny.toml 에서 쓰는 TOML 부분집합(표제·점 키·인라인 표·배열·문자열·실수).
 fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
-    let lines: Vec<&str> = text.lines().collect();
+    let statements = split_toml_statements(text)?;
     let mut doc = TomlDoc::default();
     let mut current = String::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = strip_comment(lines[i]).trim().to_string();
-        i += 1;
+    for stmt in statements {
+        let line = stmt.trim();
         if line.is_empty() {
             continue;
         }
@@ -424,19 +829,10 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             doc.sections.entry(current.clone()).or_default();
             continue;
         }
-        let Some((key, val)) = split_key_val(&line) else {
+        let Some((key, val)) = split_key_val(line) else {
             return Err(format!("key = value 가 아님: {line}"));
         };
-        let mut val_text = val.trim().to_string();
-        while !balanced(&val_text) {
-            if i >= lines.len() {
-                return Err(format!("값이 닫히지 않음: {}", key.trim()));
-            }
-            val_text.push(' ');
-            val_text.push_str(strip_comment(lines[i]).trim());
-            i += 1;
-        }
-        let parsed = parse_value(&val_text)?;
+        let parsed = parse_value(val.trim())?;
         let key_trimmed = normalize_toml_key(key.trim())?;
         if doc
             .sections
@@ -1713,6 +2109,144 @@ fn validate_image_digest(
     }
 }
 
+/// Dockerfile 명령 줄에서 heredoc 구분자(`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`)를 찾는다.
+/// 따옴표·이스케이프 안의 `<<` 와 here-string(`<<<`)은 제외한다.
+fn dockerfile_heredoc_markers(line: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
+            if i + 2 < chars.len() && chars[i + 2] == '<' {
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            let mut strip_tabs = false;
+            if j < chars.len() && chars[j] == '-' {
+                strip_tabs = true;
+                j += 1;
+            }
+            let mut delim_quote: Option<char> = None;
+            if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                delim_quote = Some(chars[j]);
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() {
+                let c = chars[j];
+                if let Some(q) = delim_quote {
+                    if c == q {
+                        break;
+                    }
+                } else if c.is_whitespace()
+                    || matches!(c, '<' | '>' | '|' | '&' | ';' | '(' | ')' | '"' | '\'')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if j > start {
+                let delim: String = chars[start..j].iter().collect();
+                if delim_quote.is_some() && j < chars.len() {
+                    j += 1;
+                }
+                out.push((delim, strip_tabs));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Dockerfile 명령 줄의 선행 `--flag[=value]` 옵션을 정규화해 돌려주고, 옵션 뒤 첫 토큰 인덱스를 함께 돌려준다.
+fn dockerfile_leading_options(tokens: &[&str]) -> (Vec<(String, Option<String>)>, usize) {
+    let mut opts = Vec::new();
+    let mut idx = 1usize;
+    while idx < tokens.len() && tokens[idx].starts_with("--") {
+        let norm: String = tokens[idx]
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+            .collect();
+        if let Some((name, val)) = norm.split_once('=') {
+            opts.push((name.to_ascii_lowercase(), Some(val.to_string())));
+            idx += 1;
+        } else {
+            let lower = norm.to_ascii_lowercase();
+            // RUN 계열 플래그만 공백으로 띄운 값을 받는다. ADD `--link` 처럼 불리언 플래그가
+            // 다음 토큰(예: 원격 URL)을 값으로 삼켜 검사를 우회하지 않게 한다.
+            let takes_separate_value = matches!(
+                lower.as_str(),
+                "--mount" | "--network" | "--security" | "--device"
+            );
+            if takes_separate_value && idx + 1 < tokens.len() && !tokens[idx + 1].starts_with('-') {
+                let val_norm: String = tokens[idx + 1]
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                opts.push((lower, Some(val_norm)));
+                idx += 2;
+            } else {
+                opts.push((lower, None));
+                idx += 1;
+            }
+        }
+    }
+    (opts, idx)
+}
+
+/// `--mount` 옵션 값에서 `from=` 필드 값을 뽑는다(따옴표·백스래시 정규화, 키 대소문자 무시).
+fn dockerfile_mount_from_values(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in spec.split(',') {
+        let field = field.trim();
+        let Some((k, v)) = field.split_once('=') else {
+            continue;
+        };
+        let key: String = k
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\' && !c.is_whitespace())
+            .collect();
+        if !key.eq_ignore_ascii_case("from") {
+            continue;
+        }
+        let val: String = v
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+            .collect();
+        let val = val.trim();
+        if !val.is_empty() {
+            out.push(val.to_string());
+        }
+    }
+    out
+}
+
 fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>) {
     let text = match fs::read_to_string(dockerfile_path) {
         Ok(t) => t,
@@ -1726,7 +2260,11 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
     let mut saw_from = false;
     let mut lines: Vec<String> = Vec::new();
     let mut logical = String::new();
-    for raw in text.lines() {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw = raw_lines[idx];
+        idx += 1;
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             if logical.is_empty() {
@@ -1740,7 +2278,38 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
             continue;
         }
         logical.push_str(line);
-        lines.push(std::mem::take(&mut logical));
+        let complete = std::mem::take(&mut logical);
+        // heredoc 본문은 명령이 아니므로 다음 명령으로 파싱하지 않고 통째로 건너뛴다.
+        let mut pending = dockerfile_heredoc_markers(&complete);
+        let mut missing_delim: Option<String> = None;
+        while !pending.is_empty() {
+            let (delim, strip_tabs) = pending.remove(0);
+            let mut found = false;
+            while idx < raw_lines.len() {
+                let body_line = raw_lines[idx].trim_end_matches('\r');
+                idx += 1;
+                let candidate = if strip_tabs {
+                    body_line.trim_start_matches('\t')
+                } else {
+                    body_line
+                };
+                if candidate == delim {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                missing_delim = Some(delim);
+                break;
+            }
+        }
+        if let Some(delim) = missing_delim {
+            errs.push(format!(
+                "{rel}: Dockerfile heredoc 종료자 `{delim}` 이(가) 누락됨 (fail-closed, #1001)"
+            ));
+            return;
+        }
+        lines.push(complete);
     }
     if !logical.trim().is_empty() {
         lines.push(logical);
@@ -1808,6 +2377,52 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                         && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
                     {
                         validate_image_digest(rel, 0, "Dockerfile `COPY --from`", src, errs);
+                    }
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("run") {
+            // BuildKit `RUN --mount=...,from=<image>` 의 외부 이미지 참조도 다이제스트 고정 대상이다.
+            let (opts, _) = dockerfile_leading_options(&tokens);
+            for (name, val) in opts {
+                if name != "--mount" {
+                    continue;
+                }
+                let Some(spec) = val else {
+                    errs.push(format!(
+                        "{rel}: Dockerfile `RUN --mount` 옵션에 값이 없음 (fail-closed, #1001)"
+                    ));
+                    continue;
+                };
+                for from_val in dockerfile_mount_from_values(&spec) {
+                    if from_val.parse::<usize>().is_err()
+                        && (onbuild || !stages.contains(&from_val.to_ascii_lowercase()))
+                    {
+                        validate_image_digest(
+                            rel,
+                            0,
+                            "Dockerfile `RUN --mount from`",
+                            &from_val,
+                            errs,
+                        );
+                    }
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("add") {
+            // 원격 ADD(`http(s)://...`)는 `--checksum=` 고정이 있을 때만 허용한다.
+            let (opts, next_idx) = dockerfile_leading_options(&tokens);
+            let has_checksum = opts.iter().any(|(name, val)| {
+                name == "--checksum" && val.as_deref().is_some_and(|v| !v.trim().is_empty())
+            });
+            if tokens.len() > next_idx + 1 {
+                for tok in &tokens[next_idx..tokens.len() - 1] {
+                    let src: String = tok.chars().filter(|c| *c != '"' && *c != '\'').collect();
+                    let lower = src.to_ascii_lowercase();
+                    if (lower.starts_with("http://") || lower.starts_with("https://"))
+                        && !has_checksum
+                    {
+                        errs.push(format!(
+                            "{rel}: Dockerfile 원격 `ADD` 소스 `{src}` 에 `--checksum=` 고정이 없음 (#1001)"
+                        ));
                     }
                 }
             }
@@ -2063,6 +2678,87 @@ fn flush_service_track(rel: &str, svc: &mut Option<ServiceTrack>, errs: &mut Vec
     }
 }
 
+/// `permissions:` 스칼라가 `write-all` 인지 검사한다.
+/// 따옴표 스칼라는 복원해 비교하고, 블록 스칼라(`>`/`|` 등)는 호출부에서 fail-closed로 거부한다.
+fn check_permissions_write_all(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    val: &str,
+    errs: &mut Vec<String>,
+) {
+    let t = val.trim();
+    if t.is_empty() || is_yaml_block_scalar_header(t) || t.starts_with('{') {
+        return;
+    }
+    if t.starts_with('!') {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions: {t}` YAML 태그는 허용되지 않음 (#1001)"
+        ));
+        return;
+    }
+    match unquote_yaml_scalar(t) {
+        Ok(decoded) => {
+            if decoded.trim().eq_ignore_ascii_case("write-all") {
+                errs.push(format!(
+                    "{rel}:{line_no}: {context} `permissions: write-all` 광역 권한은 금지됨 (#1001)"
+                ));
+            }
+        }
+        Err(e) => errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions:` 스칼라 파싱 실패: {e} (#1001)"
+        )),
+    }
+}
+
+/// 최상위 `on:` 값의 흐름 시퀀스·스칼라·블록 스칼라를 해석해 `pull_request_target` 포함 여부를 검사한다.
+/// 블록 매핑(`on:` 값이 빈 경우)의 키는 호출부에서 별도로 검사한다.
+fn check_on_trigger_value(rel: &str, line_no: usize, val: &str, errs: &mut Vec<String>) {
+    let t = val.trim();
+    if t.is_empty() || is_yaml_block_scalar_header(t) {
+        return;
+    }
+    if t.starts_with('[') {
+        match parse_yaml_flow_sequence(t) {
+            Ok(items) => {
+                for item in items {
+                    if item.to_ascii_lowercase().contains("pull_request_target") {
+                        errs.push(format!(
+                            "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                        ));
+                    }
+                }
+            }
+            Err(e) => errs.push(format!(
+                "{rel}:{line_no}: `on:` 흐름 시퀀스 파싱 실패: {e} (#1001)"
+            )),
+        }
+        return;
+    }
+    if t.starts_with('{') {
+        errs.push(format!(
+            "{rel}:{line_no}: `on:` 흐름 매핑은 허용되지 않음 (명시적 `on:` 블록 매핑 필수, #1001)"
+        ));
+        return;
+    }
+    match unquote_yaml_scalar(t) {
+        Ok(decoded) => {
+            if decoded
+                .trim()
+                .to_ascii_lowercase()
+                .contains("pull_request_target")
+            {
+                errs.push(format!(
+                    "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                ));
+            }
+        }
+        Err(e) => errs.push(format!(
+            "{rel}:{line_no}: `on:` 스칼라 파싱 실패: {e} (#1001)"
+        )),
+    }
+}
+
 fn scan_yaml_file(
     root: &Path,
     path: &Path,
@@ -2082,6 +2778,7 @@ fn scan_yaml_file(
     };
 
     let mut block_scalar_indent: Option<usize> = None;
+    let mut on_block_indent: Option<usize> = None;
     let mut pending_uses_indent: Option<(usize, usize)> = None;
     let mut saw_top_permissions = false;
     let mut in_jobs = false;
@@ -2117,6 +2814,11 @@ fn scan_yaml_file(
         let trimmed = clean.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if let Some(oi) = on_block_indent {
+            if indent <= oi {
+                on_block_indent = None;
+            }
         }
 
         if let Some((u_indent, u_line)) = pending_uses_indent {
@@ -2213,6 +2915,33 @@ fn scan_yaml_file(
             continue;
         }
 
+        // 최상위 `on:` 블록 시퀀스(`on:\n  - pull_request_target`)도 트리거 목록이므로 검사한다.
+        if let Some(oi) = on_block_indent {
+            if indent > oi && is_list_item {
+                let item = candidate.trim();
+                if is_yaml_block_scalar_header(item) {
+                    errs.push(format!(
+                        "{rel}:{line_no}: `on:` 목록 항목 블록 스칼라는 허용되지 않음 (#1001)"
+                    ));
+                    block_scalar_indent = Some(indent);
+                    continue;
+                }
+                match unquote_yaml_scalar(item) {
+                    Ok(decoded) => {
+                        if decoded.to_ascii_lowercase().contains("pull_request_target") {
+                            errs.push(format!(
+                                "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                            ));
+                        }
+                    }
+                    Err(e) => errs.push(format!(
+                        "{rel}:{line_no}: `on:` 목록 항목 파싱 실패: {e} (#1001)"
+                    )),
+                }
+                continue;
+            }
+        }
+
         if indent == 0 {
             in_jobs = false;
             current_job_indent = None;
@@ -2259,11 +2988,11 @@ fn scan_yaml_file(
         if indent == 0 {
             if key == "permissions" {
                 saw_top_permissions = true;
-                let lower_val = val.to_ascii_lowercase();
-                if lower_val == "write-all" {
-                    errs.push(format!(
-                        "{rel}:{line_no}: 최상위 `permissions: write-all` 광역 권한은 금지됨"
-                    ));
+                check_permissions_write_all(&rel, line_no, "최상위", val, errs);
+            } else if key == "on" {
+                check_on_trigger_value(&rel, line_no, val, errs);
+                if val.is_empty() {
+                    on_block_indent = Some(indent);
                 }
             } else if key == "jobs" {
                 in_jobs = true;
@@ -2279,7 +3008,10 @@ fn scan_yaml_file(
         }
 
         if is_yaml_block_scalar_header(val) {
-            if matches!(key, "uses" | "container" | "services" | "image") {
+            if matches!(
+                key,
+                "uses" | "container" | "services" | "image" | "on" | "permissions"
+            ) {
                 errs.push(format!(
                     "{rel}:{line_no}: `{key}: {val}` 블록 스칼라는 허용되지 않음 (#1001)"
                 ));
@@ -2357,6 +3089,9 @@ fn scan_yaml_file(
             if let Some(ji) = current_job_indent {
                 if key_indent > ji {
                     let jpi = *job_prop_indent.get_or_insert(key_indent);
+                    if key_indent == jpi && key == "permissions" {
+                        check_permissions_write_all(&rel, line_no, "작업(job)", val, errs);
+                    }
                     if key_indent == jpi && (key == "container" || key == "services") {
                         if key == "container" {
                             if val.is_empty() {
@@ -2653,7 +3388,8 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                 ));
                 continue;
             }
-            if in_patterns && indent > patterns_indent {
+            // `patterns:` 와 같은 들여쓰기의 들여쓰기 없는 블록 시퀀스(`indent == patterns_indent`)도 유효한 YAML이다.
+            if in_patterns && indent >= patterns_indent {
                 if let (Some(ent), Some((gname, _))) = (entries.last_mut(), cur_group.as_ref()) {
                     match unquote_yaml_scalar(item) {
                         Ok(pat) => {
@@ -3100,7 +3836,7 @@ fn collect_cargo_config_paths(
                 || p.is_dir())
         {
             if dir == root.join("crates") {
-                // crates/ 내 끊긴 심볼릭 링크는 기존 워크스페이스 멤버 섹션이 별도 진단한다.
+                // crates/ 바로 아래 심볼릭 링크(끊긴 것 포함)는 워크스페이스 멤버 검사에서 거부한다.
                 continue;
             }
             errs.push(format!(
@@ -3110,10 +3846,9 @@ fn collect_cargo_config_paths(
             continue;
         }
         if ft.is_dir() {
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                ".git" | "target" | ".lake" | "build" | ".klaw-bin"
-            ) {
+            // `.git`·`target` 만 스킵한다. `build`·`.lake`·`.klaw-bin` 도 Cargo 가 설정을 읽는
+            // 디렉터리이므로 하위 `.cargo/config.toml` 을 빠짐없이 검사한다 (#1001).
+            if matches!(name.to_ascii_lowercase().as_str(), ".git" | "target") {
                 continue;
             }
             collect_cargo_config_paths(&p, root, out, errs);
@@ -3386,13 +4121,19 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 match entry {
                     Ok(e) => {
                         let p = e.path();
-                        // is_dir() 는 stat 실패(끊긴 심볼릭 링크·권한 오류)를 false 로 삼켜
-                        // 조용히 건너뛰므로 metadata 오류를 errs 에 기록한다 (INV-03).
-                        match fs::metadata(&p) {
+                        // symlink_metadata 로 심볼릭 링크 자체를 검사한다. 디렉터리 심볼릭 링크는
+                        // 저장소 밖 유효 패키지를 워크스페이스 멤버로 끌어들일 수 있으므로 전면 거부한다.
+                        // 끊긴 심볼릭 링크도 조용히 건너뛰지 않고 errs 에 기록한다 (INV-03).
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        match fs::symlink_metadata(&p) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                errs.push(format!(
+                                    "crates/ 항목 `{name}` 은 심볼릭 링크이므로 허용되지 않음 (#1001)"
+                                ));
+                            }
                             Ok(meta) if meta.is_dir() => member_dirs.push(p),
                             Ok(_) => {}
                             Err(err) => {
-                                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                                 errs.push(format!(
                                     "crates/ 항목 메타데이터 읽기 실패 ({name}): {err}"
                                 ));
@@ -5073,6 +5814,500 @@ mod tests {
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
         write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_toml_multiline_string_does_not_hide_patch_or_escape() {
+        let tree = valid_tree("toml_ml_1001");
+        let base_root = root_manifest();
+        let base_member = member_manifest(
+            "a",
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n",
+        );
+
+        // 1. 리뷰 재현 1: 루트 Cargo.toml 의 다중행 문자열 안 `# """` 행이 뒤 표제를 삼키지 않는다.
+        for (label, mutated) in [
+            (
+                "root multiline hides [patch.crates-io]",
+                format!(
+                    "{base_root}\nx = \"\"\"\n# \"\"\"\n[patch.crates-io]\nserde = {{ path = \"vendor_serde\" }}\n[profile.dev]\nfoo = \"a\\\"b\"\n"
+                ),
+            ),
+            (
+                "root multiline hides [replace]",
+                format!(
+                    "{base_root}\nx = \"\"\"\n# \"\"\"\n[replace]\n\"serde:1.0.230\" = {{ path = \"vendor_serde\" }}\n[profile.dev]\nfoo = \"a\\\"b\"\n"
+                ),
+            ),
+        ] {
+            write(&tree.root, "Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["루트 Cargo.toml", "소스 오버라이드"]),
+                "{label} must fail closed: {errs:?}"
+            );
+        }
+        write(&tree.root, "Cargo.toml", &base_root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 2. 리뷰 재현 2: 멤버 매니페스트의 다중행 문자열 뒤 [target.'cfg(unix)'.dependencies] 탈출.
+        for (label, mutated, needle) in [
+            (
+                "member multiline hides target dependency escape",
+                format!(
+                    "{base_member}\n[package.metadata.swallow]\nx = \"\"\"\n# \"\"\"\n[target.'cfg(unix)'.dependencies]\nevil = {{ path = \"../../outside\", registry = \"private\" }}\n[package.metadata.foo]\nbar = \"a\\\"b\"\n"
+                ),
+                "registry =",
+            ),
+            (
+                "member literal multiline hides target dependency escape",
+                format!(
+                    "{base_member}\n[package.metadata.swallow]\nx = '''\n# '''\n[target.'cfg(unix)'.dependencies]\nevil = {{ path = \"../../outside\" }}\n"
+                ),
+                "워크스페이스 멤버가 아님",
+            ),
+        ] {
+            write(&tree.root, "crates/a/Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "{label} must fail closed ({needle}): {errs:?}"
+            );
+        }
+
+        // 3. 양성 대조: 다중행 문자열 값 자체는 정상적으로 읽혀 `#` 를 주석으로 오인하지 않는다.
+        let benign_member = format!(
+            "{base_member}\n[package.metadata.swallow]\nbasic = \"\"\"\n# not a comment\nline\"\"\"\nliteral = '''\n# also text\n'''\n"
+        );
+        write(&tree.root, "crates/a/Cargo.toml", &benign_member);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 4. 음성 대조: 닫히지 않은 다중행 문자열은 파싱 실패로 거부된다.
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &format!("{base_root}\nx = \"\"\"\nunterminated\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["루트 Cargo.toml 파싱 실패"]),
+            "unterminated multiline string must fail closed: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_heredoc_body_not_from_stage() {
+        let tree = valid_tree("docker_heredoc_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        // 양성 대조: heredoc 본문의 `FROM scratch AS fake` 는 명령이 아니므로 무시된다.
+        let ok_df = format!(
+            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\n"
+        );
+        write(&tree.root, "Dockerfile", &ok_df);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 리뷰 재현: 본문의 `FROM scratch AS foo` 가 가짜 stage 로 등록되면 `FROM foo` 가 면제된다.
+        for (label, df_body) in [
+            (
+                "RUN cat heredoc hides external FROM foo",
+                format!("{pinned}RUN cat <<EOF\nFROM scratch AS foo\nEOF\nFROM foo\n"),
+            ),
+            (
+                "RUN << heredoc hides external FROM bar",
+                format!("{pinned}RUN <<EOF\nFROM scratch AS bar\nEOF\nFROM bar\n"),
+            ),
+            (
+                "RUN <<- heredoc hides external FROM baz",
+                format!("{pinned}RUN cat <<-EOF\n\tFROM scratch AS baz\n\tEOF\nFROM baz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["Dockerfile `FROM`", "must pin `@sha256:"]),
+                "{label} must fail closed: {errs:?}"
+            );
+        }
+
+        // 종료자 누락은 fail-closed 로 거부한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("{pinned}RUN cat <<EOF\nFROM scratch AS foo\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["heredoc 종료자", "EOF"]),
+            "missing heredoc terminator must fail closed: {errs:?}"
+        );
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_run_mount_from_digest_required() {
+        let tree = valid_tree("docker_mount_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\n");
+
+        // 양성 대조: 다이제스트 고정 이미지·로컬 stage·숫자 인덱스는 통과한다.
+        for (label, df_body) in [
+            (
+                "pinned image mount",
+                format!(
+                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\n"
+                ),
+            ),
+            (
+                "local stage mount",
+                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\n"),
+            ),
+            (
+                "numeric stage mount",
+                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(errs.is_empty(), "mount probe `{label}` must pass: {errs:?}");
+        }
+
+        // 음성 대조: 외부 이미지 from= 은 다이제스트 고정을 요구한다(따옴표·대소문자 정규화 포함).
+        for (label, df_body) in [
+            (
+                "mutable mount from",
+                format!("{pinned}RUN --mount=type=bind,from=nginx:latest,target=/x true\n"),
+            ),
+            (
+                "quoted mount from",
+                format!("{pinned}RUN --mount=\"type=bind,from=nginx:latest,target=/x\" true\n"),
+            ),
+            (
+                "uppercase FROM key with quotes",
+                format!("{pinned}RUN --mount=type=bind,FROM=\"nginx:latest\",target=/x true\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(
+                    &errs,
+                    &["RUN --mount from", "nginx:latest", "must pin `@sha256:"]
+                ),
+                "mount probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_remote_add_requires_checksum() {
+        let tree = valid_tree("docker_add_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        for (label, df_body) in [
+            (
+                "https ADD without checksum",
+                format!("{pinned}ADD https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "http ADD without checksum",
+                format!("{pinned}ADD http://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "https ADD with unrelated option only",
+                format!("{pinned}ADD --chmod=755 https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "https ADD after boolean --link flag",
+                format!("{pinned}ADD --link https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["원격 `ADD`", "--checksum="]),
+                "remote ADD probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 체크섬 고정 원격 ADD 와 로컬 ADD 는 통과한다.
+        for (label, df_body) in [
+            (
+                "https ADD with checksum",
+                format!(
+                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\n"
+                ),
+            ),
+            (
+                "local ADD",
+                format!("{pinned}ADD local.tar.gz /x.tar.gz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(errs.is_empty(), "ADD probe `{label}` must pass: {errs:?}");
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_permissions_and_pr_target_variants_rejected() {
+        let tree = valid_tree("wf_perms_1001");
+        let base_ci = valid_ci_yml();
+        let base_perms = "permissions:\n  contents: read\n";
+
+        // 1. 최상위 permissions scalar·따옴표·블록 스칼라 형태의 write-all 을 모두 차단한다.
+        for (label, replacement, needle) in [
+            (
+                "top permissions plain",
+                "permissions: write-all\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions double-quoted",
+                "permissions: \"write-all\"\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions single-quoted",
+                "permissions: 'write-all'\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions escaped",
+                "permissions: \"write\\u002dall\"\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions folded",
+                "permissions: >-\n  write-all\n".to_string(),
+                "블록 스칼라는 허용되지 않음",
+            ),
+            (
+                "top permissions literal block",
+                "permissions: |-\n  write-all\n".to_string(),
+                "블록 스칼라는 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 2. job-level permissions: write-all(따옴표·블록 스칼라 포함)도 차단한다.
+        for (label, job_perms, needle) in [
+            (
+                "job permissions plain",
+                "    permissions: write-all\n",
+                "write-all",
+            ),
+            (
+                "job permissions double-quoted",
+                "    permissions: \"write-all\"\n",
+                "write-all",
+            ),
+            (
+                "job permissions single-quoted",
+                "    permissions: 'write-all'\n",
+                "write-all",
+            ),
+            (
+                "job permissions folded",
+                "    permissions: >-\n      write-all\n",
+                "블록 스칼라는 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(
+                "    runs-on: ubuntu-latest\n",
+                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                1,
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "job permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 정준 permissions 블록 매핑은 최상위·job-level 모두 통과한다.
+        let ok_job_perm = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &ok_job_perm);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 3. pull_request_target 트리거: 흐름 시퀀스·스칼라·따옴표·블록 스칼라·매핑 키 전부 차단한다.
+        let base_on = "on:\n  push:\n    branches: [develop]\n";
+        for (label, replacement) in [
+            (
+                "flow sequence",
+                "on: [push, pull_request_target]\n".to_string(),
+            ),
+            ("scalar", "on: pull_request_target\n".to_string()),
+            (
+                "double-quoted scalar",
+                "on: \"pull_request_target\"\n".to_string(),
+            ),
+            (
+                "single-quoted scalar",
+                "on: 'pull_request_target'\n".to_string(),
+            ),
+            (
+                "folded block scalar",
+                "on: >-\n  pull_request_target\n".to_string(),
+            ),
+            (
+                "literal block scalar",
+                "on: |-\n  pull_request_target\n".to_string(),
+            ),
+            ("mapping key", "on:\n  pull_request_target:\n".to_string()),
+            (
+                "block sequence item",
+                "on:\n  - push\n  - pull_request_target\n".to_string(),
+            ),
+            (
+                "block scalar sequence item",
+                "on:\n  - >-\n    pull_request_target\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_on, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            let failed_closed = if label.contains("block scalar") {
+                has_err(&errs, &["on:", "블록 스칼라는 허용되지 않음"])
+            } else {
+                has_err(&errs, &["pull_request_target", "트리거"])
+            };
+            assert!(
+                failed_closed,
+                "on trigger probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 안전한 on 스칼라·흐름 시퀀스는 통과한다.
+        for (label, replacement) in [
+            ("safe flow sequence", "on: [push, pull_request]\n"),
+            ("safe scalar", "on: push\n"),
+        ] {
+            let wf = base_ci.replacen(base_on, replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe on probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dependabot_same_indent_patterns_sequence() {
+        let tree = valid_tree("dep_indent_1001");
+        let base_dep = valid_dependabot_yml();
+
+        // 양성 대조: `patterns:` 와 같은 들여쓰기의 들여쓰기 없는 블록 시퀀스도 유효한 YAML 이다.
+        let same_indent = base_dep
+            .replace(
+                "        patterns:\n          - \"sha2\"\n          - \"md-5\"",
+                "        patterns:\n        - \"sha2\"\n        - \"md-5\"",
+            )
+            .replace(
+                "        patterns:\n          - \"github/codeql-action/*\"",
+                "        patterns:\n        - \"github/codeql-action/*\"",
+            );
+        write(&tree.root, ".github/dependabot.yml", &same_indent);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조: 같은 들여쓰기 시퀀스라도 필수 그룹 항목이 빠지면 여전히 거부한다.
+        let missing = same_indent.replace("        - \"md-5\"\n", "");
+        write(&tree.root, ".github/dependabot.yml", &missing);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["rustcrypto-digest", "없음"]),
+            "missing md-5 in same-indent patterns must fail: {errs:?}"
+        );
+
+        // 음성 대조: 같은 들여쓰기 시퀀스의 빈 패턴 항목은 계속 거부한다.
+        let empty = same_indent.replace("        - \"md-5\"\n", "        - \"\"\n");
+        write(&tree.root, ".github/dependabot.yml", &empty);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["빈 `patterns` 항목"]),
+            "empty pattern in same-indent sequence must fail: {errs:?}"
+        );
+
+        write(&tree.root, ".github/dependabot.yml", base_dep);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_cargo_config_in_previously_skipped_dirs_scanned() {
+        let tree = valid_tree("cargo_cfg_skip_1001");
+        for rel in [
+            "build/.cargo/config.toml",
+            ".lake/.cargo/config.toml",
+            ".klaw-bin/.cargo/config.toml",
+            "crates/a/.klaw-bin/.cargo/config.toml",
+        ] {
+            write(
+                &tree.root,
+                rel,
+                "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n",
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["config allowlist"]),
+                "cargo config under previously skipped dir `{rel}` must fail closed: {errs:?}"
+            );
+            let p = tree.root.join(rel);
+            fs::remove_file(&p).unwrap();
+            if let Some(parent) = p.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+
+        // 양성 대조: 해당 디렉터리에 .cargo 설정이 없으면 통과한다.
+        write(&tree.root, "build/README.md", "harmless\n");
+        write(&tree.root, ".klaw-bin/tool.txt", "harmless\n");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(tree.root.join("build"));
+        let _ = fs::remove_dir_all(tree.root.join(".klaw-bin"));
+        let _ = fs::remove_dir_all(tree.root.join(".lake"));
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1001_crates_symlink_member_rejected() {
+        let tree = valid_tree("crates_symlink_1001");
+        let outside = tree.root.join("outside_member");
+        fs::create_dir_all(&outside).unwrap();
+        write(&outside, "Cargo.toml", &member_manifest("klaw-extra", ""));
+        std::os::unix::fs::symlink(&outside, tree.root.join("crates/klaw-extra")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/ 항목", "klaw-extra", "심볼릭 링크"]),
+            "symlink directory under crates/ must be rejected: {errs:?}"
+        );
+        // 음성 대조: 심볼릭 링크를 제거하면 통과한다.
+        fs::remove_file(tree.root.join("crates/klaw-extra")).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 }
