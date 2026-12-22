@@ -1212,27 +1212,147 @@ fn member_dep_sections(doc: &TomlDoc) -> Vec<String> {
     roots.into_iter().collect()
 }
 
+/// 명시 타깃(`[[bin]]`·`[lib]`·인라인 배열·`package.build`)의 path 가 멤버 디렉터리 안인지 검사한다.
+fn check_target_path_inside_member(
+    rel: &str,
+    label: &str,
+    raw: &str,
+    member_dir: &Path,
+    errs: &mut Vec<String>,
+) {
+    if Path::new(raw).is_absolute() || raw.contains('\\') || raw.trim().is_empty() {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 는 멤버 디렉터리 안의 상대 경로만 허용됨 (#1001)"
+        ));
+        return;
+    }
+    let base = normalize_lexical(member_dir);
+    let target = normalize_lexical(&member_dir.join(raw));
+    if !target.starts_with(&base) || target == base {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 가 멤버 디렉터리 밖으로 탈출함 (#1001)"
+        ));
+    }
+}
+
+fn collect_target_paths(val: &TomlVal, out: &mut Vec<String>) {
+    match val {
+        TomlVal::Table(map) => {
+            for (k, v) in map {
+                if k == "path" {
+                    if let TomlVal::Str(p) = v {
+                        out.push(p.clone());
+                    }
+                }
+            }
+        }
+        TomlVal::Array(items) => {
+            for item in items {
+                collect_target_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_version_core(core: &str) -> Option<Vec<u64>> {
+    let core = core.split(['-', '+']).next().unwrap_or("").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in core.split('.') {
+        let seg = seg.trim();
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push(seg.parse::<u64>().ok()?);
+    }
+    if out.len() > 3 {
+        return None;
+    }
+    while out.len() < 3 {
+        out.push(0);
+    }
+    Some(out)
+}
+
+/// 와일드카드(`*`/`x`)뿐 아니라 와일드카드 동등 범위(`>=0`, `>0.0.0`, `<999999`, 상한 없는 `>=1`)도 거부한다.
+/// 허용 형태: 캐럿 의미의 맨 버전/`^`/`~`/`=`(전부 0인 코어 제외), 또는 하한(`>=`/`>`, 전부 0 제외)과
+/// 하한의 다음 파괴 경계를 넘지 않는 상한(`<`/`<=`)을 함께 가진 범위뿐이다. 해석 불가 형태는 fail-closed.
 fn is_wildcard_version_req(ver: &str) -> bool {
     let trimmed = ver.trim();
     if trimmed.is_empty() || trimmed.contains('*') {
         return true;
     }
+    let mut lower: Option<Vec<u64>> = None;
+    let mut upper: Option<Vec<u64>> = None;
+    let mut bounded_single = false;
     for comp in trimmed.split(',') {
         let comp = comp.trim();
         if comp.is_empty() {
             return true;
         }
-        let core = comp.split(['-', '+']).next().unwrap_or("").trim();
-        let core = core.trim_start_matches(['^', '~', '=', '<', '>']).trim();
-        if core.is_empty()
-            || core
-                .split('.')
-                .any(|seg| seg.trim().eq_ignore_ascii_case("x") || seg.trim() == "*")
-        {
+        let (op, core) = if let Some(rest) = comp.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = comp.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = comp.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = comp.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = comp.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = comp.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = comp.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("^", comp)
+        };
+        let Some(v) = parse_version_core(core) else {
+            return true;
+        };
+        if v.iter().all(|n| *n == 0) {
             return true;
         }
+        match op {
+            "^" | "~" | "=" => bounded_single = true,
+            ">=" | ">" => {
+                if lower.is_some() {
+                    return true;
+                }
+                lower = Some(v);
+            }
+            _ => {
+                if upper.is_some() {
+                    return true;
+                }
+                upper = Some(v);
+            }
+        }
     }
-    false
+    if bounded_single {
+        // 캐럿/틸드/정확 고정에 범위 비교자를 섞으면 의미가 넓어질 수 있어 거부한다.
+        return lower.is_some() || upper.is_some();
+    }
+    match (lower, upper) {
+        (Some(lo), Some(hi)) => {
+            if hi <= lo {
+                return true;
+            }
+            // 상한은 하한의 다음 파괴 경계(메이저>0이면 메이저+1, 0.x면 마이너+1, 0.0.x면 패치+1)를 넘을 수 없다.
+            let boundary = if lo[0] > 0 {
+                vec![lo[0] + 1, 0, 0]
+            } else if lo[1] > 0 {
+                vec![0, lo[1] + 1, 0]
+            } else {
+                vec![0, 0, lo[2] + 1]
+            };
+            hi > boundary
+        }
+        _ => true,
+    }
 }
 
 fn check_dep_version_pin(where_label: &str, dep: &str, spec: &DepSpec, errs: &mut Vec<String>) {
@@ -2040,11 +2160,10 @@ fn has_yaml_anchor_token(s: &str) -> bool {
         if ch == '&' || ch == '*' {
             let prev_ok = i == 0
                 || chars[i - 1].is_whitespace()
-                || chars[i - 1] == ':'
-                || chars[i - 1] == '-';
+                || matches!(chars[i - 1], ':' | '-' | '[' | '{' | ',');
             let next_ok = chars
                 .get(i + 1)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
             if prev_ok && next_ok {
                 return true;
             }
@@ -2697,6 +2816,11 @@ fn validate_action_uses_ref(
             ));
             return;
         }
+        if target.join("action.yml").is_file() && target.join("action.yaml").is_file() {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 `{val}` 에 action.yml 과 action.yaml 이 동시에 있음 (정준 파일 하나만 허용, #1001)"
+            ));
+        }
         let manifest = if target.join("action.yml").is_file() {
             target.join("action.yml")
         } else if target.join("action.yaml").is_file() {
@@ -3056,6 +3180,16 @@ fn scan_yaml_file(
         }
     };
 
+    if text.starts_with('\u{feff}')
+        || text.contains('\u{85}')
+        || text.contains('\u{2028}')
+        || text.contains('\u{2029}')
+        || text.replace("\r\n", "").contains('\r')
+    {
+        errs.push(format!(
+            "{rel}: BOM·NEL·단독 CR 등 비정준 줄바꿈/인코딩 표식은 허용되지 않음 (#1001)"
+        ));
+    }
     let mut block_scalar_indent: Option<usize> = None;
     let mut on_block_indent: Option<usize> = None;
     let mut permissions_block: Option<(usize, &'static str)> = None;
@@ -4475,6 +4609,7 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
 
     // 의존성 이름 → (멤버, 유효 피처 선언) 목록.
     let mut member_deps: BTreeMap<String, Vec<(String, DepSpec)>> = BTreeMap::new();
+    let mut used_ws_deps: BTreeSet<String> = BTreeSet::new();
     // git 의존성 url → (선언한 곳, tag, rev).
     type GitRef = (String, String, String, Option<String>, Option<String>);
     let mut git_refs: Vec<GitRef> = Vec::new();
@@ -4540,6 +4675,67 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 "{rel}: 패키지 {name} 에 autobins = false 가 없음 (타깃 자동 발견으로 바이너리가 늘 수 있음)"
             ));
         }
+        for auto_key in ["autoexamples", "autotests", "autobenches"] {
+            if bool_field(&doc, "package", auto_key) == Some(true) {
+                errs.push(format!(
+                    "{rel}: 패키지 {name} 에 {auto_key} = true 가 있음 (타깃 자동 발견 금지, #1001)"
+                ));
+            }
+        }
+        if let Some(build_path) = str_field(&doc, "package", "build") {
+            check_target_path_inside_member(&rel, "package.build", build_path, dir, &mut errs);
+        }
+        for (path_segs, val) in flatten_all_doc_paths(&doc) {
+            let first = path_segs.first().map(String::as_str).unwrap_or("");
+            let inline_under_package = first == "package"
+                && path_segs.len() == 2
+                && matches!(
+                    path_segs[1].as_str(),
+                    "lib" | "bin" | "test" | "example" | "bench"
+                );
+            if inline_under_package {
+                let mut paths = Vec::new();
+                collect_target_paths(&val, &mut paths);
+                for raw in &paths {
+                    check_target_path_inside_member(
+                        &rel,
+                        &format!("{} 인라인 타깃", path_segs[1]),
+                        raw,
+                        dir,
+                        &mut errs,
+                    );
+                }
+            } else if matches!(first, "lib" | "bin" | "test" | "example" | "bench") {
+                if path_segs.len() == 2 && path_segs[1] == "path" {
+                    if let TomlVal::Str(raw) = &val {
+                        check_target_path_inside_member(
+                            &rel,
+                            &format!("[{first}]"),
+                            raw,
+                            dir,
+                            &mut errs,
+                        );
+                    }
+                } else if path_segs.len() == 1 {
+                    let mut paths = Vec::new();
+                    collect_target_paths(&val, &mut paths);
+                    for raw in &paths {
+                        check_target_path_inside_member(
+                            &rel,
+                            &format!("{first} 인라인 타깃"),
+                            raw,
+                            dir,
+                            &mut errs,
+                        );
+                    }
+                }
+            } else if path_segs.len() == 1 && path_segs[0] == "path" {
+                // `[[bin]]`/`[[test]]` 등 배열 표제의 키는 최상위 섹션으로 수집된다.
+                if let TomlVal::Str(raw) = &val {
+                    check_target_path_inside_member(&rel, "배열 타깃", raw, dir, &mut errs);
+                }
+            }
+        }
 
         for dep_sec in member_dep_sections(&doc) {
             let deps = match collect_deps(&doc, &dep_sec) {
@@ -4552,6 +4748,13 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             let sec_where = format!("{rel} [{dep_sec}]");
             for (dep, spec) in deps {
                 check_dep_version_pin(&sec_where, &dep, &spec, &mut errs);
+                if spec.workspace {
+                    used_ws_deps.insert(dep.clone());
+                } else if ws_deps.contains_key(&dep) {
+                    errs.push(format!(
+                        "{rel}: 의존성 {dep} 은 [workspace.dependencies] 핀이 있는데 workspace = true 상속 없이 직접 선언됨 (핀 이탈 금지, #1001)"
+                    ));
+                }
                 if spec.workspace {
                     if spec.default_features_explicit == Some(false) {
                         errs.push(format!(
@@ -4603,6 +4806,21 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                     spec.clone()
                 };
                 let effective_name = effective.package.clone().unwrap_or_else(|| dep.clone());
+                if effective.version.is_some()
+                    && effective.git.is_none()
+                    && effective.path.is_none()
+                    && !lock_pkgs.iter().any(|pkg| {
+                        pkg.name == effective_name
+                            && pkg
+                                .source
+                                .as_deref()
+                                .is_some_and(|src| src.starts_with("registry+"))
+                    })
+                {
+                    errs.push(format!(
+                        "{rel}: 레지스트리 의존성 {effective_name} 이 Cargo.lock 에 없음 (lock 없는 의존성 추가 금지, #1001)"
+                    ));
+                }
                 if let Some(git) = &effective.git {
                     if let Some(branch) = &effective.branch {
                         errs.push(format!(
@@ -4757,6 +4975,18 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
 
     // 8. [workspace.dependencies] 의 버전 와일드카드·소스(path/registry)·git 선언 규칙을 본다.
     for (dep, spec) in &ws_deps {
+        if spec.git.is_some() && !used_ws_deps.contains(dep) {
+            errs.push(format!(
+                "[workspace.dependencies] {dep} 은 git 의존성인데 어느 멤버도 사용하지 않음 (미사용 출처 선언 금지, #1001)"
+            ));
+        }
+        if spec.tag.as_deref().is_some_and(|t| t.trim().is_empty())
+            || spec.rev.as_deref().is_some_and(|r| r.trim().is_empty())
+        {
+            errs.push(format!(
+                "[workspace.dependencies] {dep} 의 tag/rev 가 비어 있음 (#1001)"
+            ));
+        }
         check_dep_version_pin("[workspace.dependencies]", dep, spec, &mut errs);
         validate_dep_source(
             "[workspace.dependencies]",
@@ -4904,6 +5134,8 @@ mod tests {
              [[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\
              source = \"git+{GIT_URL}?tag=v0.1.0#{GIT_SHA}\"\n\n\
              [[package]]\nname = \"serde_json\"\nversion = \"1.0.157\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+             [[package]]\nname = \"regex\"\nversion = \"1.11.0\"\n\
              source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
         )
     }
@@ -6998,5 +7230,143 @@ mod tests {
         fs::remove_file(tree.root.join("crates/klaw-extra")).unwrap();
         fs::remove_dir_all(&outside).unwrap();
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_wildcard_equivalent_version_reqs_rejected() {
+        for bad in [
+            ">=0",
+            ">=0.0.0",
+            ">0.0.0",
+            "<999999",
+            ">=1",
+            ">=1, <999999",
+            "0",
+            "^0",
+        ] {
+            assert!(is_wildcard_version_req(bad), "{bad} must be rejected");
+        }
+        for good in [
+            "1",
+            "0.14",
+            "^1.2",
+            "~1.2.3",
+            "=1.2.3",
+            ">=1, <2",
+            ">=0.14, <0.15",
+        ] {
+            assert!(!is_wildcard_version_req(good), "{good} must pass");
+        }
+        let tree = valid_tree("wildcard_equiv_1155");
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("version = \"1\"", "version = \">=0\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["와일드카드"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_flow_anchor_alias_rejected() {
+        let tree = valid_tree("flow_anchor_1155");
+        write(
+            &tree.root,
+            ".github/workflows/ci.yml",
+            &format!(
+                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["앵커"]), "{errs:?}");
+        // 양성 대조: 정준 워크플로는 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_registry_dep_missing_from_lock_and_pin_deviation() {
+        let tree = valid_tree("lock_missing_1155");
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nitoa = \"1\"\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["itoa", "Cargo.lock 에 없음"]), "{errs:?}");
+
+        // workspace 핀 이탈 직접 선언.
+        let tree = valid_tree("pin_deviation_1155");
+        let deps = "klaw-xml.workspace = true\nserde_json = \"2\"\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["serde_json", "핀 이탈"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_target_path_escape_and_auto_discovery() {
+        let tree = valid_tree("target_escape_1155");
+        let deps =
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps)
+                .replace("path = \"src/main.rs\"", "path = \"../../outside.rs\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["멤버 디렉터리 밖"]), "{errs:?}");
+
+        let tree = valid_tree("autoexamples_1155");
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps).replace(
+                "autobins = false\n",
+                "autobins = false\nautoexamples = true\nbuild = \"../../evil-build.rs\"\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["autoexamples = true"]), "{errs:?}");
+        assert!(has_err(&errs, &["package.build"]), "{errs:?}");
+
+        // 인라인 타깃 배열의 멤버 밖 path.
+        let tree = valid_tree("inline_target_1155");
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps).replace(
+                "[[bin]]\nname = \"a\"\npath = \"src/main.rs\"\n",
+                "test = [{ name = \"t\", path = \"../outside.rs\" }]\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["인라인 타깃"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_unused_workspace_git_dep_rejected() {
+        let tree = valid_tree("unused_ws_git_1155");
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace(
+                "[profile.release]",
+                "unused-git = { git = \"https://example.invalid/repo\", tag = \"\" }\n\n[profile.release]",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["unused-git", "사용하지 않음"]), "{errs:?}");
+        assert!(has_err(&errs, &["unused-git", "비어 있음"]), "{errs:?}");
     }
 }
