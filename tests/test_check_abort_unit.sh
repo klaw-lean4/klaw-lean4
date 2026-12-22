@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 단위 시험: scripts/check.sh 에 인라인된 abort_pending_checks / cleanup_check 안전망 검증.
-# 정본 klaw-infra ops/check_runner.sh (klaw-infra#50 @ fd3d98f1) 의 호출자 계약
+# 정본 klaw-infra ops/check_runner.sh (klaw-infra#50 @ 8e7e6d5b) 의 호출자 계약
 # (record_failure + 상태 변수)과 동기화된 동작을 양성·음성 대조로 확인한다.
 # - 양성 1: 빈 pending 상태에서 set -u 멱등 통과, tmp_log 삭제, 인라인 함수 전부 정의
 # - 양성 2 (INV-07/INV-10): set -euo pipefail 호출자 EXIT 경로(cleanup_check)에서

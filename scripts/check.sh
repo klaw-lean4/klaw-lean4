@@ -10,7 +10,7 @@ cd "$ROOT"
 # (klaw-infra#31 결정). 이 저장소에는 사본을 두지 않으며, 아래 코드는
 # check.sh 실행 경로상 필수한 최소 부분집합만 정본에서 인라인한 것이다.
 # 동기화 기준 정본: klaw-lean4/klaw-infra#50 head
-#   fd3d98f1e192a3c8d6764927021ff62a6e0b5445 의 ops/check_runner.sh
+#   8e7e6d5be27098924cee0be2b8d8c03d37da8908 의 ops/check_runner.sh
 # 인라인 함수 6개: _check_group_has_live, _check_group_live_pids,
 #   _check_wait_group_gone, _check_kill_job, _check_terminate_group,
 #   abort_pending_checks.
