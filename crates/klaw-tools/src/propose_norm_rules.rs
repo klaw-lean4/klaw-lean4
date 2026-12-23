@@ -796,6 +796,8 @@ fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
             }
             let is_header_line = std::mem::take(&mut header_pending);
             let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(ln) else {
+                // collect_failures·collect_vocab 과 대칭으로 비JSON·비객체 손상 행도 거부한다 (INV-05, #1167 R2 validNB-1).
+                malformed += 1;
                 continue;
             };
             if v.get("_meta") == Some(&Value::Bool(true)) {
@@ -2398,6 +2400,83 @@ mod tests {
             code2, 0,
             "비첫줄 메타 행이 없는 같은 입력은 gate 가 성공해야 한다"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// gate 경로의 collect_ok_sentences 도 외부 주입/선행 failures 캐시 적중 시 비JSON·비객체 손상 행을 침묵 수용하지 않는다 (INV-05, #1167 R2 validNB-1).
+    #[test]
+    fn inv05_run_gate_rejects_non_object_or_corrupt_sem_line_even_with_cached_failures() {
+        let root = tmp("gate_corrupt_cached_1167");
+        for (tag, bad_line) in [
+            ("non_json", "CORRUPT_NON_JSON_LINE\n"),
+            ("non_object", "[\"not\",\"an\",\"object\"]\n"),
+        ] {
+            let sub = root.join(tag);
+            let build = write_build(
+                &sub,
+                &[(
+                    "0001.jsonl",
+                    &format!(
+                        "{{\"_meta\":true,\"version\":\"v1\"}}\n{{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}}\n{bad_line}"
+                    ),
+                )],
+            );
+            let work = sub.join("work");
+            fs::create_dir_all(&work).unwrap();
+            let rules = sub.join("norm_rules.json");
+            fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+            fs::write(
+                work.join("proposals.jsonl"),
+                "{\"find\":\"좋은\",\"to\":\"좋 은\",\"by\":\"rule\"}\n",
+            )
+            .unwrap();
+            let files = sem_files(&build).unwrap();
+            cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+            let code = run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--rules".into(),
+                rules.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(
+                code, 1,
+                "{tag}: failures 캐시가 적중해도 비객체·비JSON 손상 sem 행은 gate 가 종료 1 로 거부해야 한다"
+            );
+        }
+
+        // 양성 대조: 손상 행이 없으면 같은 캐시 적중 조건에서 gate 가 정상 통과한다.
+        let ok_sub = root.join("clean");
+        let build = write_build(
+            &ok_sub,
+            &[(
+                "0001.jsonl",
+                "{\"_meta\":true,\"version\":\"v1\"}\n{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n",
+            )],
+        );
+        let work = ok_sub.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = ok_sub.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"좋은\",\"to\":\"좋 은\",\"by\":\"rule\"}\n",
+        )
+        .unwrap();
+        let files = sem_files(&build).unwrap();
+        cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+        let code_ok = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code_ok, 0, "손상 행이 없는 양성 대조는 gate 가 성공해야 한다");
         let _ = fs::remove_dir_all(&root);
     }
 }
