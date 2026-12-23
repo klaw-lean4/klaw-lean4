@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 단위 시험: scripts/check.sh 에 인라인된 abort_pending_checks / cleanup_check 안전망 검증.
-# 정본 klaw-infra ops/check_runner.sh (klaw-infra#50 @ 8e7e6d5b) 의 호출자 계약
+# 정본 klaw-infra ops/check_runner.sh (klaw-infra develop @ 2fb011bd, klaw-infra#50 @ b0bd5e85) 의 호출자 계약
 # (record_failure + 상태 변수)과 동기화된 동작을 양성·음성 대조로 확인한다.
 # - 양성 1: 빈 pending 상태에서 set -u 멱등 통과, tmp_log 삭제, 인라인 함수 전부 정의
 # - 양성 2 (INV-07/INV-10): set -euo pipefail 호출자 EXIT 경로(cleanup_check)에서
@@ -491,5 +491,118 @@ for f in "$log5c" "$st5c" "$to5c"; do
     exit 1
   fi
 done
+
+# 6. 정본 7개 블록(상태 초기화 + 인라인 6함수) 바이트 일치 및 드리프트 감지 대조(INV-03/INV-10, #1161 validNB-1)
+verify_canonical_7blocks() {
+  local target_check_sh="$1"
+  local ext_runner="${2:-}"
+  python3 - "$target_check_sh" "$ext_runner" <<'PY'
+import hashlib, pathlib, re, sys
+
+check_path = pathlib.Path(sys.argv[1])
+ext_path_raw = sys.argv[2]
+txt = check_path.read_text(encoding="utf-8")
+
+EXPECTED_INFRA_REV = "2fb011bdaef98a0e04354af7eeca860ba8d28a85"
+EXPECTED_COMBINED = "d19e6ce02df4ef20a733ec8ca3847cb1903ddbf759064fb1e955c26958badc30"
+EXPECTED_BLOCKS = [
+    ("__init__", "0afd65aa1e9c1e909ca678742b52b1ed02b631cb1bc61a93b01c25115c40f5f8"),
+    ("_check_group_has_live", "4f6eade912dfadb57e7d50e6beea09795c4dd8828e5dff117659435d2e46e85b"),
+    ("_check_group_live_pids", "fc1e408d9edf2facdd49e66435ab9cdf591391ad59ed4321872793c561c339e6"),
+    ("_check_wait_group_gone", "a4b3b6c1ce8a066c17349e5c9e18a4a12bc53185018feb3867b15eab68426d50"),
+    ("_check_kill_job", "bf687d97c9b6cd3f935a19ae9718ee5fdb3de75d3d2eb9194e0255c84bd97ad2"),
+    ("_check_terminate_group", "ec4358d725b3d795f553e0df93f4358a2cedf2876c54076c4575153658c5d2a0"),
+    ("abort_pending_checks", "a5f19fad85210504cf08f587e3f19daf4c0592e222693be43bb125e5e38e6b0a"),
+]
+
+rev_m = re.search(r"^# CANONICAL_INFRA_REV:\s*([0-9a-f]{40})$", txt, re.M)
+sha_m = re.search(r"^# CANONICAL_7BLOCKS_SHA256:\s*([0-9a-f]{64})$", txt, re.M)
+if not rev_m or rev_m.group(1) != EXPECTED_INFRA_REV:
+    print(f"FAIL: CANONICAL_INFRA_REV mismatch or missing (want {EXPECTED_INFRA_REV})", file=sys.stderr)
+    sys.exit(1)
+if not sha_m or sha_m.group(1) != EXPECTED_COMBINED:
+    print(f"FAIL: CANONICAL_7BLOCKS_SHA256 header mismatch or missing (want {EXPECTED_COMBINED})", file=sys.stderr)
+    sys.exit(1)
+
+sub_m = re.search(r"^# BEGIN inlined subset\n(.*?)^# END inlined subset\n", txt, re.M | re.S)
+if not sub_m:
+    print("FAIL: BEGIN/END inlined subset markers missing", file=sys.stderr)
+    sys.exit(1)
+subset = sub_m.group(1)
+
+def extract_block(src: str, name: str) -> str:
+    if name == "__init__":
+        m = re.search(r'(if \[ -z "\$\{_check_runner_loaded:-\}" \]; then\n.*?\nfi\n)', src, re.S)
+    else:
+        m = re.search(rf'(^{re.escape(name)}\(\) \{{\n.*?^\}}\n)', src, re.M | re.S)
+    if not m:
+        print(f"FAIL: canonical block missing: {name}", file=sys.stderr)
+        sys.exit(1)
+    return m.group(1)
+
+ext_txt = None
+if ext_path_raw:
+    ep = pathlib.Path(ext_path_raw)
+    if not ep.is_file():
+        print(f"FAIL: KLAW_INFRA_CHECK_RUNNER not found: {ext_path_raw}", file=sys.stderr)
+        sys.exit(1)
+    ext_txt = ep.read_text(encoding="utf-8")
+
+concat = []
+for name, want_sha in EXPECTED_BLOCKS:
+    blk = extract_block(subset, name)
+    got_sha = hashlib.sha256(blk.encode("utf-8")).hexdigest()
+    if got_sha != want_sha:
+        print(f"FAIL: block {name} drifted from canonical SHA-256 (got {got_sha}, want {want_sha})", file=sys.stderr)
+        sys.exit(1)
+    if ext_txt is not None:
+        ext_blk = extract_block(ext_txt, name)
+        if blk != ext_blk:
+            print(f"FAIL: block {name} differs byte-for-byte from external check_runner.sh", file=sys.stderr)
+            sys.exit(1)
+    concat.append(f"=== {name} ===\n{blk}")
+
+combined = hashlib.sha256("".join(concat).encode("utf-8")).hexdigest()
+if combined != EXPECTED_COMBINED:
+    print(f"FAIL: combined 7-block SHA-256 mismatch (got {combined}, want {EXPECTED_COMBINED})", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# 6a. 양성: 현재 scripts/check.sh 의 7개 블록이 병합된 정본(2fb011bd) 해시( 및 지정 시 외부 정본 파일)와 100% 바이트 일치
+verify_canonical_7blocks "$ROOT/scripts/check.sh" "${KLAW_INFRA_CHECK_RUNNER:-}"
+
+# 6b. 음성 1: scripts/check.sh 인라인 7개 블록 중 1바이트라도 변이되면 즉시 실패(exit 1)해야 한다
+mut_check_sh="$TMP_DIR/check_mutated_block.sh"
+sed 's/tries=${3:-20}/tries=${3:-21}/' "$ROOT/scripts/check.sh" > "$mut_check_sh"
+set +e
+verify_canonical_7blocks "$mut_check_sh" "" 2>"$TMP_DIR/sec6b.err"
+rc6b=$?
+set -e
+if [ "$rc6b" -eq 0 ]; then
+  echo "FAIL: 6b 인라인 블록 1바이트 변이가 정본 바이트 일치 검사를 통과함" >&2
+  exit 1
+fi
+
+# 6c. 음성 2 & 양성 2: 외부 정본 파일(ops/check_runner.sh 모사본)의 비인라인 함수(wait_checks)만 이동한 경우는 통과(rc=0),
+#     7개 대상 블록 중 하나가 이동하면 즉시 실패(rc!=0)해야 한다.
+fake_runner_ok="$TMP_DIR/fake_check_runner_ok.sh"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf '%s\n' 'wait_checks() { _check_runner_waiting=1; return 0; }'
+  cat "$SNIPPET"
+} > "$fake_runner_ok"
+verify_canonical_7blocks "$ROOT/scripts/check.sh" "$fake_runner_ok"
+
+fake_runner_drift="$TMP_DIR/fake_check_runner_drift.sh"
+sed 's/pending_count=0/pending_count=0 # drift/' "$fake_runner_ok" > "$fake_runner_drift"
+set +e
+verify_canonical_7blocks "$ROOT/scripts/check.sh" "$fake_runner_drift" 2>"$TMP_DIR/sec6c.err"
+rc6c=$?
+set -e
+if [ "$rc6c" -eq 0 ]; then
+  echo "FAIL: 6c 외부 정본 7개 블록 이동(드리프트)이 감지되지 않음" >&2
+  exit 1
+fi
 
 echo "test_check_abort_unit: ALL OK"

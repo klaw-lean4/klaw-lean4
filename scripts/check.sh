@@ -9,8 +9,10 @@ cd "$ROOT"
 # check_runner.sh 정본은 klaw-infra 저장소의 ops/check_runner.sh 다
 # (klaw-infra#31 결정). 이 저장소에는 사본을 두지 않으며, 아래 코드는
 # check.sh 실행 경로상 필수한 최소 부분집합만 정본에서 인라인한 것이다.
-# 동기화 기준 정본: klaw-lean4/klaw-infra#50 head
-#   8e7e6d5be27098924cee0be2b8d8c03d37da8908 의 ops/check_runner.sh
+# 동기화 기준 정본: klaw-lean4/klaw-infra develop
+#   2fb011bdaef98a0e04354af7eeca860ba8d28a85 (klaw-infra#50 병합 head b0bd5e8554836c7b5f8019e99536af03b35fed4c) 의 ops/check_runner.sh
+# CANONICAL_INFRA_REV: 2fb011bdaef98a0e04354af7eeca860ba8d28a85
+# CANONICAL_7BLOCKS_SHA256: d19e6ce02df4ef20a733ec8ca3847cb1903ddbf759064fb1e955c26958badc30
 # 인라인 함수 6개: _check_group_has_live, _check_group_live_pids,
 #   _check_wait_group_gone, _check_kill_job, _check_terminate_group,
 #   abort_pending_checks.
