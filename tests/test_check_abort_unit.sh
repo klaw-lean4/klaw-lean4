@@ -623,26 +623,75 @@ fi
 # 5f. _check_kill_job 양성 대조(INV-03/INV-10): 리더가 이미 종료했어도 같은 프로세스 그룹의 생존
 #     후손에게 신호가 가야 한다(그룹 신호 폴백 제거 회귀를 동작으로 잡는다).
 leader5f_f="$TMP_DIR/job5f.pgid"
+ready5f_f="$TMP_DIR/job5f.ready"
 set +e
 (
   set -euo pipefail
   # shellcheck disable=SC1090
   source "$SNIPPET"
+  export READY5F_F="$ready5f_f"
   set -m
   (
-    bash -c 'sleep 30' >/dev/null 2>&1 &
-    sleep 0.3
-  ) >/dev/null 2>&1 &
+    bash -c 'printf %s "$$" > "$READY5F_F"; exec sleep 30' </dev/null >/dev/null 2>&1 &
+    # 고정 sleep 대신 후손이 실제로 떴다는 준비 파일을 기다린 뒤 리더가 종료한다.
+    for _ in $(seq 1 100); do
+      [ -e "$READY5F_F" ] && break
+      sleep 0.1
+    done
+    [ -e "$READY5F_F" ]
+  ) </dev/null >/dev/null 2>&1 &
   leader=$!
   set +m
   printf '%s\n' "$leader" > "$leader5f_f"
-  sleep 0.5
-  if ! _check_group_has_live "$leader" 0; then
+  # 고정 sleep 대신 리더 종료(소멸/좀비)와 후손 생존(같은 그룹, 좀비 아님)을
+  # 함께 폴링해 시험 성립 조건을 결정론적으로 확인한다. 여기서
+  # _check_group_has_live 를 쓰면 안 된다: set -e 아래에서 /proc 스캔 중
+  # 사라지는 프로세스의 stat 읽기 실패가 서브셸을 종료시키는 플레이크가 된다.
+  setup_ok=0
+  desc=""
+  for _ in $(seq 1 100); do
+    if [ -z "$desc" ] && [ -s "$READY5F_F" ]; then
+      desc="$(cat "$READY5F_F" 2>/dev/null || :)"
+    fi
+    leader_state=""
+    leader_pgrp=""
+    if [ -r "/proc/$leader/stat" ]; then
+      leader_stat="$(cat "/proc/$leader/stat" 2>/dev/null || :)"
+      leader_rest="${leader_stat##*) }"
+      leader_state="${leader_rest%% *}"
+      leader_rest="${leader_rest#* }"
+      leader_rest="${leader_rest#* }"
+      leader_pgrp="${leader_rest%% *}"
+    fi
+    desc_state=""
+    desc_pgrp=""
+    if [ -n "$desc" ] && [ -r "/proc/$desc/stat" ]; then
+      desc_stat="$(cat "/proc/$desc/stat" 2>/dev/null || :)"
+      desc_rest="${desc_stat##*) }"
+      desc_state="${desc_rest%% *}"
+      desc_rest="${desc_rest#* }"
+      desc_rest="${desc_rest#* }"
+      desc_pgrp="${desc_rest%% *}"
+    fi
+    leader_gone=0
+    case "$leader_state" in
+      "") leader_gone=1 ;;
+      Z|X) [ "$leader_pgrp" = "$leader" ] && leader_gone=1 ;;
+    esac
+    if [ "$leader_gone" -eq 1 ] && [ "$desc_pgrp" = "$leader" ]; then
+      case "$desc_state" in
+        ""|Z|X) ;;
+        *) setup_ok=1; break ;;
+      esac
+    fi
+    sleep 0.1
+  done
+  if [ "$setup_ok" -ne 1 ]; then
     exit 3
   fi
   set +e
   _check_kill_job "$leader" TERM
-  _check_wait_group_gone "$leader" 0 20
+  _check_wait_group_gone "$leader" 0 50
   rc=$?
   set -e
   exit "$rc"
@@ -656,6 +705,8 @@ if [ "$rc5f" -eq 3 ]; then
   exit 1
 fi
 if [ "$rc5f" -ne 0 ]; then
+  echo "5f 잔존 그룹 구성원(pgid=$leader5f):" >&2
+  ps -eo pid,ppid,pgid,stat,comm 2>/dev/null | awk -v g="$leader5f" '$3 == g' >&2 || :
   kill -KILL -- "-$leader5f" 2>/dev/null || :
   echo "FAIL: 5f 리더 종료 후 _check_kill_job 이 같은 그룹 후손을 회수하지 못함 (got $rc5f): $(cat "$TMP_DIR/sec5f.err")" >&2
   exit 1
