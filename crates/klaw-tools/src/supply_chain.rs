@@ -17,6 +17,15 @@
 //!    `unknown-registry/git = "deny"`·`required-git-spec = "tag"`·`unused-* = "deny"` 와
 //!    `ignore` 항목별 유효 `expiry`(미경과)·직접 의존 `allow`·`reason`, 그리고
 //!    `allow-registry`/`allow-git` ↔ `Cargo.lock` 1:1 출처 정합을 만족한다 (#1108).
+//! 8. 루트·멤버 `Cargo.toml` 의 `[patch.*]`·`[replace]` 소스 오버라이드 표/키(따옴표·유니코드 이스케이프
+//!    세그먼트, 점 표기, 인라인 표 포함)와 의존성 `registry`·`registry-index`·비멤버 `path` 를 차단한다 (#1001).
+//! 9. `.cargo/config(.toml)` 은 저장소 전역에서 `[net]` 섹션 allowlist(`offline`, `git-fetch-with-cli`,
+//!    `retry`, `git-low-speed-limit`)만 허용하고 `[source.*]` 소스 대체·`[build]` `rustflags`/`rustc-wrapper`·
+//!    심볼릭 링크·대소문자 변형·하위/레거시 `rust-toolchain(.toml)` 오버라이드를 차단한다 (#1001).
+//! 10. `.github/dependabot.yml` 은 주석 제거 블록 파서와 키 allowlist(중복 키·`auto-merge`·빈 `patterns` 금지,
+//!     `cargo`·`github-actions`·`docker` 각 1항목 `directory: "/"`·`target-branch: "develop"`·`weekly`·그룹 고정)를 강제한다 (#1001).
+//! 11. `.github/workflows/*.{yml,yaml}`(및 로컬 액션/재사용 워크플로·루트 `Dockerfile`)의 모든 `uses:` 40자 소문자 SHA 고정과
+//!     `container`·`services.<svc>.image`·`docker://`·`Dockerfile FROM` 의 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다 (#1001).
 
 use chrono::NaiveDate;
 use serde_json::Value;
@@ -48,13 +57,17 @@ struct TomlDoc {
 struct DepSpec {
     workspace: bool,
     default_features: bool,
+    default_features_explicit: Option<bool>,
     features: BTreeSet<String>,
+    package: Option<String>,
     version: Option<String>,
     path: Option<String>,
     git: Option<String>,
     tag: Option<String>,
     rev: Option<String>,
     branch: Option<String>,
+    registry: Option<String>,
+    registry_index: Option<String>,
 }
 
 impl Default for DepSpec {
@@ -62,13 +75,17 @@ impl Default for DepSpec {
         DepSpec {
             workspace: false,
             default_features: true,
+            default_features_explicit: None,
             features: BTreeSet::new(),
+            package: None,
             version: None,
             path: None,
             git: None,
             tag: None,
             rev: None,
             branch: None,
+            registry: None,
+            registry_index: None,
         }
     }
 }
@@ -76,6 +93,7 @@ impl Default for DepSpec {
 #[derive(Debug, Clone)]
 struct LockPkg {
     name: String,
+    version: Option<String>,
     source: Option<String>,
 }
 
@@ -191,6 +209,42 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     parts
 }
 
+fn decode_toml_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<char, String> {
+    let Some(esc) = chars.next() else {
+        return Err("문자열 이스케이프가 끝나지 않음".to_string());
+    };
+    match esc {
+        'b' => Ok('\u{8}'),
+        't' => Ok('\t'),
+        'n' => Ok('\n'),
+        'f' => Ok('\u{c}'),
+        'r' => Ok('\r'),
+        'e' => Ok('\u{1b}'),
+        '"' => Ok('"'),
+        '\\' => Ok('\\'),
+        kind @ ('x' | 'u' | 'U') => {
+            let digits = match kind {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let hex: String = chars.by_ref().take(digits).collect();
+            if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}"
+                ));
+            }
+            let code = u32::from_str_radix(&hex, 16)
+                .map_err(|_| format!("유효하지 않은 TOML 유니코드 이스케이프: \\{kind}{hex}"))?;
+            char::from_u32(code)
+                .ok_or_else(|| format!("유효하지 않은 TOML 유니코드 스칼라: \\{kind}{hex}"))
+        }
+        other => Err(format!("지원하지 않는 TOML 문자열 이스케이프: \\{other}")),
+    }
+}
+
 fn parse_string(s: &str) -> Result<String, String> {
     let t = s.trim();
     // 작은따옴표 리터럴 문자열은 이스케이프가 없다.
@@ -204,20 +258,10 @@ fn parse_string(s: &str) -> Result<String, String> {
         return Err(format!("문자열이 따옴표로 닫히지 않음: {t}"));
     };
     let mut out = String::new();
-    let mut chars = inner.chars();
+    let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => return Err("문자열 이스케이프가 끝나지 않음".to_string()),
-            }
+            out.push(decode_toml_escape(&mut chars)?);
         } else {
             out.push(ch);
         }
@@ -225,8 +269,489 @@ fn parse_string(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// TOML 다중행 문자열(`"""..."""` / `'''...'''`)을 해석한다.
+fn parse_multiline_string(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("\"\"\"") {
+        let Some(inner) = rest.strip_suffix("\"\"\"") else {
+            return Err(format!("다중행 문자열이 닫히지 않음: {t}"));
+        };
+        // 여는 구분자 바로 뒤의 개행은 TOML 이 잘라낸다.
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.peek() {
+                    Some('\n') | Some('\r') => {
+                        // 라인 끝 백슬래시: 개행과 이어지는 공백·개행을 모두 제거한다.
+                        while let Some(&c) = chars.peek() {
+                            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    _ => out.push(decode_toml_escape(&mut chars)?),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = t.strip_prefix("'''") {
+        let Some(inner) = rest.strip_suffix("'''") else {
+            return Err(format!("다중행 리터럴 문자열이 닫히지 않음: {t}"));
+        };
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        return Ok(inner.to_string());
+    }
+    Err(format!("다중행 문자열이 아님: {t}"))
+}
+
+/// TOML 문서를 논리 문장(표제 또는 `key = value`) 단위로 나눈다.
+///
+/// `"""`/`'''` 다중행 문자열과 이스케이프·단일행 문자열을 추적해 문자열 안의 `#`·개행·
+/// 표제 모양 텍스트를 주석·구문으로 오인하지 않는다. 문자열 밖의 `#` 주석은 제거하고,
+/// 배열·인라인 표(`[...]`/`{...}`)가 계속되는 동안의 개행은 공백으로 접는다.
+fn split_toml_statements(text: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Normal,
+        Basic,
+        Literal,
+        BasicMulti,
+        LiteralMulti,
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut statements: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth: i32 = 0;
+    let mut mode = Mode::Normal;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match mode {
+            Mode::Normal => match ch {
+                '#' => {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    if i + 2 < chars.len() && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                        cur.push_str("\"\"\"");
+                        mode = Mode::BasicMulti;
+                        i += 3;
+                    } else {
+                        cur.push('"');
+                        mode = Mode::Basic;
+                        i += 1;
+                    }
+                }
+                '\'' => {
+                    if i + 2 < chars.len() && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                        cur.push_str("'''");
+                        mode = Mode::LiteralMulti;
+                        i += 3;
+                    } else {
+                        cur.push('\'');
+                        mode = Mode::Literal;
+                        i += 1;
+                    }
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                    i += 1;
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(format!("TOML 괄호 짝이 맞지 않음: `{}`", cur.trim()));
+                    }
+                    cur.push(ch);
+                    i += 1;
+                }
+                '\n' => {
+                    if depth == 0 {
+                        let stmt = cur.trim();
+                        if !stmt.is_empty() {
+                            statements.push(stmt.to_string());
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push(' ');
+                    }
+                    i += 1;
+                }
+                '\r' => {
+                    i += 1;
+                }
+                _ => {
+                    cur.push(ch);
+                    i += 1;
+                }
+            },
+            Mode::Basic => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\\' {
+                    if i >= chars.len() {
+                        return Err(format!(
+                            "TOML 문자열 이스케이프가 끝나지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    if chars[i] == '\n' || chars[i] == '\r' {
+                        return Err(format!(
+                            "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                } else if ch == '"' {
+                    mode = Mode::Normal;
+                } else if ch == '\n' {
+                    return Err(format!(
+                        "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                        cur.trim()
+                    ));
+                }
+            }
+            Mode::Literal => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\'' {
+                    mode = Mode::Normal;
+                } else if ch == '\n' {
+                    return Err(format!(
+                        "단일행 TOML 리터럴 문자열이 닫히지 않음: `{}`",
+                        cur.trim()
+                    ));
+                }
+            }
+            Mode::BasicMulti => {
+                if ch == '\\' {
+                    cur.push(ch);
+                    i += 1;
+                    if i >= chars.len() {
+                        return Err(format!(
+                            "TOML 다중행 문자열 이스케이프가 끝나지 않음: `{}`",
+                            cur.trim()
+                        ));
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '"' {
+                        n += 1;
+                    }
+                    if n >= 3 {
+                        if n > 5 {
+                            return Err(format!(
+                                "TOML 다중행 문자열 닫는 따옴표가 과다함: `{}`",
+                                cur.trim()
+                            ));
+                        }
+                        for _ in 0..n {
+                            cur.push('"');
+                        }
+                        i += n;
+                        mode = Mode::Normal;
+                    } else {
+                        for _ in 0..n {
+                            cur.push('"');
+                        }
+                        i += n;
+                    }
+                    continue;
+                }
+                cur.push(ch);
+                i += 1;
+            }
+            Mode::LiteralMulti => {
+                if ch == '\'' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '\'' {
+                        n += 1;
+                    }
+                    if n >= 3 {
+                        if n > 5 {
+                            return Err(format!(
+                                "TOML 다중행 리터럴 문자열 닫는 따옴표가 과다함: `{}`",
+                                cur.trim()
+                            ));
+                        }
+                        for _ in 0..n {
+                            cur.push('\'');
+                        }
+                        i += n;
+                        mode = Mode::Normal;
+                    } else {
+                        for _ in 0..n {
+                            cur.push('\'');
+                        }
+                        i += n;
+                    }
+                    continue;
+                }
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    match mode {
+        Mode::Normal => {}
+        Mode::Basic | Mode::Literal => {
+            return Err(format!(
+                "단일행 TOML 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+        Mode::BasicMulti => {
+            return Err(format!(
+                "TOML 다중행 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+        Mode::LiteralMulti => {
+            return Err(format!(
+                "TOML 다중행 리터럴 문자열이 닫히지 않음: `{}`",
+                cur.trim()
+            ));
+        }
+    }
+    if depth != 0 {
+        return Err(format!("TOML 값이 닫히지 않음: `{}`", cur.trim()));
+    }
+    let stmt = cur.trim();
+    if !stmt.is_empty() {
+        statements.push(stmt.to_string());
+    }
+    Ok(statements)
+}
+
+/// TOML 배열·인라인 표 안을 최상위 구분자로 자른다(다중행 문자열 포함).
+fn split_toml_top_level(s: &str, sep: char) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Q {
+        None,
+        Basic,
+        Literal,
+        BasicMulti,
+        LiteralMulti,
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut q = Q::None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match q {
+            Q::None => {
+                if ch == '"' {
+                    if i + 2 < chars.len() && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                        cur.push_str("\"\"\"");
+                        q = Q::BasicMulti;
+                        i += 3;
+                    } else {
+                        cur.push(ch);
+                        q = Q::Basic;
+                        i += 1;
+                    }
+                } else if ch == '\'' {
+                    if i + 2 < chars.len() && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                        cur.push_str("'''");
+                        q = Q::LiteralMulti;
+                        i += 3;
+                    } else {
+                        cur.push(ch);
+                        q = Q::Literal;
+                        i += 1;
+                    }
+                } else if ch == '[' || ch == '{' {
+                    depth += 1;
+                    cur.push(ch);
+                    i += 1;
+                } else if ch == ']' || ch == '}' {
+                    depth -= 1;
+                    cur.push(ch);
+                    i += 1;
+                } else if ch == sep && depth == 0 {
+                    parts.push(cur.trim().to_string());
+                    cur.clear();
+                    i += 1;
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+            Q::Basic => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\\' && i < chars.len() {
+                    cur.push(chars[i]);
+                    i += 1;
+                } else if ch == '"' {
+                    q = Q::None;
+                }
+            }
+            Q::Literal => {
+                cur.push(ch);
+                i += 1;
+                if ch == '\'' {
+                    q = Q::None;
+                }
+            }
+            Q::BasicMulti => {
+                if ch == '\\' {
+                    cur.push(ch);
+                    i += 1;
+                    if i < chars.len() {
+                        cur.push(chars[i]);
+                        i += 1;
+                    }
+                } else if ch == '"' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '"' {
+                        n += 1;
+                    }
+                    for _ in 0..n {
+                        cur.push('"');
+                    }
+                    i += n;
+                    if n >= 3 {
+                        q = Q::None;
+                    }
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+            Q::LiteralMulti => {
+                if ch == '\'' {
+                    let mut n = 0usize;
+                    while i + n < chars.len() && chars[i + n] == '\'' {
+                        n += 1;
+                    }
+                    for _ in 0..n {
+                        cur.push('\'');
+                    }
+                    i += n;
+                    if n >= 3 {
+                        q = Q::None;
+                    }
+                } else {
+                    cur.push(ch);
+                    i += 1;
+                }
+            }
+        }
+    }
+    if !cur.trim().is_empty() || !parts.is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+fn split_toml_dotted_raw(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            cur.push(ch);
+        } else if ch == '.' {
+            parts.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts
+}
+
+fn normalize_toml_segment(seg: &str) -> Result<String, String> {
+    let t = seg.trim();
+    if t.is_empty() {
+        return Err("빈 TOML 키 세그먼트".to_string());
+    }
+    let quoted = (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2);
+    if quoted {
+        let unquoted = parse_string(t)?;
+        if unquoted.is_empty() {
+            return Err("빈 따옴표 TOML 키 세그먼트".to_string());
+        }
+        let is_bare_ok = unquoted
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if is_bare_ok {
+            return Ok(unquoted);
+        }
+        if t.starts_with('\'') && !unquoted.contains('\'') {
+            return Ok(format!("'{unquoted}'"));
+        }
+        return Ok(format!(
+            "\"{}\"",
+            unquoted.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    if t.contains('"') || t.contains('\'') {
+        return Err(format!("유효하지 않은 TOML 키 세그먼트: {t}"));
+    }
+    Ok(t.to_string())
+}
+
+fn normalize_toml_key(raw: &str) -> Result<String, String> {
+    let parts: Result<Vec<_>, _> = split_toml_dotted_raw(raw)
+        .iter()
+        .map(|seg| normalize_toml_segment(seg))
+        .collect();
+    Ok(parts?.join("."))
+}
+
+fn split_toml_key_segments(canonical: &str) -> Vec<String> {
+    if canonical.is_empty() {
+        Vec::new()
+    } else {
+        split_toml_dotted_raw(canonical)
+    }
+}
+
 fn parse_value(s: &str) -> Result<TomlVal, String> {
     let t = s.trim();
+    // 다중행 문자열(`"""`/`'''`)은 다중행 해석기로 보낸다.
+    if t.starts_with("\"\"\"") || t.starts_with("'''") {
+        return Ok(TomlVal::Str(parse_multiline_string(t)?));
+    }
     // 큰따옴표 문자열과 작은따옴표 리터럴을 모두 parse_string 으로 보낸다.
     if t.starts_with('"') || t.starts_with('\'') {
         return Ok(TomlVal::Str(parse_string(t)?));
@@ -239,7 +764,7 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
     }
     if let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
         let mut items = Vec::new();
-        for part in split_top_level(inner, ',') {
+        for part in split_toml_top_level(inner, ',') {
             if part.is_empty() {
                 continue;
             }
@@ -249,14 +774,14 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
     }
     if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
         let mut table = BTreeMap::new();
-        for part in split_top_level(inner, ',') {
+        for part in split_toml_top_level(inner, ',') {
             if part.is_empty() {
                 continue;
             }
             let Some((k, v)) = split_key_val(&part) else {
                 return Err(format!("표 항목이 key = value 가 아님: {part}"));
             };
-            let key = k.trim().to_string();
+            let key = normalize_toml_key(k.trim())?;
             if table.insert(key.clone(), parse_value(v)?).is_some() {
                 return Err(format!("인라인 표에 중복된 키: {key}"));
             }
@@ -280,13 +805,11 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
 
 /// Cargo.toml·rust-toolchain.toml·deny.toml 에서 쓰는 TOML 부분집합(표제·점 키·인라인 표·배열·문자열·실수).
 fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
-    let lines: Vec<&str> = text.lines().collect();
+    let statements = split_toml_statements(text)?;
     let mut doc = TomlDoc::default();
     let mut current = String::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = strip_comment(lines[i]).trim().to_string();
-        i += 1;
+    for stmt in statements {
+        let line = stmt.trim();
         if line.is_empty() {
             continue;
         }
@@ -294,7 +817,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             if !line.ends_with("]]") {
                 return Err(format!("배열 표제가 닫히지 않음: {line}"));
             }
-            let name = line[2..line.len() - 2].trim().to_string();
+            let name = normalize_toml_key(line[2..line.len() - 2].trim())?;
             *doc.array_counts.entry(name).or_insert(0) += 1;
             current.clear();
             continue;
@@ -303,24 +826,15 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             if !line.ends_with(']') {
                 return Err(format!("표제가 닫히지 않음: {line}"));
             }
-            current = line[1..line.len() - 1].trim().to_string();
+            current = normalize_toml_key(line[1..line.len() - 1].trim())?;
             doc.sections.entry(current.clone()).or_default();
             continue;
         }
-        let Some((key, val)) = split_key_val(&line) else {
+        let Some((key, val)) = split_key_val(line) else {
             return Err(format!("key = value 가 아님: {line}"));
         };
-        let mut val_text = val.trim().to_string();
-        while !balanced(&val_text) {
-            if i >= lines.len() {
-                return Err(format!("값이 닫히지 않음: {}", key.trim()));
-            }
-            val_text.push(' ');
-            val_text.push_str(strip_comment(lines[i]).trim());
-            i += 1;
-        }
-        let parsed = parse_value(&val_text)?;
-        let key_trimmed = key.trim().to_string();
+        let parsed = parse_value(val.trim())?;
+        let key_trimmed = normalize_toml_key(key.trim())?;
         if doc
             .sections
             .entry(current.clone())
@@ -342,6 +856,7 @@ fn parse_lock(text: &str) -> Vec<LockPkg> {
         if line == "[[package]]" {
             out.push(LockPkg {
                 name: String::new(),
+                version: None,
                 source: None,
             });
             in_package = true;
@@ -363,6 +878,7 @@ fn parse_lock(text: &str) -> Vec<LockPkg> {
         if let Ok(s) = parse_string(val.trim()) {
             match key.trim() {
                 "name" => pkg.name = s,
+                "version" => pkg.version = Some(s),
                 "source" => pkg.source = Some(s),
                 _ => {}
             }
@@ -415,8 +931,11 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
                 TomlVal::Bool(b) => spec.workspace = *b,
                 _ => return Err("workspace 값이 불리언이 아님".to_string()),
             },
-            "default-features" => match val {
-                TomlVal::Bool(b) => spec.default_features = *b,
+            "default-features" | "default_features" => match val {
+                TomlVal::Bool(b) => {
+                    spec.default_features = *b;
+                    spec.default_features_explicit = Some(*b);
+                }
                 _ => return Err("default-features 값이 불리언이 아님".to_string()),
             },
             "features" => match val {
@@ -432,6 +951,13 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
                 }
                 _ => return Err("features 값이 배열이 아님".to_string()),
             },
+            "package" => {
+                spec.package = Some(
+                    val_str(val)
+                        .ok_or("package 값이 문자열이 아님")?
+                        .to_string(),
+                )
+            }
             "version" => {
                 spec.version = Some(
                     val_str(val)
@@ -446,43 +972,223 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
             "branch" => {
                 spec.branch = Some(val_str(val).ok_or("branch 값이 문자열이 아님")?.to_string())
             }
-            _ => {}
+            "registry" => {
+                spec.registry = Some(
+                    val_str(val)
+                        .ok_or("registry 값이 문자열이 아님")?
+                        .to_string(),
+                )
+            }
+            "registry-index" | "registry_index" => {
+                spec.registry_index = Some(
+                    val_str(val)
+                        .ok_or("registry-index 값이 문자열이 아님")?
+                        .to_string(),
+                )
+            }
+            "optional" => match val {
+                TomlVal::Bool(_) => {}
+                _ => return Err("optional 값이 불리언이 아님".to_string()),
+            },
+            other => {
+                return Err(format!(
+                    "의존성 스펙에 허용되지 않은 미지 키 `{other}` 가 있음"
+                ))
+            }
         }
     }
     Ok(spec)
 }
 
-/// 한 매니페스트의 `[<section>]` 의존성 표를 읽는다.
-/// `serde_json.workspace = true` 같은 점 표기와 `[dependencies.serde_json]` 표제도 받는다.
-fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec>, String> {
-    let mut raw: BTreeMap<String, BTreeMap<String, TomlVal>> = BTreeMap::new();
+fn flatten_toml_val(prefix: Vec<String>, val: &TomlVal, out: &mut Vec<(Vec<String>, TomlVal)>) {
+    match val {
+        TomlVal::Table(map) if !map.is_empty() => {
+            for (k, v) in map {
+                let mut next = prefix.clone();
+                next.extend(split_toml_key_segments(k));
+                flatten_toml_val(next, v, out);
+            }
+        }
+        _ => out.push((prefix, val.clone())),
+    }
+}
+
+fn flatten_all_doc_paths(doc: &TomlDoc) -> Vec<(Vec<String>, TomlVal)> {
+    let mut out = Vec::new();
     for (sec, entries) in &doc.sections {
-        if sec == section {
-            for (key, val) in entries {
-                if let Some((name, field)) = key.split_once('.') {
-                    raw.entry(name.trim().to_string())
-                        .or_default()
-                        .insert(field.trim().to_string(), val.clone());
-                    continue;
-                }
-                match val {
-                    TomlVal::Str(ver) => {
-                        raw.entry(key.clone())
-                            .or_default()
-                            .insert("version".to_string(), TomlVal::Str(ver.clone()));
-                    }
-                    TomlVal::Table(t) => {
-                        raw.entry(key.clone()).or_default().extend(t.clone());
-                    }
-                    _ => return Err(format!("{section}.{key} 값이 문자열·표가 아님")),
+        let segs = split_toml_key_segments(sec);
+        if entries.is_empty() && !segs.is_empty() {
+            out.push((segs, TomlVal::Table(BTreeMap::new())));
+            continue;
+        }
+        for (k, v) in entries {
+            let mut full = segs.clone();
+            full.extend(split_toml_key_segments(k));
+            flatten_toml_val(full, v, &mut out);
+        }
+    }
+    out
+}
+
+fn is_dep_kind_seg(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies"
+            | "dev-dependencies"
+            | "dev_dependencies"
+            | "build-dependencies"
+            | "build_dependencies"
+    )
+}
+
+fn check_no_patch_or_replace(where_label: &str, doc: &TomlDoc, errs: &mut Vec<String>) {
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    for arr_sec in doc.array_counts.keys() {
+        let segs = split_toml_key_segments(arr_sec);
+        if let Some(first) = segs.first().map(String::as_str) {
+            if matches!(first, "patch" | "replace") && reported.insert(format!("[[{arr_sec}]]")) {
+                errs.push(format!(
+                    "{where_label}: 허용되지 않은 소스 오버라이드 배열 표제 `[[{arr_sec}]]` (`[patch]`·`[replace]` 금지, #1001)"
+                ));
+            }
+        }
+        if segs.len() >= 2
+            && segs[0] == "workspace"
+            && matches!(segs[1].as_str(), "patch" | "replace")
+            && reported.insert(format!("[[{arr_sec}]]"))
+        {
+            errs.push(format!(
+                "{where_label}: 허용되지 않은 워크스페이스 소스 오버라이드 `[[{arr_sec}]]` 금지 (#1001)"
+            ));
+        }
+    }
+    for (path, _) in flatten_all_doc_paths(doc) {
+        if let Some(first) = path.first().map(String::as_str) {
+            if matches!(first, "patch" | "replace") {
+                let tag = path.iter().take(2).cloned().collect::<Vec<_>>().join(".");
+                if reported.insert(tag.clone()) {
+                    errs.push(format!(
+                        "{where_label}: 허용되지 않은 소스 오버라이드 `[{tag}]` (`[patch.*]`·`[replace]` 금지, #1001)"
+                    ));
                 }
             }
-        } else if let Some(rest) = sec.strip_prefix(&format!("{section}.")) {
-            let dep_name = rest.trim();
-            if !dep_name.is_empty() && !dep_name.contains('.') {
-                raw.entry(dep_name.to_string())
+        }
+        if path.len() >= 2
+            && path[0] == "workspace"
+            && matches!(path[1].as_str(), "patch" | "replace")
+        {
+            let tag = path[..2].join(".");
+            if reported.insert(tag.clone()) {
+                errs.push(format!(
+                    "{where_label}: 허용되지 않은 워크스페이스 소스 오버라이드 `[{tag}]` 금지 (#1001)"
+                ));
+            }
+        }
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
+fn validate_dep_source(
+    where_label: &str,
+    dep: &str,
+    spec: &DepSpec,
+    base_dir: &Path,
+    member_dirs_norm: &BTreeSet<PathBuf>,
+    errs: &mut Vec<String>,
+) {
+    if let Some(reg) = &spec.registry {
+        errs.push(format!(
+            "{where_label}: 의존성 {dep} 의 `registry = \"{reg}\"` 는 공급망 고정 정책상 금지됨 (비표준 레지스트리 소스 전환 차단, #1001)"
+        ));
+    }
+    if let Some(ri) = &spec.registry_index {
+        errs.push(format!(
+            "{where_label}: 의존성 {dep} 의 `registry-index = \"{ri}\"` 는 공급망 고정 정책상 금지됨 (임의 레지스트리 인덱스 전환 차단, #1001)"
+        ));
+    }
+    if let Some(p) = &spec.path {
+        if Path::new(p).is_absolute() || p.contains('\\') {
+            errs.push(format!(
+                "{where_label}: 의존성 {dep} 의 `path = \"{p}\"` 는 저장소 상대 경로만 허용됨 (#1001)"
+            ));
+            return;
+        }
+        let target = resolve_canonical(&base_dir.join(p));
+        if !member_dirs_norm.contains(&target) {
+            errs.push(format!(
+                "{where_label}: 의존성 {dep} 의 `path = \"{p}\"` 대상이 검사된 워크스페이스 멤버가 아님 (비멤버·탈출 경로 금지, #1001)"
+            ));
+        }
+    }
+}
+
+/// 한 매니페스트의 `[<section>]` 의존성 표를 읽는다.
+/// 점 표기(`serde_json.workspace = true`, `dependencies.serde = "1"`), 인라인 표, `[dependencies.serde_json]` 표제를 모두 정규화해 받는다.
+fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec>, String> {
+    let root_segs = split_toml_key_segments(section);
+    let mut raw: BTreeMap<String, BTreeMap<String, TomlVal>> = BTreeMap::new();
+    for (full, val) in flatten_all_doc_paths(doc) {
+        if full.len() < root_segs.len() || full[..root_segs.len()] != root_segs[..] {
+            continue;
+        }
+        let tail = &full[root_segs.len()..];
+        match tail {
+            [] => match val {
+                TomlVal::Table(t) if t.is_empty() => {}
+                _ => return Err(format!("{section} 이 표가 아님")),
+            },
+            [dep] => match val {
+                TomlVal::Str(ver) => {
+                    if raw
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert("version".to_string(), TomlVal::Str(ver))
+                        .is_some()
+                    {
+                        return Err(format!("{section}.{dep}.version 중복 선언"));
+                    }
+                }
+                TomlVal::Table(t) if t.is_empty() => {
+                    raw.entry(dep.clone()).or_default();
+                }
+                _ => return Err(format!("{section}.{dep} 값이 문자열·표가 아님")),
+            },
+            [dep, field] => {
+                if raw
+                    .entry(dep.clone())
                     .or_default()
-                    .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    .insert(field.clone(), val)
+                    .is_some()
+                {
+                    return Err(format!("{section}.{dep}.{field} 중복 선언"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{section}.{}: 중첩 의존성 하위 표 `{}` 는 지원하지 않음",
+                    tail[0],
+                    tail[1..].join(".")
+                ))
             }
         }
     }
@@ -493,57 +1199,319 @@ fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec
     Ok(out)
 }
 
-/// 멤버 매니페스트 하나에 존재하는 모든 의존성 섹션 루트(`dependencies`, `dev-dependencies`,
-/// `build-dependencies`, `target.<cfg>.{,dev-,build-}dependencies`)를 수집한다.
+/// 멤버 매니페스트 하나에 존재하는 모든 의존성 섹션 루트(`dependencies`, `dev[-_]dependencies`,
+/// `build[-_]dependencies`, `target.<cfg>.<dep-kind>`)를 수집한다.
 fn member_dep_sections(doc: &TomlDoc) -> Vec<String> {
     let mut roots: BTreeSet<String> = BTreeSet::new();
-    for base in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if doc
-            .sections
-            .keys()
-            .any(|s| s == base || s.starts_with(&format!("{base}.")))
-        {
-            roots.insert(base.to_string());
-        }
-    }
-    for sec in doc.sections.keys() {
-        if !sec.starts_with("target.") {
-            continue;
-        }
-        for kind in [".dependencies", ".dev-dependencies", ".build-dependencies"] {
-            if let Some(pos) = sec.rfind(kind) {
-                let end = pos + kind.len();
-                let tail = &sec[end..];
-                if tail.is_empty() || (tail.starts_with('.') && !tail[1..].contains('.')) {
-                    roots.insert(sec[..end].to_string());
-                }
+    for (full, _) in flatten_all_doc_paths(doc) {
+        if let Some(first) = full.first().map(String::as_str) {
+            if is_dep_kind_seg(first) {
+                roots.insert(first.to_string());
+            } else if first == "target" && full.len() >= 3 && is_dep_kind_seg(&full[2]) {
+                roots.insert(full[..3].join("."));
             }
         }
     }
     roots.into_iter().collect()
 }
 
+/// 멤버 디렉터리(canonicalize 된 `base`) 기준 상대 경로를 심볼릭 링크를 따라 해소한다.
+/// 존재하는 구성 요소는 canonicalize 하고, 아직 없는 구성 요소는 어휘적으로 붙인다.
+/// 끊긴 심볼릭 링크·해소 실패·파일을 경유하는 경로는 None(fail-closed).
+fn resolve_target_through_symlinks(base: &Path, raw: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut cur = base.to_path_buf();
+    let comps: Vec<Component> = Path::new(raw).components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if fs::symlink_metadata(&cur).is_ok() {
+                    cur = fs::canonicalize(&cur).ok()?;
+                    if idx + 1 < comps.len() && !cur.is_dir() {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// 명시 타깃(`[[bin]]`·`[lib]`·인라인 배열·`package.build`)의 path 가 멤버 디렉터리 안인지 검사한다.
+/// 어휘적 `../` 탈출뿐 아니라 멤버 안 심볼릭 링크(`src/` 자체나 `src/main.rs`)를 경유한
+/// 탈출도 canonicalize 후 멤버 디렉터리와 대조해 차단한다.
+fn check_target_path_inside_member(
+    rel: &str,
+    label: &str,
+    raw: &str,
+    member_dir: &Path,
+    errs: &mut Vec<String>,
+) {
+    if Path::new(raw).is_absolute() || raw.contains('\\') || raw.trim().is_empty() {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 는 멤버 디렉터리 안의 상대 경로만 허용됨 (#1001)"
+        ));
+        return;
+    }
+    let base = normalize_lexical(member_dir);
+    let target = normalize_lexical(&member_dir.join(raw));
+    if !target.starts_with(&base) || target == base {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 가 멤버 디렉터리 밖으로 탈출함 (#1001)"
+        ));
+        return;
+    }
+    let resolved = fs::canonicalize(member_dir)
+        .ok()
+        .and_then(|canonical_base| {
+            resolve_target_through_symlinks(&canonical_base, raw)
+                .filter(|t| t.starts_with(&canonical_base) && t != &canonical_base)
+        });
+    if resolved.is_none() {
+        errs.push(format!(
+            "{rel}: {label} path `{raw}` 가 멤버 디렉터리 밖으로 탈출함 (심볼릭 링크 경유 포함, #1001)"
+        ));
+    }
+}
+
+fn collect_target_paths(val: &TomlVal, out: &mut Vec<String>) {
+    match val {
+        TomlVal::Table(map) => {
+            for (k, v) in map {
+                if k == "path" {
+                    if let TomlVal::Str(p) = v {
+                        out.push(p.clone());
+                    }
+                }
+            }
+        }
+        TomlVal::Array(items) => {
+            for item in items {
+                collect_target_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_version_core(core: &str) -> Option<Vec<u64>> {
+    let core = core.split(['-', '+']).next().unwrap_or("").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in core.split('.') {
+        let seg = seg.trim();
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push(seg.parse::<u64>().ok()?);
+    }
+    if out.len() > 3 {
+        return None;
+    }
+    while out.len() < 3 {
+        out.push(0);
+    }
+    Some(out)
+}
+
+/// 와일드카드(`*`/`x`)뿐 아니라 와일드카드 동등 범위(`>=0`, `>0.0.0`, `<999999`, 상한 없는 `>=1`)도 거부한다.
+/// 허용 형태: 캐럿 의미의 맨 버전/`^`/`~`/`=`(전부 0인 코어 제외), 또는 하한(`>=`/`>`, 전부 0 제외)과
+/// 하한의 다음 파괴 경계를 넘지 않는 상한(`<`/`<=`)을 함께 가진 범위뿐이다. 해석 불가 형태는 fail-closed.
 fn is_wildcard_version_req(ver: &str) -> bool {
     let trimmed = ver.trim();
     if trimmed.is_empty() || trimmed.contains('*') {
         return true;
     }
+    let mut lower: Option<Vec<u64>> = None;
+    let mut upper: Option<Vec<u64>> = None;
+    let mut bounded_single = false;
     for comp in trimmed.split(',') {
         let comp = comp.trim();
         if comp.is_empty() {
             return true;
         }
-        let core = comp.split(['-', '+']).next().unwrap_or("").trim();
-        let core = core.trim_start_matches(['^', '~', '=', '<', '>']).trim();
-        if core.is_empty()
-            || core
-                .split('.')
-                .any(|seg| seg.trim().eq_ignore_ascii_case("x") || seg.trim() == "*")
-        {
+        let (op, core) = if let Some(rest) = comp.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = comp.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = comp.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = comp.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = comp.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = comp.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = comp.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("^", comp)
+        };
+        let Some(v) = parse_version_core(core) else {
+            return true;
+        };
+        if v.iter().all(|n| *n == 0) {
             return true;
         }
+        match op {
+            "^" | "~" | "=" => bounded_single = true,
+            ">=" | ">" => {
+                if lower.is_some() {
+                    return true;
+                }
+                lower = Some(v);
+            }
+            _ => {
+                if upper.is_some() {
+                    return true;
+                }
+                upper = Some(v);
+            }
+        }
     }
-    false
+    if bounded_single {
+        // 캐럿/틸드/정확 고정에 범위 비교자를 섞으면 의미가 넓어질 수 있어 거부한다.
+        return lower.is_some() || upper.is_some();
+    }
+    match (lower, upper) {
+        (Some(lo), Some(hi)) => {
+            if hi <= lo {
+                return true;
+            }
+            // 상한은 하한의 다음 파괴 경계(메이저>0이면 메이저+1, 0.x면 마이너+1, 0.0.x면 패치+1)를 넘을 수 없다.
+            // 경계 계산이 오버플로하면(예: `>=0.18446744073709551615, <1`) 패닉 대신 fail-closed 로 거부한다.
+            let boundary = if lo[0] > 0 {
+                lo[0].checked_add(1).map(|n| vec![n, 0, 0])
+            } else if lo[1] > 0 {
+                lo[1].checked_add(1).map(|n| vec![0, n, 0])
+            } else {
+                lo[2].checked_add(1).map(|n| vec![0, 0, n])
+            };
+            match boundary {
+                Some(boundary) => hi > boundary,
+                None => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// `idx` 위치 구성 요소를 1 올린 경계 버전을 만든다. 오버플로하면 None(상한 없음으로 취급할지는 호출자가 정한다).
+fn version_boundary(v: &[u64], idx: usize) -> Option<Vec<u64>> {
+    let mut out = vec![0u64; 3];
+    out[..idx].copy_from_slice(&v[..idx]);
+    out[idx] = v[idx].checked_add(1)?;
+    Some(out)
+}
+
+/// Cargo.lock 에 고정된 버전이 선언된 버전 요구 범위를 만족하는지 판정한다.
+/// 해석 불가·프리릴리스 lock 버전(정확 고정 제외)은 fail-closed 로 불만족 처리한다.
+fn lock_version_satisfies_req(req: &str, lock_version: &str) -> bool {
+    let lock_trimmed = lock_version.trim();
+    let lock_core = lock_trimmed.split('+').next().unwrap_or("");
+    if lock_core.contains('-') {
+        // 프리릴리스 lock 버전은 정확히 그 버전을 고정한 요구만 만족한다.
+        return req
+            .split(',')
+            .any(|comp| comp.trim().strip_prefix('=').map(str::trim) == Some(lock_core));
+    }
+    let Some(lock) = parse_version_core(lock_trimmed) else {
+        return false;
+    };
+    if lock_core.split('.').count() != 3 {
+        return false;
+    }
+    let trimmed = req.trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return false;
+    }
+    for comp in trimmed.split(',') {
+        let comp = comp.trim();
+        if comp.is_empty() {
+            return false;
+        }
+        let (op, core) = if let Some(rest) = comp.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = comp.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = comp.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = comp.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = comp.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = comp.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = comp.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("^", comp)
+        };
+        let core = core.trim();
+        if core.contains('-') {
+            return false;
+        }
+        let Some(v) = parse_version_core(core) else {
+            return false;
+        };
+        let precision = core
+            .split('+')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .count()
+            .min(3);
+        // 경계가 오버플로하면 상한 비교는 항상 참, 하한 경계 비교는 항상 거짓이다.
+        let below_boundary = |idx: usize| match version_boundary(&v, idx) {
+            Some(boundary) => lock < boundary,
+            None => true,
+        };
+        let at_or_above_boundary = |idx: usize| match version_boundary(&v, idx) {
+            Some(boundary) => lock >= boundary,
+            None => false,
+        };
+        let ok = match op {
+            "^" => {
+                // 캐럿: 명시 범위 안에서 0이 아닌 첫 구성 요소가 파괴 경계다.
+                // 전부 0이면 명시된 마지막 구성 요소가 경계다(^0.0 := <0.1.0).
+                let idx = (0..precision).find(|&i| v[i] > 0).unwrap_or(precision - 1);
+                lock >= v && below_boundary(idx)
+            }
+            "~" => {
+                let idx = if precision == 1 { 0 } else { 1 };
+                lock >= v && below_boundary(idx)
+            }
+            "=" => lock >= v && below_boundary(precision - 1),
+            ">=" => lock >= v,
+            ">" => {
+                if precision == 3 {
+                    lock > v
+                } else {
+                    at_or_above_boundary(precision - 1)
+                }
+            }
+            "<" => lock < v,
+            _ => {
+                if precision == 3 {
+                    lock <= v
+                } else {
+                    below_boundary(precision - 1)
+                }
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_dep_version_pin(where_label: &str, dep: &str, spec: &DepSpec, errs: &mut Vec<String>) {
@@ -722,11 +1690,8 @@ fn check_deny_toml(
         "disable-yank-checking",
         "ignore-expiry",
     ];
-    const ALLOWED_LICENSES_KEYS: &[&str] = &[
-        "unused-allowed-license",
-        "allow",
-        "confidence-threshold",
-    ];
+    const ALLOWED_LICENSES_KEYS: &[&str] =
+        &["unused-allowed-license", "allow", "confidence-threshold"];
     const ALLOWED_BANS_KEYS: &[&str] = &[
         "multiple-versions",
         "wildcards",
@@ -780,7 +1745,9 @@ fn check_deny_toml(
     if let Some(adv_sec) = doc.sections.get("advisories") {
         if let Some(v) = adv_sec.get("db-path") {
             if val_str(v).map(str::trim).unwrap_or("").is_empty() {
-                errs.push("deny.toml [advisories] db-path 는 비어 있지 않은 문자열이어야 함".to_string());
+                errs.push(
+                    "deny.toml [advisories] db-path 는 비어 있지 않은 문자열이어야 함".to_string(),
+                );
             }
         }
         if let Some(v) = adv_sec.get("db-urls") {
@@ -1142,6 +2109,2497 @@ fn rel_path(root: &Path, path: &Path) -> String {
     }
 }
 
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (i, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            prev_ws = false;
+            continue;
+        } else if ch == '#' && prev_ws {
+            return &line[..i];
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    line
+}
+
+fn unquote_yaml_scalar(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Err(format!(
+                        "단일 따옴표 YAML 스칼라 내 이스케이프되지 않은 `'`: {t}"
+                    ));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if t.starts_with('\'') {
+        return Err(format!("닫히지 않은 단일 따옴표 YAML 스칼라: {t}"));
+    }
+    if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('0') => out.push('\0'),
+                    Some('a') => out.push('\u{7}'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('t') | Some('\t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('v') => out.push('\u{b}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('r') => out.push('\r'),
+                    Some('e') => out.push('\u{1b}'),
+                    Some(' ') => out.push(' '),
+                    Some('"') => out.push('"'),
+                    Some('/') => out.push('/'),
+                    Some('\\') => out.push('\\'),
+                    Some(kind @ ('x' | 'u' | 'U')) => {
+                        let digits = match kind {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        let hex: String = chars.by_ref().take(digits).collect();
+                        if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            return Err(format!(
+                                "유효하지 않은 YAML 16진 이스케이프: \\{kind}{hex}"
+                            ));
+                        }
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                            format!("유효하지 않은 YAML 16진 이스케이프: \\{kind}{hex}")
+                        })?;
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            format!("유효하지 않은 YAML 유니코드 스칼라: \\{kind}{hex}")
+                        })?;
+                        out.push(decoded);
+                    }
+                    Some(other) => {
+                        return Err(format!("지원하지 않는 YAML 문자열 이스케이프: \\{other}"));
+                    }
+                    None => return Err("끝나지 않은 YAML 문자열 이스케이프".to_string()),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if t.starts_with('"') {
+        return Err(format!("닫히지 않은 큰따옴표 YAML 스칼라: {t}"));
+    }
+    Ok(t.to_string())
+}
+
+fn is_lower_hex_n(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !s.bytes().all(|b| b == b'0')
+}
+
+fn is_yaml_block_scalar_header(val: &str) -> bool {
+    let t = val.trim();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if first != '|' && first != '>' {
+        return false;
+    }
+    t[1..]
+        .chars()
+        .all(|c| c == '+' || c == '-' || c.is_ascii_digit())
+}
+
+fn split_yaml_kv(s: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let bytes = s.as_bytes();
+    for (i, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == ':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+    }
+    None
+}
+
+fn has_unquoted_flow_brace(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut expr_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == b'"' && b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"${{" {
+            expr_depth += 1;
+            i += 3;
+            continue;
+        }
+        if expr_depth > 0 && i + 1 < bytes.len() && &bytes[i..i + 2] == b"}}" {
+            expr_depth -= 1;
+            i += 2;
+            continue;
+        }
+        if expr_depth == 0 && (b == b'{' || b == b'}') {
+            return true;
+        }
+        i += 1;
+    }
+    expr_depth > 0
+}
+
+fn has_yaml_anchor_token(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                    // 단일 따옴표 스칼라 안의 `''` 는 이스케이프된 따옴표다.
+                    i += 1;
+                } else {
+                    quote = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            // 따옴표는 스칼라 시작 위치(줄 시작, `:`/`-`/`[`/`{`/`,`/`?` 뒤)에서만 연다.
+            // plain scalar 내부의 아포스트로피(`don't`)가 따옴표 상태를 열어 뒤의
+            // 앵커(`[don't, &a ..]`)를 가리는 desync 우회를 막는다.
+            let prev_non_ws = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+            let scalar_start = match prev_non_ws {
+                None => true,
+                Some(p) => matches!(p, ':' | '-' | '[' | '{' | ',' | '?'),
+            };
+            if scalar_start {
+                quote = Some(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '&' || ch == '*' {
+            let prev_ok = i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ':' | '-' | '[' | '{' | ',');
+            let next_ok = chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_yaml_flow_sequence(raw: &str) -> Result<Vec<String>, String> {
+    let t = raw.trim();
+    if !balanced(t) {
+        return Err(format!("닫히지 않은 흐름 시퀀스: `{t}`"));
+    }
+    let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
+        return Err(format!("흐름 시퀀스 `[...]` 가 아님: `{t}`"));
+    };
+    let mut out = Vec::new();
+    for part in split_top_level(inner, ',') {
+        if part.is_empty() {
+            continue;
+        }
+        if has_unquoted_flow_brace(&part) || part.contains('[') || part.contains(']') {
+            return Err(format!("중첩 흐름 컬렉션은 지원하지 않음: `{part}`"));
+        }
+        let v = unquote_yaml_scalar(&part)?;
+        let v = v.trim();
+        if v.is_empty() {
+            return Err(format!("빈 흐름 시퀀스 항목: `{t}`"));
+        }
+        out.push(v.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_image_digest(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    raw: &str,
+    errs: &mut Vec<String>,
+) {
+    let val = match unquote_yaml_scalar(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            errs.push(format!(
+                "{rel}:{line_no}: {context} 이미지 스칼라 파싱 실패: {e}"
+            ));
+            return;
+        }
+    };
+    let val = val.trim();
+    let ok = !val.is_empty()
+        && !val.contains("${{")
+        && !val.chars().any(char::is_whitespace)
+        && val
+            .rsplit_once("@sha256:")
+            .is_some_and(|(img, digest)| !img.is_empty() && is_lower_hex_n(digest, 64));
+    if !ok {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} image `{val}` must pin `@sha256:<64-lowercase-hex>` (#1001)"
+        ));
+    }
+}
+
+/// Dockerfile 명령 줄에서 heredoc 구분자(`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`)를 찾는다.
+/// 따옴표·이스케이프 안의 `<<` 와 here-string(`<<<`)은 제외한다.
+fn dockerfile_heredoc_markers(line: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
+            if i + 2 < chars.len() && chars[i + 2] == '<' {
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            let mut strip_tabs = false;
+            if j < chars.len() && chars[j] == '-' {
+                strip_tabs = true;
+                j += 1;
+            }
+            let mut delim_quote: Option<char> = None;
+            if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                delim_quote = Some(chars[j]);
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() {
+                let c = chars[j];
+                if let Some(q) = delim_quote {
+                    if c == q {
+                        break;
+                    }
+                } else if c.is_whitespace()
+                    || matches!(c, '<' | '>' | '|' | '&' | ';' | '(' | ')' | '"' | '\'')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if j > start {
+                let delim: String = chars[start..j].iter().collect();
+                if delim_quote.is_some() && j < chars.len() {
+                    j += 1;
+                }
+                out.push((delim, strip_tabs));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Dockerfile 명령 줄의 선행 `--flag[=value]` 옵션을 정규화해 돌려주고, 옵션 뒤 첫 토큰 인덱스를 함께 돌려준다.
+fn dockerfile_leading_options(tokens: &[&str]) -> (Vec<(String, Option<String>)>, usize) {
+    let mut opts = Vec::new();
+    let mut idx = 1usize;
+    while idx < tokens.len() && tokens[idx].starts_with("--") {
+        let norm: String = tokens[idx]
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+            .collect();
+        if let Some((name, val)) = norm.split_once('=') {
+            opts.push((name.to_ascii_lowercase(), Some(val.to_string())));
+            idx += 1;
+        } else {
+            let lower = norm.to_ascii_lowercase();
+            // RUN 계열 플래그만 공백으로 띄운 값을 받는다. ADD `--link` 처럼 불리언 플래그가
+            // 다음 토큰(예: 원격 URL)을 값으로 삼켜 검사를 우회하지 않게 한다.
+            let takes_separate_value = matches!(
+                lower.as_str(),
+                "--mount" | "--network" | "--security" | "--device"
+            );
+            if takes_separate_value && idx + 1 < tokens.len() && !tokens[idx + 1].starts_with('-') {
+                let val_norm: String = tokens[idx + 1]
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                opts.push((lower, Some(val_norm)));
+                idx += 2;
+            } else {
+                opts.push((lower, None));
+                idx += 1;
+            }
+        }
+    }
+    (opts, idx)
+}
+
+/// `--mount` 옵션 값에서 `from=` 필드 값을 뽑는다(따옴표·백스래시 정규화, 키 대소문자 무시).
+fn dockerfile_mount_from_values(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in spec.split(',') {
+        let field = field.trim();
+        let Some((k, v)) = field.split_once('=') else {
+            continue;
+        };
+        let key: String = k
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\' && !c.is_whitespace())
+            .collect();
+        if !key.eq_ignore_ascii_case("from") {
+            continue;
+        }
+        let val: String = v
+            .chars()
+            .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+            .collect();
+        let val = val.trim();
+        if !val.is_empty() {
+            out.push(val.to_string());
+        }
+    }
+    out
+}
+
+/// 명령행에서 앞선 공백 구분 토큰 `n`개를 건너뛴 나머지 원문 슬라이스를 돌려준다.
+fn dockerfile_skip_ws_tokens(s: &str, n: usize) -> &str {
+    let mut rest = s.trim_start();
+    for _ in 0..n {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        rest = &trimmed[end..];
+        if rest.is_empty() {
+            return "";
+        }
+    }
+    rest.trim_start()
+}
+
+/// Dockerfile JSON 배열 형식(`["src", "dest"]`)의 문자열 원소를 해석한다.
+/// `\/`·`\uXXXX` 등 JSON 이스케이프도 복원하며, 형식 오류는 fail-closed로 돌려준다.
+fn parse_dockerfile_json_array(s: &str) -> Result<Vec<String>, String> {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err(format!("JSON 배열은 `[` 로 시작해야 함: `{t}`"));
+    }
+    let mut i = 1usize;
+    let mut items: Vec<String> = Vec::new();
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+        skip_ws(&mut i);
+        if i != bytes.len() {
+            return Err(format!("JSON 배열 뒤에 불필요한 문자가 있음: `{t}`"));
+        }
+        return Ok(items);
+    }
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return Err(format!("JSON 배열 원소는 문자열이어야 함: `{t}`"));
+        }
+        i += 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            let ch = t[i..].chars().next().unwrap();
+            if ch == '"' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if ch == '\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err("끝나지 않은 JSON 문자열 이스케이프".to_string());
+                }
+                let esc = t[i..].chars().next().unwrap();
+                i += esc.len_utf8();
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        if i + 4 > bytes.len() {
+                            return Err("짧은 JSON \\u 이스케이프".to_string());
+                        }
+                        let hex = &t[i..i + 4];
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(format!("유효하지 않은 JSON \\u 이스케이프: `{hex}`"));
+                        }
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| format!("유효하지 않은 JSON \\u 이스케이프: `{hex}`"))?;
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            format!("유효하지 않은 JSON \\u 코드포인트: {code:04x}")
+                        })?;
+                        out.push(decoded);
+                        i += 4;
+                    }
+                    other => return Err(format!("지원하지 않는 JSON 이스케이프: \\{other}")),
+                }
+                continue;
+            }
+            if (ch as u32) < 0x20 {
+                return Err("JSON 문자열에 제어 문자가 있음".to_string());
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if !closed {
+            return Err(format!("닫히지 않은 JSON 문자열: `{t}`"));
+        }
+        items.push(out);
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err(format!("JSON 배열이 `]` 로 닫히지 않음: `{t}`"));
+        }
+        match bytes[i] {
+            b',' => {
+                i += 1;
+            }
+            b']' => {
+                i += 1;
+                skip_ws(&mut i);
+                if i != bytes.len() {
+                    return Err(format!("JSON 배열 뒤에 불필요한 문자가 있음: `{t}`"));
+                }
+                return Ok(items);
+            }
+            _ => return Err(format!("JSON 배열에 `,` 또는 `]` 가 필요함: `{t}`")),
+        }
+    }
+}
+
+fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>) {
+    let text = match fs::read_to_string(dockerfile_path) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{rel}: Dockerfile 읽기 실패: {e}"));
+            return;
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut stages: BTreeSet<String> = BTreeSet::new();
+    let mut saw_from = false;
+    let mut lines: Vec<String> = Vec::new();
+    let mut logical = String::new();
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw = raw_lines[idx];
+        idx += 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if logical.is_empty() {
+                lines.push(raw.to_string());
+            }
+            continue;
+        }
+        let line = raw.trim_end();
+        if let Some(head) = line.strip_suffix('\\') {
+            logical.push_str(head);
+            continue;
+        }
+        logical.push_str(line);
+        let complete = std::mem::take(&mut logical);
+        // heredoc 본문은 명령이 아니므로 다음 명령으로 파싱하지 않고 통째로 건너뛴다.
+        let mut pending = dockerfile_heredoc_markers(&complete);
+        let mut missing_delim: Option<String> = None;
+        while !pending.is_empty() {
+            let (delim, strip_tabs) = pending.remove(0);
+            let mut found = false;
+            while idx < raw_lines.len() {
+                let body_line = raw_lines[idx].trim_end_matches('\r');
+                idx += 1;
+                let candidate = if strip_tabs {
+                    body_line.trim_start_matches('\t')
+                } else {
+                    body_line
+                };
+                if candidate == delim {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                missing_delim = Some(delim);
+                break;
+            }
+        }
+        if let Some(delim) = missing_delim {
+            errs.push(format!(
+                "{rel}: Dockerfile heredoc 종료자 `{delim}` 이(가) 누락됨 (fail-closed, #1001)"
+            ));
+            return;
+        }
+        lines.push(complete);
+    }
+    if !logical.trim().is_empty() {
+        lines.push(logical);
+    }
+    for raw_line in &lines {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            let directive = line.strip_prefix('#').unwrap_or(line).trim();
+            if let Some((k, v)) = directive.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("syntax") {
+                    validate_image_digest(rel, 0, "Dockerfile `# syntax=`", v.trim(), errs);
+                } else if k.trim().eq_ignore_ascii_case("escape") && v.trim() != "\\" {
+                    errs.push(format!(
+                        "{rel}: Dockerfile `# escape={}` 지시어는 허용되지 않음",
+                        v.trim()
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut tokens: Vec<&str> = line.split_whitespace().collect();
+        let onbuild = tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("onbuild"));
+        if onbuild {
+            tokens.remove(0);
+        }
+        let Some(instr) = tokens.first() else {
+            continue;
+        };
+        if instr.eq_ignore_ascii_case("from") {
+            saw_from = true;
+            let mut idx = 1;
+            while idx < tokens.len() && tokens[idx].starts_with("--") {
+                idx += if tokens[idx].contains('=') { 1 } else { 2 };
+            }
+            let Some(image) = tokens.get(idx) else {
+                errs.push(format!("{rel}: Dockerfile `FROM` 이미지 누락"));
+                continue;
+            };
+            if !image.eq_ignore_ascii_case("scratch")
+                && (onbuild || !stages.contains(&image.to_ascii_lowercase()))
+            {
+                validate_image_digest(rel, 0, "Dockerfile `FROM`", image, errs);
+            }
+            if tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("as"))
+            {
+                if let Some(stage) = tokens.get(idx + 2) {
+                    stages.insert(stage.to_ascii_lowercase());
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("copy") {
+            for tok in &tokens[1..] {
+                let normalized: String = tok
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                let normalized_lower = normalized.to_ascii_lowercase();
+                if let Some(from_lower) = normalized_lower.strip_prefix("--from=") {
+                    // Dockerfile 명령·옵션은 대소문자를 무시하므로 `COPY --FROM=`도 동일하게 검사한다.
+                    let src = &normalized[normalized.len() - from_lower.len()..];
+                    if src.parse::<usize>().is_err()
+                        && (onbuild || !stages.contains(&src.to_ascii_lowercase()))
+                    {
+                        validate_image_digest(rel, 0, "Dockerfile `COPY --from`", src, errs);
+                    }
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("run") {
+            // BuildKit `RUN --mount=...,from=<image>` 의 외부 이미지 참조도 다이제스트 고정 대상이다.
+            let (opts, _) = dockerfile_leading_options(&tokens);
+            for (name, val) in opts {
+                if name != "--mount" {
+                    continue;
+                }
+                let Some(spec) = val else {
+                    errs.push(format!(
+                        "{rel}: Dockerfile `RUN --mount` 옵션에 값이 없음 (fail-closed, #1001)"
+                    ));
+                    continue;
+                };
+                for from_val in dockerfile_mount_from_values(&spec) {
+                    if from_val.parse::<usize>().is_err()
+                        && (onbuild || !stages.contains(&from_val.to_ascii_lowercase()))
+                    {
+                        validate_image_digest(
+                            rel,
+                            0,
+                            "Dockerfile `RUN --mount from`",
+                            &from_val,
+                            errs,
+                        );
+                    }
+                }
+            }
+        } else if instr.eq_ignore_ascii_case("add") {
+            // 원격 ADD(`http(s)://...`)는 `--checksum=` 고정이 있을 때만 허용한다.
+            // 공백 구분 형식과 JSON 배열 형식(`ADD ["https://...", "/x"]`) 모두 검사한다.
+            let (opts, next_idx) = dockerfile_leading_options(&tokens);
+            let has_checksum = opts.iter().any(|(name, val)| {
+                name == "--checksum" && val.as_deref().is_some_and(|v| !v.trim().is_empty())
+            });
+            let skip = next_idx + if onbuild { 1 } else { 0 };
+            let remainder = dockerfile_skip_ws_tokens(line, skip);
+            if remainder.starts_with('[') {
+                match parse_dockerfile_json_array(remainder) {
+                    Ok(items) if items.len() >= 2 => {
+                        for src in &items[..items.len() - 1] {
+                            let lower = src.to_ascii_lowercase();
+                            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                                && !has_checksum
+                            {
+                                errs.push(format!(
+                                    "{rel}: Dockerfile 원격 `ADD` 소스 `{src}` 에 `--checksum=` 고정이 없음 (#1001)"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(_) => errs.push(format!(
+                        "{rel}: Dockerfile JSON 배열 `ADD` 는 원본과 대상 2개 이상의 문자열이 필요함 (#1001)"
+                    )),
+                    Err(e) => errs.push(format!(
+                        "{rel}: Dockerfile JSON 배열 `ADD` 파싱 실패: {e} (#1001)"
+                    )),
+                }
+            } else if tokens.len() > next_idx + 1 {
+                for tok in &tokens[next_idx..tokens.len() - 1] {
+                    let src: String = tok.chars().filter(|c| *c != '"' && *c != '\'').collect();
+                    let lower = src.to_ascii_lowercase();
+                    if (lower.starts_with("http://") || lower.starts_with("https://"))
+                        && !has_checksum
+                    {
+                        errs.push(format!(
+                            "{rel}: Dockerfile 원격 `ADD` 소스 `{src}` 에 `--checksum=` 고정이 없음 (#1001)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !saw_from {
+        errs.push(format!("{rel}: Dockerfile 에 `FROM` 명령이 없음"));
+    }
+}
+
+struct LocalScanState<'a> {
+    errs: &'a mut Vec<String>,
+    checked_local: &'a mut BTreeSet<PathBuf>,
+    stack: &'a mut Vec<PathBuf>,
+}
+
+fn validate_action_uses_ref(
+    root: &Path,
+    rel: &str,
+    line_no: usize,
+    raw_ref: &str,
+    allow_local: bool,
+    state: &mut LocalScanState<'_>,
+) {
+    let val = match unquote_yaml_scalar(raw_ref) {
+        Ok(v) => v,
+        Err(e) => {
+            state
+                .errs
+                .push(format!("{rel}:{line_no}: `uses:` 스칼라 파싱 실패: {e}"));
+            return;
+        }
+    };
+    let val = val.trim();
+    if val.is_empty() {
+        state.errs.push(format!("{rel}:{line_no}: 빈 `uses:` 대상"));
+        return;
+    }
+    if val.contains("${{") || val.starts_with('[') || val.starts_with('{') {
+        state.errs.push(format!(
+            "{rel}:{line_no}: `uses:` 대상 `{val}` 은 정적 고정 스칼라 문자열이어야 함"
+        ));
+        return;
+    }
+    if val.starts_with("./") {
+        if val.contains('@') || val.contains('\\') {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 참조 `{val}` 에 `@ref` 또는 백슬래시는 허용되지 않음"
+            ));
+            return;
+        }
+        if !allow_local {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 내부 중첩 로컬 참조 `{val}` 는 허용되지 않음 (fail-closed)"
+            ));
+            return;
+        }
+        let mut comps: Vec<std::ffi::OsString> = Vec::new();
+        let mut escaped_root = false;
+        for comp in Path::new(val).components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(c) => comps.push(c.to_os_string()),
+                _ => {
+                    escaped_root = true;
+                    break;
+                }
+            }
+        }
+        if escaped_root || comps.is_empty() {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 참조 `{val}` 가 저장소 루트 밖을 가리킴"
+            ));
+            return;
+        }
+        let mut target = root.to_path_buf();
+        for c in &comps {
+            target.push(c);
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                state.errs.push(format!(
+                    "{rel}:{line_no}: 로컬 참조 `{val}` 경로에 심볼릭 링크가 포함됨 (탈출 차단)"
+                ));
+                return;
+            }
+        }
+        let reusable_wf = val.starts_with("./.github/workflows/")
+            && (val.ends_with(".yml") || val.ends_with(".yaml"));
+        if reusable_wf {
+            if !target.is_file() {
+                state.errs.push(format!(
+                    "{rel}:{line_no}: 로컬 재사용 워크플로 `{val}` 파일이 없음"
+                ));
+                return;
+            }
+            if state.stack.contains(&target) {
+                state.errs.push(format!(
+                    "{rel}:{line_no}: 로컬 재사용 워크플로 `{val}` 순환 참조 감지"
+                ));
+                return;
+            }
+            if state.checked_local.insert(target.clone()) {
+                state.stack.push(target.clone());
+                scan_yaml_file(
+                    root,
+                    &target,
+                    true,
+                    false,
+                    state.errs,
+                    state.checked_local,
+                    state.stack,
+                );
+                state.stack.pop();
+            }
+            return;
+        }
+        if !val.starts_with("./.github/actions/") {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 `{val}` 은 `./.github/actions/<name>` 또는 `./.github/workflows/*.yml` 하위만 허용됨"
+            ));
+            return;
+        }
+        if !target.is_dir() {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 디렉터리 `{val}` 가 없음"
+            ));
+            return;
+        }
+        if target.join("action.yml").is_file() && target.join("action.yaml").is_file() {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 `{val}` 에 action.yml 과 action.yaml 이 동시에 있음 (정준 파일 하나만 허용, #1001)"
+            ));
+        }
+        let manifest = if target.join("action.yml").is_file() {
+            target.join("action.yml")
+        } else if target.join("action.yaml").is_file() {
+            target.join("action.yaml")
+        } else {
+            state.errs.push(format!(
+                "{rel}:{line_no}: 로컬 액션 `{val}` 에 action.yml/action.yaml 이 없음"
+            ));
+            return;
+        };
+        if state.stack.contains(&target) {
+            state
+                .errs
+                .push(format!("{rel}:{line_no}: 로컬 액션 `{val}` 순환 참조 감지"));
+            return;
+        }
+        if state.checked_local.insert(target.clone()) {
+            state.stack.push(target);
+            scan_yaml_file(
+                root,
+                &manifest,
+                false,
+                true,
+                state.errs,
+                state.checked_local,
+                state.stack,
+            );
+            state.stack.pop();
+        }
+        return;
+    }
+    if let Some(docker_rest) = val.strip_prefix("docker://") {
+        let ok = !docker_rest.chars().any(char::is_whitespace)
+            && docker_rest
+                .rsplit_once("@sha256:")
+                .is_some_and(|(img, digest)| !img.is_empty() && is_lower_hex_n(digest, 64));
+        if !ok {
+            state.errs.push(format!(
+                "{rel}:{line_no}: docker action `{val}` must pin `@sha256:<64-lowercase-hex>` (#1001)"
+            ));
+        }
+        return;
+    }
+    let Some((action_path, git_ref)) = val.rsplit_once('@') else {
+        state.errs.push(format!(
+            "{rel}:{line_no}: 원격 액션 `{val}` 에 `@<40-char-commit-sha>` 가 없음"
+        ));
+        return;
+    };
+    let segs: Vec<&str> = action_path.split('/').collect();
+    if segs.len() < 2
+        || segs
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == ".." || s.chars().any(char::is_whitespace))
+    {
+        state.errs.push(format!(
+            "{rel}:{line_no}: 유효하지 않은 원격 액션 경로 `{action_path}` (`{val}`)"
+        ));
+        return;
+    }
+    if !is_lower_hex_n(git_ref, 40) {
+        state.errs.push(format!(
+            "{rel}:{line_no}: 액션 `{val}` 이 미고정 또는 비정준 ref `{git_ref}` 를 사용함 (40자 소문자 커밋 SHA 필수)"
+        ));
+    }
+}
+
+fn validate_runs_image(
+    rel: &str,
+    line_no: usize,
+    action_dir: &Path,
+    raw: &str,
+    errs: &mut Vec<String>,
+) {
+    let val = match unquote_yaml_scalar(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            errs.push(format!("{rel}:{line_no}: `runs.image` 파싱 실패: {e}"));
+            return;
+        }
+    };
+    let val = val.trim();
+    if let Some(rest) = val.strip_prefix("docker://") {
+        let ok = !rest.chars().any(char::is_whitespace)
+            && rest
+                .rsplit_once("@sha256:")
+                .is_some_and(|(img, digest)| !img.is_empty() && is_lower_hex_n(digest, 64));
+        if !ok {
+            errs.push(format!(
+                "{rel}:{line_no}: docker action image `{val}` must pin `@sha256:<64-lowercase-hex>` (#1001)"
+            ));
+        }
+    } else if val == "Dockerfile" {
+        let df = action_dir.join("Dockerfile");
+        if !df.is_file() {
+            errs.push(format!(
+                "{rel}:{line_no}: 로컬 Dockerfile 액션에 `Dockerfile` 이 없음"
+            ));
+        } else {
+            validate_dockerfile(rel, &df, errs);
+        }
+    } else {
+        errs.push(format!(
+            "{rel}:{line_no}: 로컬 액션 `runs.image` 는 `Dockerfile` 또는 다이제스트 고정 `docker://...@sha256:<64-lowercase-hex>` 만 허용됨 (`{val}`)"
+        ));
+    }
+}
+
+#[derive(Default)]
+struct ServiceTrack {
+    name: String,
+    indent: usize,
+    line_no: usize,
+    saw_image: bool,
+    child_indent: Option<usize>,
+}
+
+fn flush_service_track(rel: &str, svc: &mut Option<ServiceTrack>, errs: &mut Vec<String>) {
+    if let Some(s) = svc.take() {
+        if !s.saw_image {
+            errs.push(format!(
+                "{rel}:{}: `services.{}` 블록에 `image:` 다이제스트 고정 항목이 없음 (fail-closed, #1001)",
+                s.line_no, s.name
+            ));
+        }
+    }
+}
+
+/// 워크플로 파일별로 허용된 쓰기 권한 스코프(#1001 validNB-1).
+/// 실재 워크플로(codeql.yml, repos-bump.yml, roadmap-digest.yml)가 필요로 하는 스코프만 허용하고
+/// 나머지 파일·스코프의 `write` 는 fail-closed로 차단한다.
+fn allowed_write_scopes_for(rel: &str) -> &'static [&'static str] {
+    match rel {
+        ".github/workflows/codeql.yml" => &["security-events"],
+        ".github/workflows/repos-bump.yml" => &["contents", "pull-requests"],
+        ".github/workflows/roadmap-digest.yml" => &["issues"],
+        _ => &[],
+    }
+}
+
+/// 단일행 `permissions: { scope: level, ... }` 흐름 매핑을 해석한다.
+/// 형식 오류·중첩 매핑은 fail-closed로 오류를 돌려준다.
+fn parse_yaml_permissions_flow_mapping(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(format!("단일행 `{{...}}` 흐름 매핑이어야 함: `{t}`"));
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts = split_top_level(inner, ',');
+    let last = parts.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            if idx == last {
+                continue;
+            }
+            return Err(format!("빈 흐름 매핑 항목: `{t}`"));
+        }
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut colon_pos = None;
+        for (ci, ch) in part.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            } else if ch == ':' {
+                colon_pos = Some(ci);
+                break;
+            }
+        }
+        let Some(ci) = colon_pos else {
+            return Err(format!("흐름 매핑 항목에 `:` 가 없음: `{part}`"));
+        };
+        let key = part[..ci].trim();
+        let val = part[ci + 1..].trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("흐름 매핑 항목의 키/값이 비어 있음: `{part}`"));
+        }
+        if key.contains(['{', '}']) || val.contains(['{', '}']) {
+            return Err(format!("중첩 흐름 매핑은 허용되지 않음: `{part}`"));
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    Ok(out)
+}
+
+/// `permissions` 항목 하나(`scope: level`)를 파일별 허용목록과 대조한다.
+fn check_permission_scope_entry(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    scope_raw: &str,
+    level_raw: &str,
+    errs: &mut Vec<String>,
+) {
+    let scope = match unquote_yaml_scalar(scope_raw.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 스코프 파싱 실패: {e} (#1001)"
+            ));
+            return;
+        }
+    };
+    let level = match unquote_yaml_scalar(level_raw.trim()) {
+        Ok(s) => s,
+        Err(e) => {
+            errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 권한 수준 파싱 실패: {e} (#1001)"
+            ));
+            return;
+        }
+    };
+    let scope = scope.trim();
+    let level = level.trim();
+    if scope.is_empty() || scope.chars().any(char::is_whitespace) {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions:` 스코프 이름이 유효하지 않음: `{scope_raw}` (#1001)"
+        ));
+        return;
+    }
+    match level.to_ascii_lowercase().as_str() {
+        "read" | "none" => {}
+        "write" => {
+            if !allowed_write_scopes_for(rel).contains(&scope) {
+                errs.push(format!(
+                    "{rel}:{line_no}: {context} `permissions.{scope}: write` 는 이 워크플로 파일의 쓰기 허용목록에 없음 (#1001)"
+                ));
+            }
+        }
+        _ => errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions.{scope}: {level}` 권한 수준은 허용되지 않음 (read/write/none 만 허용, #1001)"
+        )),
+    }
+}
+
+/// `permissions:` 스칼라가 `write-all` 인지 검사하고, 흐름 매핑은 파일별 스코프 허용목록으로 대조한다.
+/// 따옴표 스칼라는 복원해 비교하고, 블록 스칼라(`>`/`|` 등)는 호출부에서 fail-closed로 거부한다.
+fn check_permissions_write_all(
+    rel: &str,
+    line_no: usize,
+    context: &str,
+    val: &str,
+    errs: &mut Vec<String>,
+) {
+    let t = val.trim();
+    if t.is_empty() || is_yaml_block_scalar_header(t) {
+        return;
+    }
+    if t.starts_with('!') {
+        errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions: {t}` YAML 태그는 허용되지 않음 (#1001)"
+        ));
+        return;
+    }
+    if t.starts_with('{') {
+        match parse_yaml_permissions_flow_mapping(t) {
+            Ok(entries) => {
+                for (scope, level) in entries {
+                    check_permission_scope_entry(rel, line_no, context, &scope, &level, errs);
+                }
+            }
+            Err(e) => errs.push(format!(
+                "{rel}:{line_no}: {context} `permissions:` 흐름 매핑 파싱 실패: {e} (#1001)"
+            )),
+        }
+        return;
+    }
+    match unquote_yaml_scalar(t) {
+        Ok(decoded) => {
+            if decoded.trim().eq_ignore_ascii_case("write-all") {
+                errs.push(format!(
+                    "{rel}:{line_no}: {context} `permissions: write-all` 광역 권한은 금지됨 (#1001)"
+                ));
+            }
+        }
+        Err(e) => errs.push(format!(
+            "{rel}:{line_no}: {context} `permissions:` 스칼라 파싱 실패: {e} (#1001)"
+        )),
+    }
+}
+
+/// 최상위 `on:` 값의 흐름 시퀀스·스칼라·블록 스칼라를 해석해 `pull_request_target` 포함 여부를 검사한다.
+/// 블록 매핑(`on:` 값이 빈 경우)의 키는 호출부에서 별도로 검사한다.
+fn check_on_trigger_value(rel: &str, line_no: usize, val: &str, errs: &mut Vec<String>) {
+    let t = val.trim();
+    if t.is_empty() || is_yaml_block_scalar_header(t) {
+        return;
+    }
+    if t.starts_with('[') {
+        match parse_yaml_flow_sequence(t) {
+            Ok(items) => {
+                for item in items {
+                    if item.to_ascii_lowercase().contains("pull_request_target") {
+                        errs.push(format!(
+                            "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                        ));
+                    }
+                }
+            }
+            Err(e) => errs.push(format!(
+                "{rel}:{line_no}: `on:` 흐름 시퀀스 파싱 실패: {e} (#1001)"
+            )),
+        }
+        return;
+    }
+    if t.starts_with('{') {
+        errs.push(format!(
+            "{rel}:{line_no}: `on:` 흐름 매핑은 허용되지 않음 (명시적 `on:` 블록 매핑 필수, #1001)"
+        ));
+        return;
+    }
+    match unquote_yaml_scalar(t) {
+        Ok(decoded) => {
+            if decoded
+                .trim()
+                .to_ascii_lowercase()
+                .contains("pull_request_target")
+            {
+                errs.push(format!(
+                    "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                ));
+            }
+        }
+        Err(e) => errs.push(format!(
+            "{rel}:{line_no}: `on:` 스칼라 파싱 실패: {e} (#1001)"
+        )),
+    }
+}
+
+fn scan_yaml_file(
+    root: &Path,
+    path: &Path,
+    is_workflow: bool,
+    check_runs_image: bool,
+    errs: &mut Vec<String>,
+    checked_local: &mut BTreeSet<PathBuf>,
+    stack: &mut Vec<PathBuf>,
+) {
+    let rel = rel_path(root, path);
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{rel}: YAML 파일 읽기 실패: {e}"));
+            return;
+        }
+    };
+
+    if text.starts_with('\u{feff}')
+        || text.contains('\u{85}')
+        || text.contains('\u{2028}')
+        || text.contains('\u{2029}')
+        || text.replace("\r\n", "").contains('\r')
+    {
+        errs.push(format!(
+            "{rel}: BOM·NEL·단독 CR 등 비정준 줄바꿈/인코딩 표식은 허용되지 않음 (#1001)"
+        ));
+    }
+    let mut block_scalar_indent: Option<usize> = None;
+    let mut on_block_indent: Option<usize> = None;
+    let mut permissions_block: Option<(usize, &'static str)> = None;
+    let mut pending_uses_indent: Option<(usize, usize)> = None;
+    let mut saw_top_permissions = false;
+    let mut in_jobs = false;
+    let mut current_job_indent: Option<usize> = None;
+    let mut job_prop_indent: Option<usize> = None;
+    let mut uses_count = 0usize;
+    let mut runs_indent: Option<usize> = None;
+
+    // container block tracking: (container_key_indent, line_no, saw_image, direct_child_indent)
+    let mut container_block: Option<(usize, usize, bool, Option<usize>)> = None;
+    // services block tracking: (services_key_indent, line_no, saw_any_service, service_entry_indent)
+    let mut services_block: Option<(usize, usize, bool, Option<usize>)> = None;
+    let mut cur_service: Option<ServiceTrack> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let leading_len = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
+        let leading = &raw_line[..leading_len];
+        if leading.contains('\t') {
+            errs.push(format!("{rel}:{line_no}: YAML 탭 들여쓰기는 허용되지 않음"));
+            continue;
+        }
+        let indent = leading.len();
+
+        if let Some(base_indent) = block_scalar_indent {
+            if raw_line.trim().is_empty() || indent > base_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        let clean = strip_yaml_comment(raw_line).trim_end();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(oi) = on_block_indent {
+            // 들여쓰기 없는 블록 시퀀스(`on:\n- push`)는 indent == oi 목록 항목도 `on:` 소속으로 유지한다.
+            if indent < oi || (indent == oi && !trimmed.starts_with('-')) {
+                on_block_indent = None;
+            }
+        }
+        if let Some((p_indent, _)) = permissions_block {
+            if indent <= p_indent {
+                permissions_block = None;
+            }
+        }
+
+        if let Some((u_indent, u_line)) = pending_uses_indent {
+            if indent > u_indent && !trimmed.starts_with('-') && split_yaml_kv(trimmed).is_none() {
+                uses_count += 1;
+                validate_action_uses_ref(
+                    root,
+                    &rel,
+                    line_no,
+                    trimmed,
+                    is_workflow,
+                    &mut LocalScanState {
+                        errs: &mut *errs,
+                        checked_local: &mut *checked_local,
+                        stack: &mut *stack,
+                    },
+                );
+                pending_uses_indent = None;
+                continue;
+            } else {
+                errs.push(format!(
+                    "{rel}:{u_line}: `uses:` 다음 들여쓰기 줄에 액션 참조가 없음"
+                ));
+                pending_uses_indent = None;
+            }
+        }
+
+        if let Some(r_indent) = runs_indent {
+            if indent <= r_indent {
+                runs_indent = None;
+            }
+        }
+        if let Some((c_indent, c_line, c_saw, _)) = container_block {
+            if indent <= c_indent {
+                if !c_saw {
+                    errs.push(format!(
+                        "{rel}:{c_line}: `container:` 블록에 `image:` 다이제스트 고정 항목이 없음 (fail-closed, #1001)"
+                    ));
+                }
+                container_block = None;
+            }
+        }
+        if let Some(s_indent) = cur_service.as_ref().map(|s| s.indent) {
+            if indent <= s_indent {
+                flush_service_track(&rel, &mut cur_service, errs);
+            }
+        }
+        if let Some((s_indent, s_line, saw_any_svc, _)) = services_block {
+            if indent <= s_indent {
+                flush_service_track(&rel, &mut cur_service, errs);
+                if !saw_any_svc {
+                    errs.push(format!(
+                        "{rel}:{s_line}: `services:` 블록이 비어 있음 (fail-closed, #1001)"
+                    ));
+                }
+                services_block = None;
+            }
+        }
+
+        if trimmed == "?" || trimmed.starts_with("? ") || trimmed == "---" || trimmed == "..." {
+            errs.push(format!(
+                "{rel}:{line_no}: 비정준 YAML 구문(`?`/`---`/`...`)은 허용되지 않음: `{trimmed}`"
+            ));
+            continue;
+        }
+
+        let mut key_indent = indent;
+        let is_list_item = trimmed.starts_with('-');
+        let candidate = if let Some(after_dash) = trimmed.strip_prefix('-') {
+            let ws = after_dash.len() - after_dash.trim_start().len();
+            if ws > 0 {
+                key_indent = indent + 1 + ws;
+                after_dash.trim_start()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        if candidate.is_empty() || candidate == "-" {
+            continue;
+        }
+        if candidate.starts_with('?')
+            || candidate.starts_with('!')
+            || candidate.starts_with('"')
+            || candidate.starts_with('\'')
+            || candidate.starts_with('&')
+            || candidate.starts_with('*')
+            || has_yaml_anchor_token(candidate)
+        {
+            errs.push(format!(
+                "{rel}:{line_no}: 따옴표 매핑 키·태그·앵커·별칭은 허용되지 않음(정준 블록 스타일 필수): `{candidate}`"
+            ));
+            continue;
+        }
+
+        // `permissions:` 블록 매핑 자식 줄 검사(`permissions:\n  write-all` 평문 스칼라 차단 + 파일별 쓰기 스코프 허용목록).
+        if let Some((p_indent, ctx)) = permissions_block {
+            if indent > p_indent {
+                let Some((pk, pv)) = split_yaml_kv(candidate) else {
+                    errs.push(format!(
+                        "{rel}:{line_no}: {ctx} `permissions:` 블록 안의 비매핑 줄은 허용되지 않음: `{candidate}` (#1001)"
+                    ));
+                    continue;
+                };
+                check_permission_scope_entry(&rel, line_no, ctx, pk, pv, errs);
+                continue;
+            }
+        }
+
+        // 최상위 `on:` 블록 시퀀스(`on:\n  - pull_request_target`, `on:\n- pull_request_target`)도
+        // 트리거 목록이므로 검사한다. 비매핑·비목록 평문 스칼라 줄(`on:\n  pull_request_target`)도 차단한다.
+        if let Some(oi) = on_block_indent {
+            if indent >= oi && is_list_item {
+                let item = candidate.trim();
+                if is_yaml_block_scalar_header(item) {
+                    errs.push(format!(
+                        "{rel}:{line_no}: `on:` 목록 항목 블록 스칼라는 허용되지 않음 (#1001)"
+                    ));
+                    block_scalar_indent = Some(indent);
+                    continue;
+                }
+                match unquote_yaml_scalar(item) {
+                    Ok(decoded) => {
+                        if decoded.to_ascii_lowercase().contains("pull_request_target") {
+                            errs.push(format!(
+                                "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                            ));
+                        }
+                    }
+                    Err(e) => errs.push(format!(
+                        "{rel}:{line_no}: `on:` 목록 항목 파싱 실패: {e} (#1001)"
+                    )),
+                }
+                continue;
+            } else if indent > oi && !is_list_item && split_yaml_kv(candidate).is_none() {
+                if candidate
+                    .to_ascii_lowercase()
+                    .contains("pull_request_target")
+                {
+                    errs.push(format!(
+                        "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                    ));
+                }
+                errs.push(format!(
+                    "{rel}:{line_no}: `on:` 블록 안의 비매핑·비목록 평문 스칼라 줄은 허용되지 않음: `{candidate}` (#1001)"
+                ));
+                continue;
+            }
+        }
+
+        if indent == 0 {
+            in_jobs = false;
+            current_job_indent = None;
+            job_prop_indent = None;
+        } else if in_jobs {
+            if let Some(ji) = current_job_indent {
+                if indent <= ji && !is_list_item {
+                    current_job_indent = Some(indent);
+                    job_prop_indent = None;
+                }
+            } else if !is_list_item {
+                current_job_indent = Some(indent);
+                job_prop_indent = None;
+            }
+        }
+
+        let Some((k_raw, v_raw)) = split_yaml_kv(candidate) else {
+            if container_block.is_some() || services_block.is_some() {
+                errs.push(format!(
+                    "{rel}:{line_no}: `container`/`services` 블록 내부에 비매핑 줄은 허용되지 않음: `{candidate}`"
+                ));
+            }
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+        if key == "<<" || key.contains('"') || key.contains('\'') {
+            errs.push(format!(
+                "{rel}:{line_no}: 병합 키(`<<`) 또는 따옴표 포함 키는 허용되지 않음: `{candidate}`"
+            ));
+            continue;
+        }
+
+        if has_unquoted_flow_brace(candidate) {
+            let allowed_perm_flow = key == "permissions" && val.starts_with('{');
+            if !allowed_perm_flow {
+                errs.push(format!(
+                    "{rel}:{line_no}: YAML 흐름 매핑(`{{...}}`)은 허용되지 않음(정준 블록 스타일만 허용): `{candidate}`"
+                ));
+                continue;
+            }
+        }
+
+        if indent == 0 {
+            if key == "permissions" {
+                saw_top_permissions = true;
+                check_permissions_write_all(&rel, line_no, "최상위", val, errs);
+                if val.is_empty() {
+                    permissions_block = Some((key_indent, "최상위"));
+                }
+            } else if key == "on" {
+                check_on_trigger_value(&rel, line_no, val, errs);
+                if val.is_empty() {
+                    on_block_indent = Some(indent);
+                }
+            } else if key == "jobs" {
+                in_jobs = true;
+            } else if key == "pull_request_target" {
+                errs.push(format!(
+                    "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+                ));
+            }
+        } else if key == "pull_request_target" && !in_jobs {
+            errs.push(format!(
+                "{rel}:{line_no}: `pull_request_target` 트리거는 공급망 보안 정책상 금지됨"
+            ));
+        }
+
+        if is_yaml_block_scalar_header(val) {
+            if matches!(
+                key,
+                "uses" | "container" | "services" | "image" | "on" | "permissions"
+            ) {
+                errs.push(format!(
+                    "{rel}:{line_no}: `{key}: {val}` 블록 스칼라는 허용되지 않음 (#1001)"
+                ));
+            }
+            block_scalar_indent = Some(key_indent);
+            continue;
+        }
+
+        // Inside `container:` block: direct child `image:` only
+        if let Some((c_indent, _, ref mut c_saw, ref mut child_indent)) = container_block {
+            if indent > c_indent {
+                let ci = *child_indent.get_or_insert(key_indent);
+                if key_indent == ci && key == "image" {
+                    if *c_saw {
+                        errs.push(format!(
+                            "{rel}:{line_no}: `container:` 블록에 중복된 `image:` 키가 있음 (#1001)"
+                        ));
+                    }
+                    validate_image_digest(&rel, line_no, "container", val, errs);
+                    *c_saw = true;
+                    continue;
+                }
+            }
+        }
+
+        // Inside `services:` block: service header + direct child `image:` per service
+        if let Some((s_indent, _, ref mut saw_any_svc, ref mut svc_indent_opt)) = services_block {
+            if indent > s_indent {
+                let svc_indent = *svc_indent_opt.get_or_insert(key_indent);
+                if key_indent == svc_indent {
+                    if is_list_item {
+                        errs.push(format!(
+                            "{rel}:{line_no}: `services:` 하위 항목은 서비스 이름 매핑이어야 함: `{trimmed}`"
+                        ));
+                        continue;
+                    }
+                    flush_service_track(&rel, &mut cur_service, errs);
+                    *saw_any_svc = true;
+                    if !val.is_empty() {
+                        errs.push(format!(
+                            "{rel}:{line_no}: `services.{key}` 는 `image:` 를 포함한 블록 매핑이어야 함 (`{val}`)"
+                        ));
+                        continue;
+                    }
+                    cur_service = Some(ServiceTrack {
+                        name: key.to_string(),
+                        indent: key_indent,
+                        line_no,
+                        saw_image: false,
+                        child_indent: None,
+                    });
+                    continue;
+                } else if let Some(ref mut svc) = cur_service {
+                    if indent > svc.indent {
+                        let sci = *svc.child_indent.get_or_insert(key_indent);
+                        if key_indent == sci && key == "image" {
+                            if svc.saw_image {
+                                errs.push(format!(
+                                    "{rel}:{line_no}: `services.{}` 에 중복된 `image:` 키가 있음 (#1001)",
+                                    svc.name
+                                ));
+                            }
+                            let ctx = format!("services.{}", svc.name);
+                            validate_image_digest(&rel, line_no, &ctx, val, errs);
+                            svc.saw_image = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Job-level direct properties (`container:` / `services:` / `permissions:` etc.)
+        if is_workflow && in_jobs && !is_list_item {
+            if let Some(ji) = current_job_indent {
+                if key_indent > ji {
+                    let jpi = *job_prop_indent.get_or_insert(key_indent);
+                    if key_indent == jpi && key == "permissions" {
+                        check_permissions_write_all(&rel, line_no, "작업(job)", val, errs);
+                        if val.is_empty() {
+                            permissions_block = Some((key_indent, "작업(job)"));
+                        }
+                    }
+                    if key_indent == jpi && (key == "container" || key == "services") {
+                        if key == "container" {
+                            if val.is_empty() {
+                                container_block = Some((key_indent, line_no, false, None));
+                            } else {
+                                validate_image_digest(&rel, line_no, "container", val, errs);
+                            }
+                        } else if val.is_empty() {
+                            services_block = Some((key_indent, line_no, false, None));
+                        } else {
+                            errs.push(format!(
+                                "{rel}:{line_no}: `services:` 는 서비스 정의 블록 매핑이어야 함 (`{val}`, #1001)"
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if check_runs_image && key == "runs" {
+            runs_indent = Some(indent);
+            continue;
+        }
+        if key == "uses" {
+            if val.is_empty() {
+                pending_uses_indent = Some((key_indent, line_no));
+            } else {
+                uses_count += 1;
+                validate_action_uses_ref(
+                    root,
+                    &rel,
+                    line_no,
+                    val,
+                    is_workflow,
+                    &mut LocalScanState {
+                        errs: &mut *errs,
+                        checked_local: &mut *checked_local,
+                        stack: &mut *stack,
+                    },
+                );
+            }
+            continue;
+        }
+        if check_runs_image && key == "image" && runs_indent.is_some_and(|r| indent > r) {
+            let action_dir = path.parent().unwrap_or(root);
+            validate_runs_image(&rel, line_no, action_dir, val, errs);
+        }
+    }
+
+    if let Some((_, u_line)) = pending_uses_indent {
+        errs.push(format!("{rel}:{u_line}: 파일 끝 `uses:` 에 값이 없음"));
+    }
+    if let Some((_, c_line, c_saw, _)) = container_block {
+        if !c_saw {
+            errs.push(format!(
+                "{rel}:{c_line}: `container:` 블록에 `image:` 다이제스트 고정 항목이 없음 (fail-closed, #1001)"
+            ));
+        }
+    }
+    flush_service_track(&rel, &mut cur_service, errs);
+    if let Some((_, s_line, saw_any_svc, _)) = services_block {
+        if !saw_any_svc {
+            errs.push(format!(
+                "{rel}:{s_line}: `services:` 블록이 비어 있음 (fail-closed, #1001)"
+            ));
+        }
+    }
+    if is_workflow {
+        if !saw_top_permissions {
+            errs.push(format!("{rel}: 최상위 명시 `permissions:` 블록이 없음"));
+        }
+        if uses_count == 0 {
+            errs.push(format!(
+                "{rel}: 워크플로에 `uses:` 스텝이 0개임 (공허 워크플로 차단)"
+            ));
+        }
+    }
+}
+
+fn check_workflows_and_dockerfiles(root: &Path, errs: &mut Vec<String>) {
+    let root_dockerfile = root.join("Dockerfile");
+    if fs::symlink_metadata(&root_dockerfile).is_ok() {
+        if fs::symlink_metadata(&root_dockerfile).is_ok_and(|m| m.file_type().is_symlink()) {
+            errs.push("Dockerfile: 심볼릭 링크는 허용되지 않음 (#1001)".to_string());
+        } else if root_dockerfile.is_file() {
+            validate_dockerfile("Dockerfile", &root_dockerfile, errs);
+        }
+    }
+    let wf_dir = root.join(".github").join("workflows");
+    if !wf_dir.exists() {
+        errs.push(".github/workflows 디렉터리가 없음 (#1001)".to_string());
+        return;
+    }
+    let rd = match fs::read_dir(&wf_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            errs.push(format!(".github/workflows 디렉터리를 읽지 못함: {e}"));
+            return;
+        }
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in rd {
+        match entry {
+            Ok(ent) => {
+                let p = ent.path();
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        errs.push(format!(
+                            "{}: 워크플로 심볼릭 링크는 허용되지 않음 (#1001)",
+                            rel_path(root, &p)
+                        ));
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        if ext == "yml" || ext == "yaml" {
+                            files.push(p);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => errs.push(format!(
+                        ".github/workflows 항목 메타데이터 읽기 실패 ({}): {e}",
+                        rel_path(root, &p)
+                    )),
+                }
+            }
+            Err(e) => errs.push(format!(".github/workflows 항목 읽기 실패: {e}")),
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        errs.push(".github/workflows 에 워크플로 파일(*.yml/*.yaml)이 없음".to_string());
+        return;
+    }
+    let mut checked_local: BTreeSet<PathBuf> = BTreeSet::new();
+    for f in &files {
+        let mut stack: Vec<PathBuf> = Vec::new();
+        scan_yaml_file(root, f, true, false, errs, &mut checked_local, &mut stack);
+    }
+}
+
+#[derive(Default)]
+struct DependabotEntry {
+    ecosystem: String,
+    directory: String,
+    target_branch: String,
+    interval: String,
+    seen_keys: BTreeSet<String>,
+    seen_schedule_keys: BTreeSet<String>,
+    seen_commit_msg_keys: BTreeSet<String>,
+    groups: BTreeMap<String, BTreeSet<String>>,
+    seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// `lower` 안에 자동 병합 금지 토큰(`auto-merge`/`automerge`)이 식별자 경계에서
+/// 정확히 나타나는지 본다. 식별자 문자(`[a-z0-9_-]`) 안의 부분 문자열은 잡지 않으므로
+/// `patterns: ["auto-merge-helper"]` 같은 무관한 의존성·패턴 이름은 허용하고,
+/// `auto-merge: true`·`automerge: true`·`"auto-merge"`·`"auto-merge*"` 처럼 자동 병합을
+/// 설정하는 정확한 토큰만 거부한다 (#1155 validNB-1).
+fn has_auto_merge_token(lower: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let bytes = lower.as_bytes();
+    for needle in ["auto-merge", "automerge"] {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(needle) {
+            let start = from + pos;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
+    let alt = root.join(".github").join("dependabot.yaml");
+    if fs::symlink_metadata(&alt).is_ok() {
+        errs.push(
+            ".github/dependabot.yaml 대신 정준 경로 `.github/dependabot.yml` 만 사용해야 함 (#1001)"
+                .to_string(),
+        );
+    }
+    let path = root.join(".github").join("dependabot.yml");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        errs.push(".github/dependabot.yml: 심볼릭 링크는 허용되지 않음 (#1001)".to_string());
+        return;
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!(".github/dependabot.yml 을 읽지 못함: {e}"));
+            return;
+        }
+    };
+
+    let mut seen_top_keys: BTreeSet<String> = BTreeSet::new();
+    let mut version_ok = false;
+    let mut in_updates = false;
+    let mut entries: Vec<DependabotEntry> = Vec::new();
+    let mut in_schedule = false;
+    let mut schedule_indent = 0usize;
+    let mut in_groups = false;
+    let mut groups_indent = 0usize;
+    let mut cur_group: Option<(String, usize)> = None;
+    let mut in_patterns = false;
+    let mut patterns_indent = 0usize;
+    let mut entry_dash_indent: Option<usize> = None;
+    let mut in_commit_message = false;
+    let mut commit_message_indent = 0usize;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let leading_len = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
+        let leading = &raw_line[..leading_len];
+        if leading.contains('\t') {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: YAML 탭 들여쓰기는 허용되지 않음"
+            ));
+            continue;
+        }
+        let clean = strip_yaml_comment(raw_line).trim_end();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = leading.len();
+        let lower = trimmed.to_ascii_lowercase();
+        if has_auto_merge_token(&lower) {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: 자동 병합(`auto-merge`) 설정은 금지됨: `{trimmed}`"
+            ));
+        }
+        if trimmed == "---"
+            || trimmed == "..."
+            || trimmed.starts_with('?')
+            || trimmed.starts_with('!')
+            || has_yaml_anchor_token(trimmed)
+            || has_unquoted_flow_brace(trimmed)
+        {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: 흐름 매핑·앵커·별칭·다중 문서는 허용되지 않음(정준 블록 스타일만 허용): `{trimmed}`"
+            ));
+            continue;
+        }
+
+        if indent == 0 {
+            in_updates = false;
+            in_schedule = false;
+            in_groups = false;
+            cur_group = None;
+            in_patterns = false;
+            in_commit_message = false;
+            entry_dash_indent = None;
+            let Some((k, v)) = split_yaml_kv(trimmed) else {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 최상위 `key: value` 형식이 아님: `{trimmed}`"
+                ));
+                continue;
+            };
+            let key = match unquote_yaml_scalar(k) {
+                Ok(s) => s,
+                Err(e) => {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: 키 파싱 실패: {e}"
+                    ));
+                    continue;
+                }
+            };
+            let key = key.trim();
+            if !seen_top_keys.insert(key.to_string()) {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 최상위 중복 키 `{key}` 는 허용되지 않음 (#1001)"
+                ));
+                continue;
+            }
+            let val = match unquote_yaml_scalar(v) {
+                Ok(s) => s,
+                Err(e) => {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: 값 파싱 실패: {e}"
+                    ));
+                    continue;
+                }
+            };
+            let val = val.trim();
+            match key {
+                "version" if val == "2" => version_ok = true,
+                "version" => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 최상위 `version` 은 `2` 여야 함 (got `{val}`)"
+                )),
+                "updates" if val.is_empty() => in_updates = true,
+                "updates" => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `updates:` 는 블록 목록이어야 함"
+                )),
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 허용되지 않은 최상위 키 `{other}` (allowlist: version, updates)"
+                )),
+            }
+            continue;
+        }
+        if !in_updates {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `updates:` 밖의 들여쓰기 항목은 허용되지 않음: `{trimmed}`"
+            ));
+            continue;
+        }
+
+        if let Some(after_dash) = trimmed.strip_prefix('-') {
+            let ws = after_dash.len() - after_dash.trim_start().len();
+            let item = after_dash.trim_start();
+            if ws == 0 || item.is_empty() {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 잘못된 목록 항목 `{trimmed}`"
+                ));
+                continue;
+            }
+            // `patterns:` 와 같은 들여쓰기의 들여쓰기 없는 블록 시퀀스(`indent == patterns_indent`)도 유효한 YAML이다.
+            if in_patterns && indent >= patterns_indent {
+                if let (Some(ent), Some((gname, _))) = (entries.last_mut(), cur_group.as_ref()) {
+                    match unquote_yaml_scalar(item) {
+                        Ok(pat) => {
+                            let pat = pat.trim();
+                            if pat.is_empty() {
+                                errs.push(format!(
+                                    ".github/dependabot.yml:{line_no}: 빈 `patterns` 항목은 허용되지 않음"
+                                ));
+                            } else {
+                                ent.groups
+                                    .entry(gname.clone())
+                                    .or_default()
+                                    .insert(pat.to_string());
+                            }
+                        }
+                        Err(e) => errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `patterns` 항목 파싱 실패: {e}"
+                        )),
+                    }
+                }
+                continue;
+            }
+            if let Some((k, v)) = split_yaml_kv(item) {
+                let key = match unquote_yaml_scalar(k) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: 키 파싱 실패: {e}"
+                        ));
+                        continue;
+                    }
+                };
+                let key = key.trim();
+                if key == "package-ecosystem" && entry_dash_indent.is_none_or(|d| indent == d) {
+                    let eco = match unquote_yaml_scalar(v) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            errs.push(format!(
+                                ".github/dependabot.yml:{line_no}: 생태계 값 파싱 실패: {e}"
+                            ));
+                            continue;
+                        }
+                    };
+                    let mut ent = DependabotEntry {
+                        ecosystem: eco.trim().to_string(),
+                        ..DependabotEntry::default()
+                    };
+                    ent.seen_keys.insert("package-ecosystem".to_string());
+                    entries.push(ent);
+                    entry_dash_indent = Some(indent);
+                    in_schedule = false;
+                    in_groups = false;
+                    cur_group = None;
+                    in_patterns = false;
+                    in_commit_message = false;
+                    continue;
+                }
+            }
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: 지원하지 않는 업데이트 목록 항목(항목은 `- package-ecosystem:` 으로 시작해야 함): `{trimmed}`"
+            ));
+            continue;
+        }
+
+        if in_patterns && indent <= patterns_indent {
+            in_patterns = false;
+        }
+        if let Some((_, g_indent)) = cur_group {
+            if indent <= g_indent {
+                cur_group = None;
+            }
+        }
+        if in_groups && indent <= groups_indent {
+            in_groups = false;
+        }
+        if in_schedule && indent <= schedule_indent {
+            in_schedule = false;
+        }
+        if in_commit_message && indent <= commit_message_indent {
+            in_commit_message = false;
+        }
+
+        let Some(ent) = entries.last_mut() else {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `updates` 항목은 `- package-ecosystem:` 목록이어야 함: `{trimmed}`"
+            ));
+            continue;
+        };
+        let Some((k, v)) = split_yaml_kv(trimmed) else {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `key: value` 형식이 아님: `{trimmed}`"
+            ));
+            continue;
+        };
+        let key = match unquote_yaml_scalar(k) {
+            Ok(s) => s,
+            Err(e) => {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: 키 파싱 실패: {e}"
+                ));
+                continue;
+            }
+        };
+        let key = key.trim();
+        let val_raw = v.trim();
+        if is_yaml_block_scalar_header(val_raw) {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: 블록 스칼라(`{key}: {val_raw}`)는 허용되지 않음"
+            ));
+            continue;
+        }
+
+        if in_schedule && indent > schedule_indent {
+            if !ent.seen_schedule_keys.insert(key.to_string()) {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `schedule` 내 중복 키 `{key}` 는 허용되지 않음"
+                ));
+                continue;
+            }
+            let val = match unquote_yaml_scalar(val_raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: 값 파싱 실패: {e}"
+                    ));
+                    continue;
+                }
+            };
+            match key {
+                "interval" => ent.interval = val.trim().to_string(),
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `schedule` 에 허용되지 않은 키 `{other}` (allowlist: interval)"
+                )),
+            }
+            continue;
+        }
+        if in_commit_message && indent > commit_message_indent {
+            if !ent.seen_commit_msg_keys.insert(key.to_string()) {
+                errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `commit-message` 내 중복 키 `{key}` 는 허용되지 않음"
+                ));
+                continue;
+            }
+            let val = match unquote_yaml_scalar(val_raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: 값 파싱 실패: {e}"
+                    ));
+                    continue;
+                }
+            };
+            match key {
+                "prefix" => {
+                    if val.trim().is_empty() {
+                        errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `commit-message.prefix` 가 비어 있음"
+                        ));
+                    }
+                }
+                other => errs.push(format!(
+                    ".github/dependabot.yml:{line_no}: `commit-message` 에 허용되지 않은 키 `{other}` (allowlist: prefix)"
+                )),
+            }
+            continue;
+        }
+        if in_groups && indent > groups_indent {
+            if cur_group.is_none() {
+                if !val_raw.is_empty() {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `groups` 항목 `{key}` 는 블록 매핑이어야 함"
+                    ));
+                    continue;
+                }
+                if ent.groups.contains_key(key) {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `groups` 내 중복 그룹명 `{key}` 는 허용되지 않음"
+                    ));
+                    continue;
+                }
+                cur_group = Some((key.to_string(), indent));
+                ent.groups.entry(key.to_string()).or_default();
+            } else if let Some((gname, _)) = cur_group.as_ref() {
+                if !ent
+                    .seen_group_subkeys
+                    .entry(gname.clone())
+                    .or_default()
+                    .insert(key.to_string())
+                {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `groups.{gname}` 내 중복 키 `{key}` 는 허용되지 않음"
+                    ));
+                    continue;
+                }
+                if key == "patterns" {
+                    if val_raw.is_empty() {
+                        in_patterns = true;
+                        patterns_indent = indent;
+                    } else {
+                        match parse_yaml_flow_sequence(val_raw) {
+                            Ok(items) if !items.is_empty() => {
+                                let set = ent.groups.entry(gname.clone()).or_default();
+                                for item in items {
+                                    set.insert(item);
+                                }
+                            }
+                            Ok(_) => errs.push(format!(
+                                ".github/dependabot.yml:{line_no}: `groups.{gname}.patterns` 흐름 시퀀스가 비어 있음"
+                            )),
+                            Err(e) => errs.push(format!(
+                                ".github/dependabot.yml:{line_no}: `patterns` 흐름 시퀀스 파싱 실패: {e}"
+                            )),
+                        }
+                    }
+                } else {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `groups.{gname}` 에 허용되지 않은 키 `{key}` (allowlist: patterns)"
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if !ent.seen_keys.insert(key.to_string()) {
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: updates 항목 내 중복 키 `{key}` 는 허용되지 않음 (#1001)"
+            ));
+            continue;
+        }
+        let val = if val_raw.is_empty() {
+            String::new()
+        } else {
+            match unquote_yaml_scalar(val_raw) {
+                Ok(s) => s.trim().to_string(),
+                Err(e) => {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: 값 파싱 실패: {e}"
+                    ));
+                    continue;
+                }
+            }
+        };
+
+        match key {
+            "directory" => ent.directory = val,
+            "target-branch" => ent.target_branch = val,
+            "schedule" if val_raw.is_empty() => {
+                in_schedule = true;
+                schedule_indent = indent;
+            }
+            "schedule" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `schedule:` 는 블록 매핑이어야 함 (`{val_raw}`)"
+            )),
+            "groups" if val_raw.is_empty() => {
+                in_groups = true;
+                groups_indent = indent;
+            }
+            "groups" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `groups:` 는 블록 매핑이어야 함 (`{val_raw}`)"
+            )),
+            "commit-message" if val_raw.is_empty() => {
+                in_commit_message = true;
+                commit_message_indent = indent;
+            }
+            "commit-message" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `commit-message:` 는 블록 매핑이어야 함 (`{val_raw}`)"
+            )),
+            "open-pull-requests-limit" => {
+                if val.is_empty() || !matches!(val.parse::<u32>(), Ok(1..=10)) {
+                    errs.push(format!(
+                        ".github/dependabot.yml:{line_no}: `open-pull-requests-limit` 은 1..=10 양의 정수여야 함 (`{val}`)"
+                    ));
+                }
+            }
+            other => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: updates 항목에 허용되지 않은 키 `{other}` (allowlist: package-ecosystem, directory, target-branch, schedule, open-pull-requests-limit, commit-message, groups)"
+            )),
+        }
+    }
+
+    if !version_ok {
+        errs.push(".github/dependabot.yml 에 `version: 2` 가 없음".to_string());
+    }
+
+    const REQUIRED_ECOSYSTEMS: &[&str] = &["cargo", "github-actions", "docker"];
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ent in &entries {
+        if ent.ecosystem.is_empty() {
+            errs.push(
+                ".github/dependabot.yml updates 항목에 `package-ecosystem` 이 없음".to_string(),
+            );
+            continue;
+        }
+        if !REQUIRED_ECOSYSTEMS.contains(&ent.ecosystem.as_str()) {
+            errs.push(format!(
+                ".github/dependabot.yml 에 허용되지 않은 `package-ecosystem: \"{}\"` 항목이 있음",
+                ent.ecosystem
+            ));
+            continue;
+        }
+        *counts.entry(ent.ecosystem.clone()).or_insert(0) += 1;
+        if ent.directory != "/" {
+            errs.push(format!(
+                ".github/dependabot.yml `{}` 항목의 `directory` 가 `\"/\"` 가 아님 ({:?})",
+                ent.ecosystem, ent.directory
+            ));
+        }
+        if ent.target_branch != "develop" {
+            errs.push(format!(
+                ".github/dependabot.yml `{}` 항목의 `target-branch` 가 `\"develop\"` 이 아님 ({:?})",
+                ent.ecosystem, ent.target_branch
+            ));
+        }
+        if ent.interval != "weekly" {
+            errs.push(format!(
+                ".github/dependabot.yml `{}` 항목의 `schedule.interval` 이 `\"weekly\"` 가 아님 ({:?})",
+                ent.ecosystem, ent.interval
+            ));
+        }
+        for (gname, pats) in &ent.groups {
+            if pats.is_empty() {
+                errs.push(format!(
+                    ".github/dependabot.yml `{}` 항목의 그룹 `{gname}` 에 비어 있지 않은 `patterns` 가 없음",
+                    ent.ecosystem
+                ));
+            }
+        }
+        if ent.ecosystem == "cargo" {
+            let has_group = ent
+                .groups
+                .get("rustcrypto-digest")
+                .is_some_and(|s| s.contains("sha2") && s.contains("md-5"));
+            if !has_group {
+                errs.push(
+                    ".github/dependabot.yml `cargo` 항목에 `rustcrypto-digest` 그룹(`sha2`, `md-5`)이 없음"
+                        .to_string(),
+                );
+            }
+        }
+        if ent.ecosystem == "github-actions" {
+            let has_group = ent
+                .groups
+                .get("codeql-action")
+                .is_some_and(|s| s.contains("github/codeql-action/*"));
+            if !has_group {
+                errs.push(
+                    ".github/dependabot.yml `github-actions` 항목에 `codeql-action` 그룹(`github/codeql-action/*`)이 없음"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    for req_eco in REQUIRED_ECOSYSTEMS {
+        let count = counts.get(*req_eco).copied().unwrap_or(0);
+        if count == 0 {
+            errs.push(format!(
+                ".github/dependabot.yml 에 `package-ecosystem: \"{req_eco}\"` 항목이 없음"
+            ));
+        } else if count > 1 {
+            errs.push(format!(
+                ".github/dependabot.yml `{req_eco}` 항목이 중복({count}개) — 생태계별 하나만 허용"
+            ));
+        }
+    }
+}
+
+fn collect_cargo_config_paths(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    errs: &mut Vec<String>,
+) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            errs.push(format!(
+                "{}: Cargo config 탐색을 위한 디렉터리 읽기 실패: {e}",
+                rel_path(root, dir)
+            ));
+            return;
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errs.push(format!(
+                    "{}: Cargo config 탐색 항목 읽기 실패: {e}",
+                    rel_path(root, dir)
+                ));
+                continue;
+            }
+        };
+        let p = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                errs.push(format!(
+                    "{}: Cargo config 탐색 파일 형식 확인 실패: {e}",
+                    rel_path(root, &p)
+                ));
+                continue;
+            }
+        };
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        let is_cargo_dir_name = name.eq_ignore_ascii_case(".cargo");
+        let is_cargo_config_name =
+            name.eq_ignore_ascii_case("config.toml") || name.eq_ignore_ascii_case("config");
+        if name.eq_ignore_ascii_case("rust-toolchain") {
+            errs.push(format!(
+                "{}: 레거시 `rust-toolchain` 파일은 허용되지 않음 (루트 `rust-toolchain.toml` 만 허용, #1001)",
+                rel_path(root, &p)
+            ));
+        } else if name.eq_ignore_ascii_case("rust-toolchain.toml") {
+            if dir != root {
+                errs.push(format!(
+                    "{}: 하위 디렉터리 `rust-toolchain.toml` 오버라이드는 허용되지 않음 (루트 `rust-toolchain.toml` 만 허용, #1001)",
+                    rel_path(root, &p)
+                ));
+            } else if ft.is_symlink() {
+                errs.push("rust-toolchain.toml: 심볼릭 링크는 허용되지 않음 (#1001)".to_string());
+            } else if name.as_ref() != "rust-toolchain.toml" {
+                errs.push(format!(
+                    "{}: 대소문자 변형 툴체인 파일명은 허용되지 않음 (`rust-toolchain.toml` 만 허용, #1001)",
+                    rel_path(root, &p)
+                ));
+            }
+        }
+        if is_cargo_dir_name && name.as_ref() != ".cargo" {
+            errs.push(format!(
+                "{}: 대소문자 변형 `.cargo` 경로는 허용되지 않음 (#1001)",
+                rel_path(root, &p)
+            ));
+            continue;
+        }
+        if ft.is_symlink()
+            && (is_cargo_dir_name
+                || is_cargo_config_name
+                || dir
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".cargo"))
+                || p.is_dir())
+        {
+            if dir == root.join("crates") {
+                // crates/ 바로 아래 심볼릭 링크(끊긴 것 포함)는 워크스페이스 멤버 검사에서 거부한다.
+                continue;
+            }
+            errs.push(format!(
+                "{}: `.cargo`/디렉터리 심볼릭 링크는 허용되지 않음 (#1001)",
+                rel_path(root, &p)
+            ));
+            continue;
+        }
+        if ft.is_dir() {
+            // `.git`·`target` 만 스킵한다. `build`·`.lake`·`.klaw-bin` 도 Cargo 가 설정을 읽는
+            // 디렉터리이므로 하위 `.cargo/config.toml` 을 빠짐없이 검사한다 (#1001).
+            if matches!(name.to_ascii_lowercase().as_str(), ".git" | "target") {
+                continue;
+            }
+            collect_cargo_config_paths(&p, root, out, errs);
+        } else if dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".cargo"))
+        {
+            if !is_cargo_config_name {
+                errs.push(format!(
+                    "{}: `.cargo` 내부에 허용되지 않은 파일 `{name}` (allowlist: config.toml, config; credentials 등 금지, #1001)",
+                    rel_path(root, &p)
+                ));
+            } else if name.as_ref() != "config.toml" && name.as_ref() != "config" {
+                errs.push(format!(
+                    "{}: 대소문자 변형 Cargo 설정 파일명은 허용되지 않음 (`config.toml` 또는 `config` 만 허용, #1001)",
+                    rel_path(root, &p)
+                ));
+            } else if ft.is_file() {
+                out.push(p);
+            } else {
+                errs.push(format!(
+                    "{}: `.cargo` 설정 항목은 일반 파일이어야 함 (#1001)",
+                    rel_path(root, &p)
+                ));
+            }
+        }
+    }
+}
+
+fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    collect_cargo_config_paths(root, root, &mut config_paths, errs);
+    config_paths.sort();
+    for path in config_paths {
+        let rel = rel_path(root, &path);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errs.push(format!("{rel} 읽기 실패: {e}"));
+                continue;
+            }
+        };
+        let doc = match parse_manifest(&text) {
+            Ok(d) => d,
+            Err(e) => {
+                errs.push(format!("{rel} 파싱 실패: {e}"));
+                continue;
+            }
+        };
+        const ALLOWED_NET_KEYS: &[&str] = &[
+            "offline",
+            "git-fetch-with-cli",
+            "retry",
+            "git-low-speed-limit",
+        ];
+        for arr_sec in doc.array_counts.keys() {
+            errs.push(format!(
+                "{rel}: 배열 표제 `[[{arr_sec}]]` 는 허용되지 않음 (config allowlist: `[net]` 만 허용, #1001)"
+            ));
+        }
+        for (full, val) in flatten_all_doc_paths(&doc) {
+            if full.first().map(String::as_str) != Some("net") {
+                errs.push(format!(
+                    "{rel}: `[{}]` 설정은 허용되지 않음 (config allowlist: `[net]` 만 허용; `[source.*]` 소스 대체·`[build]` `rustflags`/`rustc-wrapper`·`[registries]` 금지, #1001)",
+                    full.join(".")
+                ));
+                continue;
+            }
+            if full.len() == 1 {
+                continue;
+            }
+            if full.len() != 2 || !ALLOWED_NET_KEYS.contains(&full[1].as_str()) {
+                errs.push(format!(
+                    "{rel}: `[net]` 키 `{}` 는 허용되지 않음 (allowlist: {}, #1001)",
+                    full[1..].join("."),
+                    ALLOWED_NET_KEYS.join(", ")
+                ));
+                continue;
+            }
+            let type_ok = match full[1].as_str() {
+                "offline" | "git-fetch-with-cli" => matches!(val, TomlVal::Bool(_)),
+                "retry" | "git-low-speed-limit" => matches!(val, TomlVal::Int(n) if n >= 0),
+                _ => false,
+            };
+            if !type_ok {
+                errs.push(format!(
+                    "{rel}: `[net]` 키 `{}` 값 형식이 올바르지 않음 (#1001)",
+                    full[1]
+                ));
+            }
+        }
+    }
+}
+
 /// 저장소 루트 하나를 검사해 위반 사유 목록을 돌려준다(빈 목록이면 통과, 시스템 시계 미의존 `INV-06`).
 #[allow(dead_code)]
 pub fn check_root(root: &Path) -> Vec<String> {
@@ -1151,6 +4609,11 @@ pub fn check_root(root: &Path) -> Vec<String> {
 /// 기준일 `today`(`Some(date)` 이면 `deny.toml` `ignore.expiry < date` 만료 경과도 함께 거부)로 저장소 루트를 검사한다.
 pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
+
+    // 0. 워크플로·Dockerfile·Dependabot·Cargo 설정 allowlist 검사 (#1001).
+    check_workflows_and_dockerfiles(root, &mut errs);
+    check_dependabot(root, &mut errs);
+    check_cargo_config(root, &mut errs);
 
     // 1. 루트 매니페스트와 워크스페이스 의존성.
     let root_doc = match fs::read_to_string(root.join("Cargo.toml")) {
@@ -1168,18 +4631,102 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
     };
     let mut ws_deps: BTreeMap<String, DepSpec> = BTreeMap::new();
     if let Some(doc) = &root_doc {
-        if !doc.sections.contains_key("workspace") {
+        check_no_patch_or_replace("루트 Cargo.toml", doc, &mut errs);
+        if let Some(top) = doc.sections.get("") {
+            for k in top.keys() {
+                let first = split_toml_key_segments(k)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                if !matches!(
+                    first.as_str(),
+                    "workspace" | "profile" | "patch" | "replace"
+                ) {
+                    errs.push(format!(
+                        "루트 Cargo.toml 최상위에 허용되지 않은 키 `{k}` 가 있음 (#1001)"
+                    ));
+                }
+            }
+        }
+        if doc.sections.contains_key("package") {
+            errs.push(
+                "루트 Cargo.toml 에 [package] 가 있음 (가상 워크스페이스 전용이어야 함, #1001)"
+                    .to_string(),
+            );
+        }
+        for sec in doc.sections.keys() {
+            let segs = split_toml_key_segments(sec);
+            if let Some(first) = segs.first().map(String::as_str) {
+                if is_dep_kind_seg(first) || first == "target" {
+                    errs.push(format!(
+                        "루트 Cargo.toml 은 가상 워크스페이스이므로 `[{sec}]` 를 직접 선언할 수 없음 (#1001)"
+                    ));
+                }
+            }
+        }
+        let ws_leaves: Vec<(Vec<String>, TomlVal)> = flatten_all_doc_paths(doc)
+            .into_iter()
+            .filter(|(p, _)| p.first().map(String::as_str) == Some("workspace"))
+            .collect();
+        if ws_leaves.is_empty() && !doc.sections.contains_key("workspace") {
             errs.push("루트 Cargo.toml 에 [workspace] 가 없음".to_string());
+        } else {
+            let has_resolver_2 = ws_leaves
+                .iter()
+                .any(|(p, v)| p.len() == 2 && p[1] == "resolver" && val_str(v) == Some("2"));
+            if !has_resolver_2 {
+                errs.push("루트 Cargo.toml [workspace] 에 `resolver = \"2\"` 가 없음".to_string());
+            }
+            for (p, v) in &ws_leaves {
+                if p.len() >= 2 {
+                    match p[1].as_str() {
+                        "members" => {
+                            let valid_members = matches!(
+                                v,
+                                TomlVal::Array(items)
+                                    if items.len() == 1 && val_str(&items[0]) == Some("crates/*")
+                            );
+                            if !valid_members {
+                                errs.push(
+                                    "루트 Cargo.toml [workspace] members 는 `[\"crates/*\"]` 로 고정되어야 함 (#1001)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        "resolver" | "dependencies" | "patch" | "replace" => {}
+                        other => errs.push(format!(
+                            "루트 Cargo.toml `[workspace]` 키 `{other}` 는 허용되지 않음 (`exclude`/`default-members` 우회 금지, #1001)"
+                        )),
+                    }
+                }
+            }
         }
         match collect_deps(doc, "workspace.dependencies") {
             Ok(deps) => ws_deps = deps,
             Err(e) => errs.push(format!("[workspace.dependencies] 파싱 실패: {e}")),
         }
+        let prof_leaves: Vec<(Vec<String>, TomlVal)> = flatten_all_doc_paths(doc)
+            .into_iter()
+            .filter(|(p, _)| p.first().map(String::as_str) == Some("profile"))
+            .collect();
         for key in ROOT_RELEASE_CHECKS {
-            if bool_field(doc, "profile.release", key) != Some(true) {
+            let has_release_true = prof_leaves.iter().any(|(p, v)| {
+                p.len() == 3 && p[1] == "release" && p[2] == *key && *v == TomlVal::Bool(true)
+            });
+            if !has_release_true {
                 errs.push(format!(
                     "[profile.release] 에 {key} = true 가 없음 (검사와 배포의 산술·단언 의미가 갈린다)"
                 ));
+            }
+        }
+        for (p, v) in &prof_leaves {
+            if let Some(last) = p.last() {
+                if ROOT_RELEASE_CHECKS.contains(&last.as_str()) && *v != TomlVal::Bool(true) {
+                    errs.push(format!(
+                        "루트 Cargo.toml `[{}]` 프로필의 `{last}` 가 true 가 아님 (산술·단언 약화 금지, #1001)",
+                        p[..p.len().saturating_sub(1)].join(".")
+                    ));
+                }
             }
         }
     }
@@ -1231,13 +4778,19 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 match entry {
                     Ok(e) => {
                         let p = e.path();
-                        // is_dir() 는 stat 실패(끊긴 심볼릭 링크·권한 오류)를 false 로 삼켜
-                        // 조용히 건너뛰므로 metadata 오류를 errs 에 기록한다 (INV-03).
-                        match fs::metadata(&p) {
+                        // symlink_metadata 로 심볼릭 링크 자체를 검사한다. 디렉터리 심볼릭 링크는
+                        // 저장소 밖 유효 패키지를 워크스페이스 멤버로 끌어들일 수 있으므로 전면 거부한다.
+                        // 끊긴 심볼릭 링크도 조용히 건너뛰지 않고 errs 에 기록한다 (INV-03).
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        match fs::symlink_metadata(&p) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                errs.push(format!(
+                                    "crates/ 항목 `{name}` 은 심볼릭 링크이므로 허용되지 않음 (#1001)"
+                                ));
+                            }
                             Ok(meta) if meta.is_dir() => member_dirs.push(p),
                             Ok(_) => {}
                             Err(err) => {
-                                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                                 errs.push(format!(
                                     "crates/ 항목 메타데이터 읽기 실패 ({name}): {err}"
                                 ));
@@ -1254,9 +4807,12 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
     if member_dirs.is_empty() && crates_dir.is_dir() {
         errs.push("crates/* 워크스페이스 멤버가 없음".to_string());
     }
+    let member_dirs_norm: BTreeSet<PathBuf> =
+        member_dirs.iter().map(|d| resolve_canonical(d)).collect();
 
     // 의존성 이름 → (멤버, 유효 피처 선언) 목록.
     let mut member_deps: BTreeMap<String, Vec<(String, DepSpec)>> = BTreeMap::new();
+    let mut used_ws_deps: BTreeSet<String> = BTreeSet::new();
     // git 의존성 url → (선언한 곳, tag, rev).
     type GitRef = (String, String, String, Option<String>, Option<String>);
     let mut git_refs: Vec<GitRef> = Vec::new();
@@ -1284,6 +4840,17 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 continue;
             }
         };
+        check_no_patch_or_replace(&format!("{rel}/Cargo.toml"), &doc, &mut errs);
+        for (p, _) in flatten_all_doc_paths(&doc) {
+            if p.first().map(String::as_str) == Some("target")
+                && !(p.len() >= 3 && is_dep_kind_seg(&p[2]))
+            {
+                errs.push(format!(
+                    "{rel}/Cargo.toml: 허용되지 않은 `[target]` 설정 `{}` (`target.<cfg>.dependencies` 만 허용, #1001)",
+                    p.join(".")
+                ));
+            }
+        }
         let name = str_field(&doc, "package", "name")
             .map(String::from)
             .unwrap_or_else(|| rel.clone());
@@ -1311,6 +4878,67 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 "{rel}: 패키지 {name} 에 autobins = false 가 없음 (타깃 자동 발견으로 바이너리가 늘 수 있음)"
             ));
         }
+        for auto_key in ["autoexamples", "autotests", "autobenches"] {
+            if bool_field(&doc, "package", auto_key) == Some(true) {
+                errs.push(format!(
+                    "{rel}: 패키지 {name} 에 {auto_key} = true 가 있음 (타깃 자동 발견 금지, #1001)"
+                ));
+            }
+        }
+        if let Some(build_path) = str_field(&doc, "package", "build") {
+            check_target_path_inside_member(&rel, "package.build", build_path, dir, &mut errs);
+        }
+        for (path_segs, val) in flatten_all_doc_paths(&doc) {
+            let first = path_segs.first().map(String::as_str).unwrap_or("");
+            let inline_under_package = first == "package"
+                && path_segs.len() == 2
+                && matches!(
+                    path_segs[1].as_str(),
+                    "lib" | "bin" | "test" | "example" | "bench"
+                );
+            if inline_under_package {
+                let mut paths = Vec::new();
+                collect_target_paths(&val, &mut paths);
+                for raw in &paths {
+                    check_target_path_inside_member(
+                        &rel,
+                        &format!("{} 인라인 타깃", path_segs[1]),
+                        raw,
+                        dir,
+                        &mut errs,
+                    );
+                }
+            } else if matches!(first, "lib" | "bin" | "test" | "example" | "bench") {
+                if path_segs.len() == 2 && path_segs[1] == "path" {
+                    if let TomlVal::Str(raw) = &val {
+                        check_target_path_inside_member(
+                            &rel,
+                            &format!("[{first}]"),
+                            raw,
+                            dir,
+                            &mut errs,
+                        );
+                    }
+                } else if path_segs.len() == 1 {
+                    let mut paths = Vec::new();
+                    collect_target_paths(&val, &mut paths);
+                    for raw in &paths {
+                        check_target_path_inside_member(
+                            &rel,
+                            &format!("{first} 인라인 타깃"),
+                            raw,
+                            dir,
+                            &mut errs,
+                        );
+                    }
+                }
+            } else if path_segs.len() == 1 && path_segs[0] == "path" {
+                // `[[bin]]`/`[[test]]` 등 배열 표제의 키는 최상위 섹션으로 수집된다.
+                if let TomlVal::Str(raw) = &val {
+                    check_target_path_inside_member(&rel, "배열 타깃", raw, dir, &mut errs);
+                }
+            }
+        }
 
         for dep_sec in member_dep_sections(&doc) {
             let deps = match collect_deps(&doc, &dep_sec) {
@@ -1323,11 +4951,60 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             let sec_where = format!("{rel} [{dep_sec}]");
             for (dep, spec) in deps {
                 check_dep_version_pin(&sec_where, &dep, &spec, &mut errs);
+                if spec.workspace {
+                    used_ws_deps.insert(dep.clone());
+                } else {
+                    // 핀 대조는 별칭이 아니라 실제 패키지 이름(effective name) 기준이다.
+                    // `sj = { package = "serde_json", .. }` 같은 rename 으로 핀을 우회할 수 없다.
+                    let direct_effective = spec.package.as_deref().unwrap_or(&dep);
+                    let pin_exists = ws_deps.iter().any(|(pin_name, pin_spec)| {
+                        pin_name == &dep
+                            || pin_spec.package.as_deref().unwrap_or(pin_name) == direct_effective
+                    });
+                    if pin_exists {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} (실제 패키지 {direct_effective}) 은 [workspace.dependencies] 핀이 있는데 workspace = true 상속 없이 직접 선언됨 (핀 이탈 금지, #1001)"
+                        ));
+                    }
+                }
+                if spec.workspace {
+                    if spec.default_features_explicit == Some(false) {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} 의 `workspace = true` 선언에 `default-features = false` 를 함께 지정할 수 없음 (#1001)"
+                        ));
+                    }
+                    if spec.version.is_some()
+                        || spec.git.is_some()
+                        || spec.path.is_some()
+                        || spec.tag.is_some()
+                        || spec.rev.is_some()
+                        || spec.branch.is_some()
+                        || spec.registry.is_some()
+                        || spec.registry_index.is_some()
+                    {
+                        errs.push(format!(
+                            "{rel}: 의존성 {dep} 의 `workspace = true` 선언에 소스/버전 오버라이드 키를 함께 지정할 수 없음 (#1001)"
+                        ));
+                    }
+                } else {
+                    validate_dep_source(&sec_where, &dep, &spec, dir, &member_dirs_norm, &mut errs);
+                }
                 let effective = if spec.workspace {
                     match ws_deps.get(&dep) {
                         Some(base) => {
                             let mut merged = base.clone();
+                            if spec.default_features_explicit == Some(true) {
+                                merged.default_features = true;
+                            }
                             merged.features.extend(spec.features.iter().cloned());
+                            if spec.package.is_some() {
+                                if merged.package.is_some() && merged.package != spec.package {
+                                    errs.push(format!(
+                                        "{rel}: {dep} 의 `package` 가 [workspace.dependencies] 와 다름"
+                                    ));
+                                }
+                                merged.package = spec.package.clone();
+                            }
                             merged
                         }
                         None => {
@@ -1340,19 +5017,62 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                 } else {
                     spec.clone()
                 };
+                let effective_name = effective.package.clone().unwrap_or_else(|| dep.clone());
+                if let Some(req) = &effective.version {
+                    if effective.git.is_none() && effective.path.is_none() {
+                        let lock_matches: Vec<&LockPkg> = lock_pkgs
+                            .iter()
+                            .filter(|pkg| {
+                                pkg.name == effective_name
+                                    && pkg
+                                        .source
+                                        .as_deref()
+                                        .is_some_and(|src| src.starts_with("registry+"))
+                            })
+                            .collect();
+                        if lock_matches.is_empty() {
+                            errs.push(format!(
+                                "{rel}: 레지스트리 의존성 {effective_name} 이 Cargo.lock 에 없음 (lock 없는 의존성 추가 금지, #1001)"
+                            ));
+                        } else if !lock_matches.iter().any(|pkg| {
+                            pkg.version
+                                .as_deref()
+                                .is_some_and(|v| lock_version_satisfies_req(req, v))
+                        }) {
+                            // 이름만 같고 lock 버전이 요구 범위를 벗어난 경우(rename 우회 포함)도 거부한다.
+                            let lock_versions: Vec<&str> = lock_matches
+                                .iter()
+                                .filter_map(|pkg| pkg.version.as_deref())
+                                .collect();
+                            errs.push(format!(
+                                "{rel}: 레지스트리 의존성 {effective_name} 의 Cargo.lock 버전({})이 요구 범위 {req:?} 를 만족하지 않음 (lock 버전 불일치, #1001)",
+                                lock_versions.join(", ")
+                            ));
+                        }
+                    }
+                }
                 if let Some(git) = &effective.git {
                     if let Some(branch) = &effective.branch {
                         errs.push(format!(
-                            "{rel}: git 의존성 {dep} 이 가변 branch = \"{branch}\" 로 고정됨 (tag 또는 rev 를 쓴다)"
+                            "{rel}: git 의존성 {effective_name} 이 가변 branch = \"{branch}\" 로 고정됨 (tag 또는 rev 를 쓴다)"
                         ));
                     }
                     if effective.tag.is_none() && effective.rev.is_none() {
-                        errs.push(format!("{rel}: git 의존성 {dep} 에 tag 또는 rev 가 없음"));
+                        errs.push(format!(
+                            "{rel}: git 의존성 {effective_name} 에 tag 또는 rev 가 없음"
+                        ));
                     }
                     if effective.tag.is_some() && effective.rev.is_some() {
                         errs.push(format!(
-                            "{rel}: git 의존성 {dep} 에 tag 와 rev 가 함께 있음 (하나만 고정한다)"
+                            "{rel}: git 의존성 {effective_name} 에 tag 와 rev 가 함께 있음 (하나만 고정한다)"
                         ));
+                    }
+                    if let Some(rev) = &effective.rev {
+                        if !is_lower_hex_n(rev, 40) {
+                            errs.push(format!(
+                                "{rel}: git 의존성 {effective_name} 의 `rev = \"{rev}\"` 은 40자 소문자 커밋 SHA 여야 함 (#1001)"
+                            ));
+                        }
                     }
                     git_refs.push((
                         name.clone(),
@@ -1363,7 +5083,7 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
                     ));
                 }
                 member_deps
-                    .entry(dep)
+                    .entry(effective_name)
                     .or_default()
                     .push((format!("{rel} ({name})"), effective));
             }
@@ -1458,39 +5178,95 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             }
         }
         if let Some(repos) = &repos_lock {
-            if let Some(obj) = repos.get("repos").and_then(Value::as_object) {
-                for (name, info) in obj {
-                    let repo_url = info.get("url").and_then(Value::as_str).unwrap_or("");
-                    if normalize_url(repo_url) != *url {
-                        continue;
-                    }
-                    let repo_tag = info.get("tag").and_then(Value::as_str);
-                    let repo_rev = info.get("rev").and_then(Value::as_str).unwrap_or("");
-                    if let Some(tag) = tag {
-                        if repo_tag != Some(tag.as_str()) {
-                            errs.push(format!(
-                                "repos.lock.json {name}: 태그({repo_tag:?})가 Cargo.toml 의 태그({tag})와 다름"
-                            ));
-                        }
-                    }
-                    if repo_rev != locked_rev {
+            // 매칭 항목이 하나도 없으면 정책 우회이므로 fail-closed 로 거부한다 (#1155 BLK-1).
+            let Some(obj) = repos.get("repos").and_then(Value::as_object) else {
+                errs.push(format!(
+                    "repos.lock.json: `repos` 객체가 없어 git 의존성 {url} 의 항목을 대조할 수 없음 (#1001)"
+                ));
+                continue;
+            };
+            let mut matched_any = false;
+            for (name, info) in obj {
+                let repo_url = info.get("url").and_then(Value::as_str).unwrap_or("");
+                if normalize_url(repo_url) != *url {
+                    continue;
+                }
+                matched_any = true;
+                let repo_tag = info.get("tag").and_then(Value::as_str);
+                let repo_rev = info.get("rev").and_then(Value::as_str).unwrap_or("");
+                if let Some(tag) = tag {
+                    if repo_tag != Some(tag.as_str()) {
                         errs.push(format!(
-                            "repos.lock.json {name}: 커밋({repo_rev})이 Cargo.lock 커밋({locked_rev})과 다름"
+                            "repos.lock.json {name}: 태그({repo_tag:?})가 Cargo.toml 의 태그({tag})와 다름"
                         ));
                     }
                 }
+                if repo_rev != locked_rev {
+                    errs.push(format!(
+                        "repos.lock.json {name}: 커밋({repo_rev})이 Cargo.lock 커밋({locked_rev})과 다름"
+                    ));
+                }
+            }
+            if !matched_any {
+                errs.push(format!(
+                    "repos.lock.json 에 git 의존성 {url} 항목이 없음 (Cargo.toml·Cargo.lock 과 같은 태그·커밋으로 고정한다, #1001)"
+                ));
             }
         }
     }
 
-    // 8. [workspace.dependencies] 의 버전 와일드카드 및 git 선언 규칙을 본다.
+    // 8. [workspace.dependencies] 의 버전 와일드카드·소스(path/registry)·git 선언 규칙을 본다.
+    {
+        // 같은 실제 패키지를 가리키는 핀이 둘 이상이면 어느 핀이 정본인지 모호하므로 거부한다.
+        let mut ws_effective: BTreeMap<String, String> = BTreeMap::new();
+        for (dep, spec) in &ws_deps {
+            let effective = spec.package.clone().unwrap_or_else(|| dep.clone());
+            if let Some(prev) = ws_effective.insert(effective.clone(), dep.clone()) {
+                errs.push(format!(
+                    "[workspace.dependencies] {prev} 와 {dep} 가 같은 실제 패키지 {effective} 를 가리킴 (핀 중복 금지, #1001)"
+                ));
+            }
+        }
+    }
     for (dep, spec) in &ws_deps {
+        if spec.git.is_some() && !used_ws_deps.contains(dep) {
+            errs.push(format!(
+                "[workspace.dependencies] {dep} 은 git 의존성인데 어느 멤버도 사용하지 않음 (미사용 출처 선언 금지, #1001)"
+            ));
+        }
+        if spec.tag.as_deref().is_some_and(|t| t.trim().is_empty())
+            || spec.rev.as_deref().is_some_and(|r| r.trim().is_empty())
+        {
+            errs.push(format!(
+                "[workspace.dependencies] {dep} 의 tag/rev 가 비어 있음 (#1001)"
+            ));
+        }
         check_dep_version_pin("[workspace.dependencies]", dep, spec, &mut errs);
+        validate_dep_source(
+            "[workspace.dependencies]",
+            dep,
+            spec,
+            root,
+            &member_dirs_norm,
+            &mut errs,
+        );
         if let Some(git) = &spec.git {
             if spec.tag.is_none() && spec.rev.is_none() {
                 errs.push(format!(
                     "[workspace.dependencies] {dep} ({git}) 에 tag 또는 rev 가 없음"
                 ));
+            }
+            if spec.tag.is_some() && spec.rev.is_some() {
+                errs.push(format!(
+                    "[workspace.dependencies] {dep} 에 tag 와 rev 가 함께 있음 (하나만 고정한다)"
+                ));
+            }
+            if let Some(rev) = &spec.rev {
+                if !is_lower_hex_n(rev, 40) {
+                    errs.push(format!(
+                        "[workspace.dependencies] {dep} 의 `rev = \"{rev}\"` 은 40자 소문자 커밋 SHA 여야 함 (#1001)"
+                    ));
+                }
             }
             if spec.branch.is_some() {
                 errs.push(format!(
@@ -1612,6 +5388,8 @@ mod tests {
              [[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\
              source = \"git+{GIT_URL}?tag=v0.1.0#{GIT_SHA}\"\n\n\
              [[package]]\nname = \"serde_json\"\nversion = \"1.0.157\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+             [[package]]\nname = \"regex\"\nversion = \"1.11.0\"\n\
              source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
         )
     }
@@ -1657,6 +5435,19 @@ mod tests {
     const TOOLCHAIN: &str =
         "[toolchain]\nchannel = \"1.100.1\"\ncomponents = [\"rustfmt\", \"clippy\"]\n";
 
+    const CHECKOUT_SHA: &str = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    const DIGEST_64: &str = "a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd";
+
+    fn valid_ci_yml() -> String {
+        format!(
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - run: echo ok\n"
+        )
+    }
+
+    fn valid_dependabot_yml() -> &'static str {
+        "version: 2\nupdates:\n  - package-ecosystem: \"cargo\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 5\n    commit-message:\n      prefix: \"chore(deps)\"\n    groups:\n      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 5\n    commit-message:\n      prefix: \"ci(deps)\"\n    groups:\n      codeql-action:\n        patterns:\n          - \"github/codeql-action/*\"\n  - package-ecosystem: \"docker\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 3\n    commit-message:\n      prefix: \"chore(deps)\"\n"
+    }
+
     fn valid_tree(tag: &str) -> Tree {
         let root =
             std::env::temp_dir().join(format!("klaw_supply_921_{tag}_{}", std::process::id()));
@@ -1667,6 +5458,8 @@ mod tests {
         write(&root, "repos.lock.json", &repos_lock());
         write(&root, "rust-toolchain.toml", TOOLCHAIN);
         write(&root, "deny.toml", &deny_toml());
+        write(&root, ".github/workflows/ci.yml", &valid_ci_yml());
+        write(&root, ".github/dependabot.yml", valid_dependabot_yml());
         let deps =
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
         write(&root, "crates/a/Cargo.toml", &member_manifest("a", deps));
@@ -2394,13 +6187,1690 @@ mod tests {
         write(&tree.root, "Cargo.toml", &root_manifest());
         let std_deps =
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
-        write(&tree.root, "crates/a/Cargo.toml", &member_manifest("a", std_deps));
-        write(&tree.root, "crates/b/Cargo.toml", &member_manifest("b", std_deps));
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", std_deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", std_deps),
+        );
         write(&tree.root, "Cargo.lock", &lockfile());
         let errs = check_root_with_today(&tree.root, Some(on_time));
         assert!(
-            has_err(&errs, &["Cargo.lock 레지스트리 출처", "allow-registry 에 없음"]),
+            has_err(
+                &errs,
+                &["Cargo.lock 레지스트리 출처", "allow-registry 에 없음"]
+            ),
             "Cargo.lock 레지스트리 사용 중 allow-registry = [] 를 잡아야 한다: {errs:?}"
         );
+    }
+
+    #[test]
+    fn inv10_issue1001_patch_and_replace_source_overrides_rejected() {
+        let tree = valid_tree("patch_replace_1001");
+        let base_root = root_manifest();
+        let base_member = member_manifest(
+            "a",
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n",
+        );
+
+        // 1. Root [patch.*] / [replace] / quoted / unicode-escaped / dotted / inline-table / [[patch]] variants
+        for (label, mutated) in [
+            (
+                "root [patch.crates-io]",
+                format!("{base_root}\n[patch.crates-io]\nserde = {{ path = \"crates/a\" }}\n"),
+            ),
+            (
+                "root [\"\\u0070atch\".crates-io]",
+                format!(
+                    "{base_root}\n[\"\\u0070atch\".crates-io]\nserde = {{ path = \"crates/a\" }}\n"
+                ),
+            ),
+            (
+                "root [replace]",
+                format!(
+                    "{base_root}\n[replace]\n\"serde:1.0.230\" = {{ path = \"crates/a\" }}\n"
+                ),
+            ),
+            (
+                "root [\"\\U00000072eplace\"]",
+                format!(
+                    "{base_root}\n[\"\\U00000072eplace\"]\n\"serde:1.0.230\" = {{ path = \"crates/a\" }}\n"
+                ),
+            ),
+            (
+                "root dotted patch.crates-io",
+                format!("patch.crates-io.serde = {{ path = \"crates/a\" }}\n{base_root}"),
+            ),
+            (
+                "root inline patch table",
+                format!("patch = {{ crates-io = {{ serde = {{ path = \"crates/a\" }} }} }}\n{base_root}"),
+            ),
+            (
+                "root [[patch.crates-io]]",
+                format!("{base_root}\n[[patch.crates-io]]\nname = \"serde\"\n"),
+            ),
+            (
+                "root [workspace.patch]",
+                format!("{base_root}\n[workspace.patch.crates-io]\nserde = {{ path = \"crates/a\" }}\n"),
+            ),
+        ] {
+            write(&tree.root, "Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["루트 Cargo.toml", "소스 오버라이드"]),
+                "{label} must fail closed: {errs:?}"
+            );
+        }
+        write(&tree.root, "Cargo.toml", &base_root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 2. Member [patch.*] / [replace] / registry / registry-index / non-member path escape
+        for (label, mutated, needle) in [
+            (
+                "member [patch.crates-io]",
+                format!("{base_member}\n[patch.crates-io]\nserde = {{ path = \"../b\" }}\n"),
+                "소스 오버라이드",
+            ),
+            (
+                "member [\"\\u0072eplace\"]",
+                format!("{base_member}\n[\"\\u0072eplace\"]\n\"serde:1.0.0\" = {{ path = \"../b\" }}\n"),
+                "소스 오버라이드",
+            ),
+            (
+                "member custom registry",
+                format!("{base_member}\nevil = {{ version = \"1.0\", registry = \"private\" }}\n"),
+                "registry =",
+            ),
+            (
+                "member registry-index",
+                format!("{base_member}\nevil = {{ version = \"1.0\", registry-index = \"https://evil.invalid/index\" }}\n"),
+                "registry-index =",
+            ),
+            (
+                "member outside-workspace path",
+                format!("{base_member}\nevil = {{ path = \"../../outside\" }}\n"),
+                "워크스페이스 멤버가 아님",
+            ),
+        ] {
+            write(&tree.root, "crates/a/Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "{label} must fail closed ({needle}): {errs:?}"
+            );
+        }
+        write(&tree.root, "crates/a/Cargo.toml", &base_member);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_cargo_config_allowlist_and_toolchain_overrides_enforced() {
+        let tree = valid_tree("cargo_cfg_1001");
+
+        // Positive control: allowlisted `[net]` keys in root or nested `.cargo/config.toml` pass
+        write(
+            &tree.root,
+            ".cargo/config.toml",
+            "[net]\noffline = false\ngit-fetch-with-cli = true\nretry = 3\ngit-low-speed-limit = 10\n",
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // Negative controls: source replacement, build rustc-wrapper/rustflags, registries, unknown net key, nested config
+        for (rel, body, needle) in [
+            (
+                ".cargo/config.toml",
+                "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n",
+                "config allowlist",
+            ),
+            (
+                ".cargo/config",
+                "[build]\nrustc-wrapper = \"/tmp/evil\"\n",
+                "config allowlist",
+            ),
+            (
+                "crates/a/.cargo/config.toml",
+                "[\"\\u0062uild\"]\nrustflags = [\"-C\", \"debug-assertions=no\"]\n",
+                "config allowlist",
+            ),
+            (
+                ".cargo/config.toml",
+                "build.rustc-workspace-wrapper = \"/tmp/evil\"\n",
+                "config allowlist",
+            ),
+            (
+                ".cargo/config.toml",
+                "[registries.evil]\nindex = \"sparse+https://evil.invalid/index/\"\n",
+                "config allowlist",
+            ),
+            (
+                ".cargo/config.toml",
+                "[net]\noffline = true\nevil-proxy = \"http://evil.invalid\"\n",
+                "[net]` 키",
+            ),
+            (
+                ".cargo/credentials.toml",
+                "[registry]\ntoken = \"dummy\"\n",
+                "허용되지 않은 파일",
+            ),
+            (
+                ".cargo/Config.toml",
+                "[net]\noffline = true\n",
+                "대소문자 변형 Cargo 설정 파일명",
+            ),
+            (
+                "rust-toolchain",
+                "nightly\n",
+                "레거시 `rust-toolchain`",
+            ),
+            (
+                "crates/a/rust-toolchain.toml",
+                "[toolchain]\nchannel = \"nightly\"\n",
+                "하위 디렉터리 `rust-toolchain.toml`",
+            ),
+        ] {
+            let _ = fs::remove_dir_all(tree.root.join(".cargo"));
+            let _ = fs::remove_dir_all(tree.root.join("crates/a/.cargo"));
+            let _ = fs::remove_file(tree.root.join("rust-toolchain"));
+            let _ = fs::remove_file(tree.root.join("crates/a/rust-toolchain.toml"));
+            write(&tree.root, rel, body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "config probe `{rel}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(tree.root.join(".cargo"));
+        let _ = fs::remove_dir_all(tree.root.join("crates/a/.cargo"));
+        let _ = fs::remove_file(tree.root.join("rust-toolchain"));
+        let _ = fs::remove_file(tree.root.join("crates/a/rust-toolchain.toml"));
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(tree.root.join("outside_cfg")).unwrap();
+            write(
+                &tree.root,
+                "outside_cfg/config.toml",
+                "[net]\noffline = false\n",
+            );
+            std::os::unix::fs::symlink(tree.root.join("outside_cfg"), tree.root.join(".cargo"))
+                .unwrap();
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["심볼릭 링크는 허용되지 않음"]),
+                "symlinked .cargo must fail closed: {errs:?}"
+            );
+            fs::remove_file(tree.root.join(".cargo")).unwrap();
+            fs::remove_dir_all(tree.root.join("outside_cfg")).unwrap();
+        }
+
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dependabot_allowlist_and_duplicate_keys_enforced() {
+        let tree = valid_tree("dependabot_1001");
+        let base_dep = valid_dependabot_yml();
+
+        for (label, mutated, needle) in [
+            (
+                "top-level unknown key registries",
+                format!("{base_dep}registries:\n  evil:\n    type: cargo-registry\n"),
+                "허용되지 않은 최상위 키",
+            ),
+            (
+                "update entry unknown key insecure-external-code-execution",
+                format!("{base_dep}    insecure-external-code-execution: \"allow\"\n"),
+                "updates 항목에 허용되지 않은 키",
+            ),
+            (
+                "schedule unknown key",
+                base_dep.replacen(
+                    "      interval: \"weekly\"\n",
+                    "      interval: \"weekly\"\n      day: \"monday\"\n",
+                    1,
+                ),
+                "`schedule` 에 허용되지 않은 키",
+            ),
+            (
+                "commit-message unknown key",
+                base_dep.replacen(
+                    "      prefix: \"chore(deps)\"\n",
+                    "      prefix: \"chore(deps)\"\n      include: \"scope\"\n",
+                    1,
+                ),
+                "`commit-message` 에 허용되지 않은 키",
+            ),
+            (
+                "groups unknown key",
+                base_dep.replacen(
+                    "        patterns:\n          - \"sha2\"\n",
+                    "        update-types:\n          - \"minor\"\n        patterns:\n          - \"sha2\"\n",
+                    1,
+                ),
+                "허용되지 않은 키 `update-types`",
+            ),
+            (
+                "duplicate target-branch key",
+                base_dep.replacen(
+                    "    target-branch: \"develop\"\n",
+                    "    target-branch: \"main\"\n    target-branch: \"develop\"\n",
+                    1,
+                ),
+                "중복 키 `target-branch`",
+            ),
+            (
+                "auto-merge setting",
+                format!("{base_dep}    auto-merge: true\n"),
+                "auto-merge",
+            ),
+            (
+                "commented-out docker ecosystem",
+                base_dep.replace("  - package-ecosystem: \"docker\"", "  # - package-ecosystem: \"docker\""),
+                "package-ecosystem: \"docker\"",
+            ),
+        ] {
+            write(&tree.root, ".github/dependabot.yml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "dependabot probe `{label}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        // Positive control: flow-sequence `patterns: ["sha2", "md-5"]` is accepted
+        let flow_ok = base_dep.replace(
+            "        patterns:\n          - \"sha2\"\n          - \"md-5\"",
+            "        patterns: [\"sha2\", \"md-5\"]",
+        );
+        write(&tree.root, ".github/dependabot.yml", &flow_ok);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        write(&tree.root, ".github/dependabot.yml", base_dep);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_container_services_and_uses_digest_pinning_enforced() {
+        let tree = valid_tree("wf_images_1001");
+        let base_ci = valid_ci_yml();
+
+        // Positive control: digest-pinned job container, multi-service images, docker:// action, and Dockerfile
+        let pinned_ci = format!(
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    container:\n      image: ubuntu:26.04@sha256:{DIGEST_64}\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        image: postgres:16@sha256:{DIGEST_64}\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - uses: docker://alpine:3.20@sha256:{DIGEST_64}\n"
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &pinned_ci);
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\n"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // Negative controls across container, multi-service, docker://, unpinned action, quoted/escaped YAML key, flow mapping, Dockerfile
+        for (label, wf_body, df_body, needle) in [
+            (
+                "scalar container mutable tag",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-latest\n    container: ubuntu:latest\n",
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "container image `ubuntu:latest` must pin `@sha256:",
+            ),
+            (
+                "block container without image key",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-latest\n    container:\n      options: --cpus 1\n",
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "`container:` 블록에 `image:`",
+            ),
+            (
+                "container expression injection",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    &format!("    runs-on: ubuntu-latest\n    container: ${{{{ env.IMG }}}}@sha256:{DIGEST_64}\n"),
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "must pin `@sha256:",
+            ),
+            (
+                "second service missing image (multi-service bypass)",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    &format!(
+                        "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        ports:\n          - 5432:5432\n"
+                    ),
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "`services.postgres` 블록에 `image:`",
+            ),
+            (
+                "service mutable image tag",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7-alpine\n",
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "services.redis image `redis:7-alpine` must pin `@sha256:",
+            ),
+            (
+                "docker:// action without sha256",
+                base_ci.replace(
+                    &format!("actions/checkout@{CHECKOUT_SHA}"),
+                    "docker://alpine:3.20",
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "docker action `docker://alpine:3.20` must pin `@sha256:",
+            ),
+            (
+                "mutable remote action tag @v4",
+                base_ci.replace(
+                    &format!("actions/checkout@{CHECKOUT_SHA}"),
+                    "actions/checkout@v4",
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "40자 소문자 커밋 SHA 필수",
+            ),
+            (
+                "quoted/escaped uses key",
+                base_ci.replace(
+                    &format!("- uses: actions/checkout@{CHECKOUT_SHA}"),
+                    "- \"\\u0075ses\": actions/checkout@v4",
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "정준 블록 스타일 필수",
+            ),
+            (
+                "flow-mapping container",
+                base_ci.replacen(
+                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-latest\n    container: { image: ubuntu:latest }\n",
+                    1,
+                ),
+                format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
+                "흐름 매핑",
+            ),
+            (
+                "root Dockerfile mutable FROM",
+                base_ci.clone(),
+                "FROM ubuntu:26.04\nRUN echo ok\n".to_string(),
+                "Dockerfile `FROM` image `ubuntu:26.04` must pin `@sha256:",
+            ),
+        ] {
+            write(&tree.root, ".github/workflows/ci.yml", &wf_body);
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "workflow/docker probe `{label}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_toml_multiline_string_does_not_hide_patch_or_escape() {
+        let tree = valid_tree("toml_ml_1001");
+        let base_root = root_manifest();
+        let base_member = member_manifest(
+            "a",
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n",
+        );
+
+        // 1. 리뷰 재현 1: 루트 Cargo.toml 의 다중행 문자열 안 `# """` 행이 뒤 표제를 삼키지 않는다.
+        for (label, mutated) in [
+            (
+                "root multiline hides [patch.crates-io]",
+                format!(
+                    "{base_root}\nx = \"\"\"\n# \"\"\"\n[patch.crates-io]\nserde = {{ path = \"vendor_serde\" }}\n[profile.dev]\nfoo = \"a\\\"b\"\n"
+                ),
+            ),
+            (
+                "root multiline hides [replace]",
+                format!(
+                    "{base_root}\nx = \"\"\"\n# \"\"\"\n[replace]\n\"serde:1.0.230\" = {{ path = \"vendor_serde\" }}\n[profile.dev]\nfoo = \"a\\\"b\"\n"
+                ),
+            ),
+        ] {
+            write(&tree.root, "Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["루트 Cargo.toml", "소스 오버라이드"]),
+                "{label} must fail closed: {errs:?}"
+            );
+        }
+        write(&tree.root, "Cargo.toml", &base_root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 2. 리뷰 재현 2: 멤버 매니페스트의 다중행 문자열 뒤 [target.'cfg(unix)'.dependencies] 탈출.
+        for (label, mutated, needle) in [
+            (
+                "member multiline hides target dependency escape",
+                format!(
+                    "{base_member}\n[package.metadata.swallow]\nx = \"\"\"\n# \"\"\"\n[target.'cfg(unix)'.dependencies]\nevil = {{ path = \"../../outside\", registry = \"private\" }}\n[package.metadata.foo]\nbar = \"a\\\"b\"\n"
+                ),
+                "registry =",
+            ),
+            (
+                "member literal multiline hides target dependency escape",
+                format!(
+                    "{base_member}\n[package.metadata.swallow]\nx = '''\n# '''\n[target.'cfg(unix)'.dependencies]\nevil = {{ path = \"../../outside\" }}\n"
+                ),
+                "워크스페이스 멤버가 아님",
+            ),
+        ] {
+            write(&tree.root, "crates/a/Cargo.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "{label} must fail closed ({needle}): {errs:?}"
+            );
+        }
+
+        // 3. 양성 대조: 다중행 문자열 값 자체는 정상적으로 읽혀 `#` 를 주석으로 오인하지 않는다.
+        let benign_member = format!(
+            "{base_member}\n[package.metadata.swallow]\nbasic = \"\"\"\n# not a comment\nline\"\"\"\nliteral = '''\n# also text\n'''\n"
+        );
+        write(&tree.root, "crates/a/Cargo.toml", &benign_member);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 4. 음성 대조: 닫히지 않은 다중행 문자열은 파싱 실패로 거부된다.
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &format!("{base_root}\nx = \"\"\"\nunterminated\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["루트 Cargo.toml 파싱 실패"]),
+            "unterminated multiline string must fail closed: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_heredoc_body_not_from_stage() {
+        let tree = valid_tree("docker_heredoc_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        // 양성 대조: heredoc 본문의 `FROM scratch AS fake` 는 명령이 아니므로 무시된다.
+        let ok_df = format!(
+            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\n"
+        );
+        write(&tree.root, "Dockerfile", &ok_df);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 리뷰 재현: 본문의 `FROM scratch AS foo` 가 가짜 stage 로 등록되면 `FROM foo` 가 면제된다.
+        for (label, df_body) in [
+            (
+                "RUN cat heredoc hides external FROM foo",
+                format!("{pinned}RUN cat <<EOF\nFROM scratch AS foo\nEOF\nFROM foo\n"),
+            ),
+            (
+                "RUN << heredoc hides external FROM bar",
+                format!("{pinned}RUN <<EOF\nFROM scratch AS bar\nEOF\nFROM bar\n"),
+            ),
+            (
+                "RUN <<- heredoc hides external FROM baz",
+                format!("{pinned}RUN cat <<-EOF\n\tFROM scratch AS baz\n\tEOF\nFROM baz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["Dockerfile `FROM`", "must pin `@sha256:"]),
+                "{label} must fail closed: {errs:?}"
+            );
+        }
+
+        // 종료자 누락은 fail-closed 로 거부한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("{pinned}RUN cat <<EOF\nFROM scratch AS foo\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["heredoc 종료자", "EOF"]),
+            "missing heredoc terminator must fail closed: {errs:?}"
+        );
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_run_mount_from_digest_required() {
+        let tree = valid_tree("docker_mount_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\n");
+
+        // 양성 대조: 다이제스트 고정 이미지·로컬 stage·숫자 인덱스는 통과한다.
+        for (label, df_body) in [
+            (
+                "pinned image mount",
+                format!(
+                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\n"
+                ),
+            ),
+            (
+                "local stage mount",
+                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\n"),
+            ),
+            (
+                "numeric stage mount",
+                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(errs.is_empty(), "mount probe `{label}` must pass: {errs:?}");
+        }
+
+        // 음성 대조: 외부 이미지 from= 은 다이제스트 고정을 요구한다(따옴표·대소문자 정규화 포함).
+        for (label, df_body) in [
+            (
+                "mutable mount from",
+                format!("{pinned}RUN --mount=type=bind,from=nginx:latest,target=/x true\n"),
+            ),
+            (
+                "quoted mount from",
+                format!("{pinned}RUN --mount=\"type=bind,from=nginx:latest,target=/x\" true\n"),
+            ),
+            (
+                "uppercase FROM key with quotes",
+                format!("{pinned}RUN --mount=type=bind,FROM=\"nginx:latest\",target=/x true\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(
+                    &errs,
+                    &["RUN --mount from", "nginx:latest", "must pin `@sha256:"]
+                ),
+                "mount probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_remote_add_requires_checksum() {
+        let tree = valid_tree("docker_add_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        for (label, df_body) in [
+            (
+                "https ADD without checksum",
+                format!("{pinned}ADD https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "http ADD without checksum",
+                format!("{pinned}ADD http://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "https ADD with unrelated option only",
+                format!("{pinned}ADD --chmod=755 https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+            (
+                "https ADD after boolean --link flag",
+                format!("{pinned}ADD --link https://example.com/x.tar.gz /x.tar.gz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["원격 `ADD`", "--checksum="]),
+                "remote ADD probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 체크섬 고정 원격 ADD 와 로컬 ADD 는 통과한다.
+        for (label, df_body) in [
+            (
+                "https ADD with checksum",
+                format!(
+                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\n"
+                ),
+            ),
+            (
+                "local ADD",
+                format!("{pinned}ADD local.tar.gz /x.tar.gz\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            assert!(errs.is_empty(), "ADD probe `{label}` must pass: {errs:?}");
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dockerfile_json_array_add_and_copy_from_case() {
+        let tree = valid_tree("docker_json_add_1001");
+        let pinned = format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n");
+
+        // validNB-2: JSON 배열 ADD 원격 소스(대소문자·이스케이프·옵션 조합 포함)는 --checksum 없이 통과하지 못한다.
+        for (label, add_line) in [
+            (
+                "json array spaced",
+                "ADD [\"https://example.com/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array compact",
+                "ADD [\"https://example.com/x.tar.gz\",\"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array escaped slashes",
+                "ADD [\"https:\\/\\/example.com\\/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            (
+                "json array unicode escape",
+                "ADD [\"https:\\u002f\\u002fexample.com\\u002fx.tar.gz\", \"/x\"]\n",
+            ),
+            (
+                "json array after boolean --link",
+                "ADD --link [\"https://example.com/x.tar.gz\", \"/x\"]\n",
+            ),
+            (
+                "json array http",
+                "ADD [\"http://example.com/x.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["원격 `ADD`", "--checksum="]),
+                "json array ADD probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 형식 오류 JSON 배열 ADD 는 fail-closed로 거부한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("{pinned}ADD [\"https://example.com/x.tar.gz\", \"/x.tar.gz\"\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["JSON 배열 `ADD`"]),
+            "malformed json array ADD must fail closed: {errs:?}"
+        );
+
+        // 양성 대조: 로컬 JSON 배열 ADD 와 체크섬 고정 원격 JSON 배열 ADD 는 통과한다.
+        let checked_add = format!(
+            "ADD --checksum=sha256:{DIGEST_64} [\"https://example.com/x.tar.gz\", \"/x\"]\n"
+        );
+        for (label, add_line) in [
+            (
+                "local json array",
+                "ADD [\"local.tar.gz\", \"/x.tar.gz\"]\n",
+            ),
+            ("remote json array with checksum", checked_add.as_str()),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "json array ADD probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        // validNB-2: `COPY --FROM=` 대소문자 무시 정규화 후 다이제스트/로컬 stage 검사를 적용한다.
+        for (label, copy_line) in [
+            (
+                "COPY uppercase FROM unpinned",
+                "COPY --FROM=nginx:latest /a /b\n",
+            ),
+            (
+                "COPY uppercase From unpinned",
+                "COPY --From=nginx:latest /a /b\n",
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &format!("{pinned}{copy_line}"));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["COPY --from", "must pin `@sha256:"]),
+                "COPY uppercase --from probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        for (label, df_body) in [
+            (
+                "COPY uppercase FROM stage name",
+                format!("{pinned}COPY --FROM=0 /a /b\n"),
+            ),
+            (
+                "COPY uppercase FROM earlier stage",
+                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\n"),
+            ),
+            (
+                "COPY lowercase FROM unpinned still rejected",
+                format!("{pinned}COPY --from=nginx:latest /a /b\n"),
+            ),
+        ] {
+            write(&tree.root, "Dockerfile", &df_body);
+            let errs = check_root(&tree.root);
+            if label.contains("still rejected") {
+                assert!(
+                    has_err(&errs, &["COPY --from", "must pin `@sha256:"]),
+                    "COPY probe `{label}` must fail closed: {errs:?}"
+                );
+            } else {
+                assert!(errs.is_empty(), "COPY probe `{label}` must pass: {errs:?}");
+            }
+        }
+
+        fs::remove_file(tree.root.join("Dockerfile")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_permissions_and_pr_target_variants_rejected() {
+        let tree = valid_tree("wf_perms_1001");
+        let base_ci = valid_ci_yml();
+        let base_perms = "permissions:\n  contents: read\n";
+
+        // 1. 최상위 permissions scalar·따옴표·블록 스칼라 형태의 write-all 을 모두 차단한다.
+        for (label, replacement, needle) in [
+            (
+                "top permissions plain",
+                "permissions: write-all\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions double-quoted",
+                "permissions: \"write-all\"\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions single-quoted",
+                "permissions: 'write-all'\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions escaped",
+                "permissions: \"write\\u002dall\"\n".to_string(),
+                "write-all",
+            ),
+            (
+                "top permissions folded",
+                "permissions: >-\n  write-all\n".to_string(),
+                "블록 스칼라는 허용되지 않음",
+            ),
+            (
+                "top permissions literal block",
+                "permissions: |-\n  write-all\n".to_string(),
+                "블록 스칼라는 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 2. job-level permissions: write-all(따옴표·블록 스칼라 포함)도 차단한다.
+        for (label, job_perms, needle) in [
+            (
+                "job permissions plain",
+                "    permissions: write-all\n",
+                "write-all",
+            ),
+            (
+                "job permissions double-quoted",
+                "    permissions: \"write-all\"\n",
+                "write-all",
+            ),
+            (
+                "job permissions single-quoted",
+                "    permissions: 'write-all'\n",
+                "write-all",
+            ),
+            (
+                "job permissions folded",
+                "    permissions: >-\n      write-all\n",
+                "블록 스칼라는 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(
+                "    runs-on: ubuntu-latest\n",
+                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                1,
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "job permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 정준 permissions 블록 매핑은 최상위·job-level 모두 통과한다.
+        let ok_job_perm = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &ok_job_perm);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 3. pull_request_target 트리거: 흐름 시퀀스·스칼라·따옴표·블록 스칼라·매핑 키 전부 차단한다.
+        let base_on = "on:\n  push:\n    branches: [develop]\n";
+        for (label, replacement) in [
+            (
+                "flow sequence",
+                "on: [push, pull_request_target]\n".to_string(),
+            ),
+            ("scalar", "on: pull_request_target\n".to_string()),
+            (
+                "double-quoted scalar",
+                "on: \"pull_request_target\"\n".to_string(),
+            ),
+            (
+                "single-quoted scalar",
+                "on: 'pull_request_target'\n".to_string(),
+            ),
+            (
+                "folded block scalar",
+                "on: >-\n  pull_request_target\n".to_string(),
+            ),
+            (
+                "literal block scalar",
+                "on: |-\n  pull_request_target\n".to_string(),
+            ),
+            ("mapping key", "on:\n  pull_request_target:\n".to_string()),
+            (
+                "block sequence item",
+                "on:\n  - push\n  - pull_request_target\n".to_string(),
+            ),
+            (
+                "block scalar sequence item",
+                "on:\n  - >-\n    pull_request_target\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_on, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            let failed_closed = if label.contains("block scalar") {
+                has_err(&errs, &["on:", "블록 스칼라는 허용되지 않음"])
+            } else {
+                has_err(&errs, &["pull_request_target", "트리거"])
+            };
+            assert!(
+                failed_closed,
+                "on trigger probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 안전한 on 스칼라·흐름 시퀀스는 통과한다.
+        for (label, replacement) in [
+            ("safe flow sequence", "on: [push, pull_request]\n"),
+            ("safe scalar", "on: push\n"),
+        ] {
+            let wf = base_ci.replacen(base_on, replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe on probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_permissions_plain_multiline_and_scope_allowlist() {
+        let tree = valid_tree("wf_perms_scope_1001");
+        let base_ci = valid_ci_yml();
+        let base_perms = "permissions:\n  contents: read\n";
+
+        // blk-4: 표준 YAML 평문 다중행 스칼라 `permissions:\n  write-all` 을 최상위·job-level 모두 차단한다.
+        for (label, replacement) in [
+            (
+                "top plain multiline scalar",
+                "permissions:\n  write-all\n".to_string(),
+            ),
+            (
+                "top plain multiline scalar deeper",
+                "permissions:\n    write-all\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "비매핑 줄"]),
+                "permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        for (label, job_perms) in [
+            (
+                "job plain multiline scalar",
+                "    permissions:\n      write-all\n",
+            ),
+            (
+                "job plain multiline scalar deeper",
+                "    permissions:\n        write-all\n",
+            ),
+        ] {
+            let wf = base_ci.replacen(
+                "    runs-on: ubuntu-latest\n",
+                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                1,
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "비매핑 줄"]),
+                "job permissions probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // validNB-1: ci.yml 허용목록 밖 쓰기 권한(블록·흐름 매핑·job-level)은 차단한다.
+        for (label, replacement) in [
+            (
+                "top contents write block",
+                "permissions:\n  contents: write\n".to_string(),
+            ),
+            (
+                "top actions write block",
+                "permissions:\n  actions: write\n".to_string(),
+            ),
+            (
+                "top flow mapping contents write",
+                "permissions: { contents: write, actions: write }\n".to_string(),
+            ),
+            (
+                "top flow mapping compact",
+                "permissions: {contents:write}\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "허용목록에 없음"]),
+                "scope probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+        let job_write = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &job_write);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["permissions", "허용목록에 없음"]),
+            "job-level contents write in ci.yml must fail: {errs:?}"
+        );
+
+        // 형식 오류 흐름 매핑·알 수 없는 권한 수준은 fail-closed로 차단한다.
+        for (label, replacement, needle) in [
+            (
+                "unclosed flow mapping",
+                "permissions: { contents: write\n".to_string(),
+                "흐름 매핑 파싱 실패",
+            ),
+            (
+                "unknown permission level",
+                "permissions:\n  contents: admin\n".to_string(),
+                "권한 수준은 허용되지 않음",
+            ),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", needle]),
+                "permissions malformed probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: ci.yml 의 읽기 전용 권한(블록·흐름 매핑·빈 매핑)은 통과한다.
+        for (label, replacement) in [
+            (
+                "read block",
+                "permissions:\n  contents: read\n  actions: none\n".to_string(),
+            ),
+            (
+                "read flow mapping",
+                "permissions: { contents: read, actions: read }\n".to_string(),
+            ),
+            ("empty flow mapping", "permissions: {}\n".to_string()),
+        ] {
+            let wf = base_ci.replacen(base_perms, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe permissions probe `{label}` must pass: {errs:?}"
+            );
+        }
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+
+        // validNB-1 파일별 스코프 허용목록: 실재 워크플로의 쓰기 스코프만 허용하고,
+        // 같은 스코프라도 파일이 다르면 차단한다.
+        let wf_with_top = |perms: &str| valid_ci_yml().replacen(base_perms, perms, 1);
+        for (rel, allowed_perms, denied_perms) in [
+            (
+                ".github/workflows/codeql.yml",
+                "permissions:\n  actions: read\n  contents: read\n  security-events: write\n",
+                "permissions:\n  contents: write\n",
+            ),
+            (
+                ".github/workflows/repos-bump.yml",
+                "permissions:\n  contents: write\n  pull-requests: write\n",
+                "permissions:\n  issues: write\n",
+            ),
+            (
+                ".github/workflows/roadmap-digest.yml",
+                "permissions:\n  issues: write\n  contents: read\n",
+                "permissions:\n  contents: write\n",
+            ),
+        ] {
+            write(&tree.root, rel, &wf_with_top(allowed_perms));
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "allowlisted write scope for `{rel}` must pass: {errs:?}"
+            );
+            write(&tree.root, rel, &wf_with_top(denied_perms));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "허용목록에 없음"]),
+                "non-allowlisted write scope for `{rel}` must fail: {errs:?}"
+            );
+            fs::remove_file(tree.root.join(rel)).unwrap();
+        }
+
+        // 허용 파일의 흐름 매핑·job-level 쓰기 스코프는 허용목록 안이면 통과한다.
+        write(
+            &tree.root,
+            ".github/workflows/repos-bump.yml",
+            &wf_with_top("permissions: { contents: write, pull-requests: read }\n"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let allowed_job = base_ci.replacen(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions:\n      security-events: write\n",
+            1,
+        );
+        write(&tree.root, ".github/workflows/codeql.yml", &allowed_job);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        fs::remove_file(tree.root.join(".github/workflows/repos-bump.yml")).unwrap();
+        fs::remove_file(tree.root.join(".github/workflows/codeql.yml")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_workflow_on_indentless_sequence_and_plain_scalar() {
+        let tree = valid_tree("wf_on_indentless_1001");
+        let base_ci = valid_ci_yml();
+        let base_on = "on:\n  push:\n    branches: [develop]\n";
+
+        // blk-5a/5b: 들여쓰기 없는 블록 시퀀스와 평문 다중행 스칼라는 모두 차단한다.
+        for (label, replacement) in [
+            (
+                "indentless sequence",
+                "on:\n- push\n- pull_request_target\n".to_string(),
+            ),
+            (
+                "indentless sequence target only",
+                "on:\n- pull_request_target\n".to_string(),
+            ),
+            (
+                "plain multiline scalar",
+                "on:\n  pull_request_target\n".to_string(),
+            ),
+            (
+                "plain multiline scalar deeper",
+                "on:\n    pull_request_target\n".to_string(),
+            ),
+        ] {
+            let wf = base_ci.replacen(base_on, &replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["pull_request_target", "트리거"]),
+                "on trigger probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: 안전한 들여쓰기 없는/들여쓴 블록 시퀀스와 매핑 트리거는 통과한다.
+        for (label, replacement) in [
+            ("safe indentless sequence", "on:\n- push\n- pull_request\n"),
+            (
+                "safe indented sequence",
+                "on:\n  - push\n  - pull_request\n",
+            ),
+            ("safe mapping", "on:\n  push:\n    branches: [develop]\n"),
+        ] {
+            let wf = base_ci.replacen(base_on, replacement, 1);
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.is_empty(),
+                "safe on probe `{label}` must pass: {errs:?}"
+            );
+        }
+
+        // 비매핑·비목록 평문 스칼라 줄은 트리거 이름과 무관하게 fail-closed로 거부한다.
+        let plain = base_ci.replacen(base_on, "on:\n  push\n", 1);
+        write(&tree.root, ".github/workflows/ci.yml", &plain);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["on:", "비매핑·비목록 평문 스칼라"]),
+            "plain on scalar line must fail closed: {errs:?}"
+        );
+
+        write(&tree.root, ".github/workflows/ci.yml", &base_ci);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_dependabot_same_indent_patterns_sequence() {
+        let tree = valid_tree("dep_indent_1001");
+        let base_dep = valid_dependabot_yml();
+
+        // 양성 대조: `patterns:` 와 같은 들여쓰기의 들여쓰기 없는 블록 시퀀스도 유효한 YAML 이다.
+        let same_indent = base_dep
+            .replace(
+                "        patterns:\n          - \"sha2\"\n          - \"md-5\"",
+                "        patterns:\n        - \"sha2\"\n        - \"md-5\"",
+            )
+            .replace(
+                "        patterns:\n          - \"github/codeql-action/*\"",
+                "        patterns:\n        - \"github/codeql-action/*\"",
+            );
+        write(&tree.root, ".github/dependabot.yml", &same_indent);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조: 같은 들여쓰기 시퀀스라도 필수 그룹 항목이 빠지면 여전히 거부한다.
+        let missing = same_indent.replace("        - \"md-5\"\n", "");
+        write(&tree.root, ".github/dependabot.yml", &missing);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["rustcrypto-digest", "없음"]),
+            "missing md-5 in same-indent patterns must fail: {errs:?}"
+        );
+
+        // 음성 대조: 같은 들여쓰기 시퀀스의 빈 패턴 항목은 계속 거부한다.
+        let empty = same_indent.replace("        - \"md-5\"\n", "        - \"\"\n");
+        write(&tree.root, ".github/dependabot.yml", &empty);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["빈 `patterns` 항목"]),
+            "empty pattern in same-indent sequence must fail: {errs:?}"
+        );
+
+        write(&tree.root, ".github/dependabot.yml", base_dep);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1001_cargo_config_in_previously_skipped_dirs_scanned() {
+        let tree = valid_tree("cargo_cfg_skip_1001");
+        for rel in [
+            "build/.cargo/config.toml",
+            ".lake/.cargo/config.toml",
+            ".klaw-bin/.cargo/config.toml",
+            "crates/a/.klaw-bin/.cargo/config.toml",
+        ] {
+            write(
+                &tree.root,
+                rel,
+                "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n",
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["config allowlist"]),
+                "cargo config under previously skipped dir `{rel}` must fail closed: {errs:?}"
+            );
+            let p = tree.root.join(rel);
+            fs::remove_file(&p).unwrap();
+            if let Some(parent) = p.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+
+        // 양성 대조: 해당 디렉터리에 .cargo 설정이 없으면 통과한다.
+        write(&tree.root, "build/README.md", "harmless\n");
+        write(&tree.root, ".klaw-bin/tool.txt", "harmless\n");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(tree.root.join("build"));
+        let _ = fs::remove_dir_all(tree.root.join(".klaw-bin"));
+        let _ = fs::remove_dir_all(tree.root.join(".lake"));
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1001_crates_symlink_member_rejected() {
+        let tree = valid_tree("crates_symlink_1001");
+        let outside = tree.root.join("outside_member");
+        fs::create_dir_all(&outside).unwrap();
+        write(&outside, "Cargo.toml", &member_manifest("klaw-extra", ""));
+        std::os::unix::fs::symlink(&outside, tree.root.join("crates/klaw-extra")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/ 항목", "klaw-extra", "심볼릭 링크"]),
+            "symlink directory under crates/ must be rejected: {errs:?}"
+        );
+        // 음성 대조: 심볼릭 링크를 제거하면 통과한다.
+        fs::remove_file(tree.root.join("crates/klaw-extra")).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_wildcard_equivalent_version_reqs_rejected() {
+        for bad in [
+            ">=0",
+            ">=0.0.0",
+            ">0.0.0",
+            "<999999",
+            ">=1",
+            ">=1, <999999",
+            "0",
+            "^0",
+        ] {
+            assert!(is_wildcard_version_req(bad), "{bad} must be rejected");
+        }
+        for good in [
+            "1",
+            "0.14",
+            "^1.2",
+            "~1.2.3",
+            "=1.2.3",
+            ">=1, <2",
+            ">=0.14, <0.15",
+        ] {
+            assert!(!is_wildcard_version_req(good), "{good} must pass");
+        }
+        let tree = valid_tree("wildcard_equiv_1155");
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("version = \"1\"", "version = \">=0\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["와일드카드"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_flow_anchor_alias_rejected() {
+        let tree = valid_tree("flow_anchor_1155");
+        write(
+            &tree.root,
+            ".github/workflows/ci.yml",
+            &format!(
+                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["앵커"]), "{errs:?}");
+        // 양성 대조: 정준 워크플로는 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_registry_dep_missing_from_lock_and_pin_deviation() {
+        let tree = valid_tree("lock_missing_1155");
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nitoa = \"1\"\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["itoa", "Cargo.lock 에 없음"]), "{errs:?}");
+
+        // workspace 핀 이탈 직접 선언.
+        let tree = valid_tree("pin_deviation_1155");
+        let deps = "klaw-xml.workspace = true\nserde_json = \"2\"\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["serde_json", "핀 이탈"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_target_path_escape_and_auto_discovery() {
+        let tree = valid_tree("target_escape_1155");
+        let deps =
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps)
+                .replace("path = \"src/main.rs\"", "path = \"../../outside.rs\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["멤버 디렉터리 밖"]), "{errs:?}");
+
+        let tree = valid_tree("autoexamples_1155");
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps).replace(
+                "autobins = false\n",
+                "autobins = false\nautoexamples = true\nbuild = \"../../evil-build.rs\"\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["autoexamples = true"]), "{errs:?}");
+        assert!(has_err(&errs, &["package.build"]), "{errs:?}");
+
+        // 인라인 타깃 배열의 멤버 밖 path.
+        let tree = valid_tree("inline_target_1155");
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps).replace(
+                "[[bin]]\nname = \"a\"\npath = \"src/main.rs\"\n",
+                "test = [{ name = \"t\", path = \"../outside.rs\" }]\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["인라인 타깃"]), "{errs:?}");
+    }
+
+    #[test]
+    fn inv10_issue1155_unused_workspace_git_dep_rejected() {
+        let tree = valid_tree("unused_ws_git_1155");
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace(
+                "[profile.release]",
+                "unused-git = { git = \"https://example.invalid/repo\", tag = \"\" }\n\n[profile.release]",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["unused-git", "사용하지 않음"]), "{errs:?}");
+        assert!(has_err(&errs, &["unused-git", "비어 있음"]), "{errs:?}");
+    }
+    #[test]
+    fn inv10_issue1155_anchor_apostrophe_desync_rejected() {
+        // plain scalar 내부 아포스트로피가 따옴표 상태를 열어 뒤 앵커를 가리면 안 된다.
+        assert!(has_yaml_anchor_token("os: [don't, &a pull_request_target]"));
+        assert!(has_yaml_anchor_token("on: [*a]"));
+        assert!(has_yaml_anchor_token(
+            "os: [say\"hi, &a pull_request_target]"
+        ));
+        // 양성 대조: 스칼라 시작 위치의 따옴표 안 앵커 모양은 앵커가 아니다.
+        assert!(!has_yaml_anchor_token("name: \"&a not an anchor\""));
+        assert!(!has_yaml_anchor_token("- '&a not an anchor'"));
+        assert!(!has_yaml_anchor_token("name: 'it''s &a not an anchor'"));
+        assert!(!has_yaml_anchor_token("name: don't"));
+
+        let tree = valid_tree("anchor_desync_1155");
+        write(
+            &tree.root,
+            ".github/workflows/ci.yml",
+            &format!(
+                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["앵커"]), "{errs:?}");
+        // 양성 대조: 정준 워크플로는 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_rename_pin_bypass_and_lock_version_mismatch_rejected() {
+        // 요구 범위 판정 단위 대조.
+        assert!(lock_version_satisfies_req("1", "1.0.157"));
+        assert!(!lock_version_satisfies_req("2", "1.0.157"));
+        assert!(lock_version_satisfies_req("0.14", "0.14.5"));
+        assert!(!lock_version_satisfies_req("0.14", "0.15.0"));
+        assert!(!lock_version_satisfies_req("~1.2", "1.3.0"));
+        assert!(lock_version_satisfies_req(">=1, <2", "1.5.0"));
+        assert!(!lock_version_satisfies_req(">=1, <2", "2.0.0"));
+
+        // rename 으로 workspace 핀(serde_json = "1")을 우회하고 lock 1.x 와 어긋난 "2" 를 선언.
+        let tree = valid_tree("rename_bypass_1155");
+        let deps = "klaw-xml.workspace = true\nsj = { package = \"serde_json\", version = \"2\" }\nregex.workspace = true\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["sj", "serde_json", "핀 이탈"]), "{errs:?}");
+        assert!(
+            has_err(&errs, &["serde_json", "Cargo.lock 버전", "만족하지 않음"]),
+            "{errs:?}"
+        );
+
+        // 핀이 없는 패키지도 lock 버전이 요구 범위를 벗어나면 거부한다.
+        let tree = valid_tree("lock_version_mismatch_1155");
+        write(
+            &tree.root,
+            "Cargo.lock",
+            &format!(
+                "{}\n[[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                lockfile()
+            ),
+        );
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nitoa = \"2\"\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["itoa", "Cargo.lock 버전", "만족하지 않음"]),
+            "{errs:?}"
+        );
+
+        // 양성 대조: 핀이 없는 패키지의 rename 이 lock 버전과 맞으면 통과한다.
+        let deps = "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\nit = { package = \"itoa\", version = \"1\" }\n";
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", deps),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", deps),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1155_target_path_symlink_escape_rejected() {
+        // src/ 디렉터리 자체가 멤버 밖을 가리키는 심볼릭 링크.
+        let tree = valid_tree("target_symlink_dir_1155");
+        let outside = tree.root.join("outside_src");
+        fs::create_dir_all(&outside).unwrap();
+        write(&outside, "main.rs", "fn main() {}\n");
+        std::os::unix::fs::symlink(&outside, tree.root.join("crates/a/src")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/a", "멤버 디렉터리 밖"]),
+            "symlinked src/ must be rejected: {errs:?}"
+        );
+        // 양성 대조: 실제 src/main.rs 가 멤버 안에 있으면 통과한다.
+        fs::remove_file(tree.root.join("crates/a/src")).unwrap();
+        write(&tree.root, "crates/a/src/main.rs", "fn main() {}\n");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // src/main.rs 파일 자체가 멤버 밖을 가리키는 심볼릭 링크.
+        let tree = valid_tree("target_symlink_file_1155");
+        let outside_file = tree.root.join("outside_main.rs");
+        write(&tree.root, "outside_main.rs", "fn main() {}\n");
+        fs::create_dir_all(tree.root.join("crates/a/src")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, tree.root.join("crates/a/src/main.rs")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/a", "멤버 디렉터리 밖"]),
+            "symlinked src/main.rs must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_issue1155_wildcard_boundary_overflow_fail_closed() {
+        // 경계 +1 이 오버플로하는 범위는 패닉 없이 거부한다.
+        for bad in [
+            ">=0.18446744073709551615, <1",
+            ">=18446744073709551615, <18446744073709551615.0.1",
+            ">=0.0.18446744073709551615, <0.1",
+        ] {
+            assert!(is_wildcard_version_req(bad), "{bad} must be rejected");
+        }
+        // 양성 대조: 정상 범위는 통과한다.
+        for good in [">=1, <2", ">=0.14, <0.15", ">=0.0.3, <0.0.4"] {
+            assert!(!is_wildcard_version_req(good), "{good} must pass");
+        }
+    }
+
+    #[test]
+    fn inv10_issue1155_repos_lock_matching_entry_required() {
+        // 음성 대조: 유효한 JSON 이지만 URL 매칭 항목이 없으면 정책 우회이므로 fail-closed 로 거부한다.
+        for (label, body) in [
+            ("empty repos object", "{\"repos\": {}}\n".to_string()),
+            (
+                "unrelated repository only",
+                format!(
+                    "{{\"repos\": {{\"other\": {{\"url\": \"https://github.com/klaw-lean4/other.git\", \"tag\": \"v0.1.0\", \"rev\": \"{GIT_SHA}\"}}}}}}\n"
+                ),
+            ),
+            ("missing repos object", "{}\n".to_string()),
+            ("repos is not an object", "{\"repos\": []}\n".to_string()),
+        ] {
+            let tree = valid_tree("repos_match_1155");
+            write(&tree.root, "repos.lock.json", &body);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["repos.lock.json", "klaw-ingest", "없음"]),
+                "repos.lock.json probe `{label}` must fail closed: {errs:?}"
+            );
+        }
+
+        // 양성 대조: URL 매칭 항목이 있으면 통과하고, 무관한 추가 항목은 무시한다.
+        let tree = valid_tree("repos_match_ok_1155");
+        let with_unrelated = format!(
+            "{{\n  \"schema\": 1,\n  \"repos\": {{\n    \"other\": {{\"url\": \"https://github.com/klaw-lean4/other.git\", \"tag\": \"v9.9.9\", \"rev\": \"{}\"}},\n    \"klaw-ingest\": {{\"url\": \"{GIT_URL}.git\", \"tag\": \"v0.1.0\", \"rev\": \"{GIT_SHA}\", \"bins\": [\"klaw-xml\"]}}\n  }}\n}}\n",
+            "b".repeat(40)
+        );
+        write(&tree.root, "repos.lock.json", &with_unrelated);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        write(&tree.root, "repos.lock.json", &repos_lock());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1155_dependabot_auto_merge_token_boundary() {
+        let base_dep = valid_dependabot_yml();
+
+        // 음성 대조: 실제 자동 병합 설정/패턴(정확한 토큰)은 계속 거부한다.
+        let anchored = [
+            (
+                "key auto-merge",
+                format!("{base_dep}    auto-merge: true\n"),
+                "자동 병합",
+            ),
+            (
+                "key automerge",
+                format!("{base_dep}    automerge: true\n"),
+                "자동 병합",
+            ),
+            (
+                "quoted auto-merge key",
+                format!("{base_dep}    \"auto-merge\": true\n"),
+                "자동 병합",
+            ),
+            (
+                "exact auto-merge pattern",
+                base_dep.replace(
+                    "          - \"md-5\"\n",
+                    "          - \"md-5\"\n          - \"auto-merge\"\n",
+                ),
+                "자동 병합",
+            ),
+            (
+                "auto-merge glob pattern",
+                base_dep.replace(
+                    "        patterns:\n          - \"sha2\"\n          - \"md-5\"",
+                    "        patterns: [\"sha2\", \"md-5\", \"auto-merge*\"]",
+                ),
+                "자동 병합",
+            ),
+        ];
+        for (label, mutated, needle) in anchored {
+            let tree = valid_tree("dep_auto_merge_neg_1155");
+            write(&tree.root, ".github/dependabot.yml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "dependabot auto-merge probe `{label}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        // 양성 대조: auto-merge 를 이름 일부로만 담은 무관한 패턴/그룹은 허용한다.
+        let tree = valid_tree("dep_auto_merge_pos_1155");
+        let helper_patterns = base_dep.replace(
+            "          - \"md-5\"\n",
+            "          - \"md-5\"\n          - \"auto-merge-helper\"\n          - \"automerge-helper\"\n",
+        );
+        write(&tree.root, ".github/dependabot.yml", &helper_patterns);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        let helper_group = base_dep.replace(
+            "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n",
+            "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n      auto-merge-helper:\n        patterns:\n          - \"auto-merge-helper\"\n",
+        );
+        write(&tree.root, ".github/dependabot.yml", &helper_group);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 }
