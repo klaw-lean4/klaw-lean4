@@ -10,6 +10,12 @@
 #   exit 0 이 1 로 승격된다(침묵 통과 금지).
 # - 음성 (INV-03/INV-10): SIGKILL 후에도 생존 후손 잔존 시 침묵 통과하지 않고 exit 1 승격
 # - 양성 3: 종료 코드 보존(EXIT rc=7, TERM rc=143)과 정리 실패 승격(rm 실패 시 0→1, 4 유지)
+# - 동작 양성·음성 5d~5f (#1161 validNB-1): 6a 해시 대조와 무관하게 fail-closed 기본 함수들의 동작을 고정한다.
+#   5d _check_wait_group_gone(생존 그룹 rc=1 / 대기 창 내 소멸 rc=0), 5e _check_terminate_group(TERM→KILL 에스컬레이션 회수),
+#   5f _check_kill_job(리더 종료 후 같은 그룹 후손 회수).
+# - 정본 갱신 절차: klaw-infra ops/check_runner.sh 가 바뀌면 새 정본을 scripts/check.sh 에 동기화한 뒤
+#   KLAW_INFRA_CHECK_RUNNER=<정본 파일> bash tests/test_check_abort_unit.sh 로 6a(바이트 일치)와 1~5f(동작 대조)를
+#   모두 통과시켜야 한다. 6a 의 해시 핀만 갱신하는 것으로는 동작 회귀(5d~5f)가 통과하지 않는다.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -491,6 +497,169 @@ for f in "$log5c" "$st5c" "$to5c"; do
     exit 1
   fi
 done
+
+# 5d. _check_wait_group_gone 동작 양성·음성 대조(INV-03/INV-10, #1161 validNB-1):
+#     6a 해시 핀 갱신만으로는 통과하던 정본 회귀(항상 return 0, 대기 루프 미실행)를
+#     해시 대조 없이 동작만으로 잡는다. cleanup_check 와 같은 호출 맥락(set +e)에서 부른다
+#     (bash 5.2 set -e /proc 스캔 소멸 경합 보호).
+# 5d-1. 음성: TERM 을 무시하는 생존 프로세스 그룹은 유예(0.5초)가 지나도 rc=1 로 생존을 보고해야 한다.
+pgid5d_f="$TMP_DIR/job5d.pgid"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set -m
+  (
+    trap '' TERM
+    bash -c "trap '' TERM; sleep 30" >/dev/null 2>&1 &
+    wait
+  ) >/dev/null 2>&1 &
+  pgid=$!
+  set +m
+  printf '%s\n' "$pgid" > "$pgid5d_f"
+  sleep 0.2
+  set +e
+  _check_wait_group_gone "$pgid" 0 5
+  rc=$?
+  set -e
+  exit "$rc"
+) 2>"$TMP_DIR/sec5d1.err"
+rc5d1=$?
+set -e
+pgid5d="$(cat "$pgid5d_f")"
+if [ "$rc5d1" -ne 1 ]; then
+  kill -KILL -- "-$pgid5d" 2>/dev/null || :
+  echo "FAIL: 5d-1 생존 프로세스 그룹을 _check_wait_group_gone 이 소멸로 오판 (got $rc5d1, want 1): $(cat "$TMP_DIR/sec5d1.err")" >&2
+  exit 1
+fi
+kill -KILL -- "-$pgid5d" 2>/dev/null || :
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set +e
+  _check_wait_group_gone "$pgid5d" 0 20
+) 2>/dev/null
+rc5d_cleanup=$?
+set -e
+if [ "$rc5d_cleanup" -ne 0 ]; then
+  echo "FAIL: 5d-1 시험 그룹($pgid5d)이 SIGKILL 뒤에도 소멸로 보고되지 않음 (got $rc5d_cleanup)" >&2
+  exit 1
+fi
+
+# 5d-2. 양성: 0.3초 뒤 스스로 끝나는 그룹은 즉시 오판하지 않고 대기 창 안에서 소멸을 기다려 rc=0 을 반환해야 한다.
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set -m
+  ( sleep 0.3 ) >/dev/null 2>&1 &
+  pgid=$!
+  set +m
+  set +e
+  _check_wait_group_gone "$pgid" 0 20
+  rc=$?
+  set -e
+  exit "$rc"
+) 2>"$TMP_DIR/sec5d2.err"
+rc5d2=$?
+set -e
+if [ "$rc5d2" -ne 0 ]; then
+  echo "FAIL: 5d-2 대기 창 안에 소멸하는 프로세스 그룹을 기다리지 못함 (got $rc5d2, want 0): $(cat "$TMP_DIR/sec5d2.err")" >&2
+  exit 1
+fi
+
+# 5e. _check_terminate_group 양성 대조(INV-03/INV-10): TERM 을 무시하는 그룹에 대해 TERM→유예→KILL 로
+#     에스컬레이션해 실제로 회수(rc=0)해야 한다(KILL 에스컬레이션 제거·조기 성공 회귀를 동작으로 잡는다).
+pgid5e_f="$TMP_DIR/job5e.pgid"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set -m
+  (
+    trap '' TERM
+    bash -c "trap '' TERM; sleep 30" >/dev/null 2>&1 &
+    wait
+  ) >/dev/null 2>&1 &
+  pgid=$!
+  set +m
+  printf '%s\n' "$pgid" > "$pgid5e_f"
+  sleep 0.2
+  set +e
+  _check_terminate_group "$pgid"
+  rc=$?
+  set -e
+  exit "$rc"
+) 2>"$TMP_DIR/sec5e.err"
+rc5e=$?
+set -e
+pgid5e="$(cat "$pgid5e_f")"
+if [ "$rc5e" -ne 0 ]; then
+  kill -KILL -- "-$pgid5e" 2>/dev/null || :
+  echo "FAIL: 5e _check_terminate_group 이 TERM 무시 그룹을 KILL 로 회수하지 못함 (got $rc5e): $(cat "$TMP_DIR/sec5e.err")" >&2
+  exit 1
+fi
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set +e
+  _check_wait_group_gone "$pgid5e" 0 20
+) 2>/dev/null
+rc5e_gone=$?
+set -e
+if [ "$rc5e_gone" -ne 0 ]; then
+  kill -KILL -- "-$pgid5e" 2>/dev/null || :
+  echo "FAIL: 5e _check_terminate_group 이 rc=0 을 반환했으나 프로세스 그룹($pgid5e) 잔존" >&2
+  exit 1
+fi
+
+# 5f. _check_kill_job 양성 대조(INV-03/INV-10): 리더가 이미 종료했어도 같은 프로세스 그룹의 생존
+#     후손에게 신호가 가야 한다(그룹 신호 폴백 제거 회귀를 동작으로 잡는다).
+leader5f_f="$TMP_DIR/job5f.pgid"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  set -m
+  (
+    bash -c 'sleep 30' >/dev/null 2>&1 &
+    sleep 0.3
+  ) >/dev/null 2>&1 &
+  leader=$!
+  set +m
+  printf '%s\n' "$leader" > "$leader5f_f"
+  sleep 0.5
+  if ! _check_group_has_live "$leader" 0; then
+    exit 3
+  fi
+  set +e
+  _check_kill_job "$leader" TERM
+  _check_wait_group_gone "$leader" 0 20
+  rc=$?
+  set -e
+  exit "$rc"
+) 2>"$TMP_DIR/sec5f.err"
+rc5f=$?
+set -e
+leader5f="$(cat "$leader5f_f")"
+if [ "$rc5f" -eq 3 ]; then
+  kill -KILL -- "-$leader5f" 2>/dev/null || :
+  echo "FAIL: 5f 시험용 리더 종료 후 후손이 그룹에 남아 있지 않음(시험 성립 실패)" >&2
+  exit 1
+fi
+if [ "$rc5f" -ne 0 ]; then
+  kill -KILL -- "-$leader5f" 2>/dev/null || :
+  echo "FAIL: 5f 리더 종료 후 _check_kill_job 이 같은 그룹 후손을 회수하지 못함 (got $rc5f): $(cat "$TMP_DIR/sec5f.err")" >&2
+  exit 1
+fi
 
 # 6. 정본 7개 블록(상태 초기화 + 인라인 6함수) 바이트 일치 및 드리프트 감지 대조(INV-03/INV-10, #1161 validNB-1)
 verify_canonical_7blocks() {

@@ -17,6 +17,8 @@ cd "$ROOT"
 #   _check_wait_group_gone, _check_kill_job, _check_terminate_group,
 #   abort_pending_checks.
 # 정본의 해당 부분이 바뀌면 이 부분집합도 함께 동기화한다.
+# 동기화 뒤에는 `bash tests/test_check_abort_unit.sh` (정본 파일 대조: KLAW_INFRA_CHECK_RUNNER=<경로>)의
+# 6a 바이트 일치와 1~5f 동작 양성·음성 대조를 모두 통과시켜야 한다(해시 핀 갱신만으로는 불통과).
 #
 # 정본 abort_pending_checks 는 정본 헤더의 호출자 계약대로 record_failure 와
 # 상태 변수(_check_runner_waiting, _check_runner_aborted_pids,
