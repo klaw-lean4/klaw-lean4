@@ -75,6 +75,137 @@ impl MockRemoteWorkersServer {
     fn start_no_online_gpu() -> Self {
         Self::start(r#"{"nodes":[{"id":"w0","online":true,"gpu":false}]}"#)
     }
+
+    fn start_flip_on_marker(marker_path: PathBuf) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind flip mock remote server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut req = [0u8; 1024];
+                        let _ = stream.read(&mut req);
+                        let body = if marker_path.is_file() {
+                            r#"{"nodes":[{"id":"w1","online":false,"gpu":true,"gpu_backend":"cuda"}]}"#
+                        } else {
+                            r#"{"nodes":[{"id":"w1","online":true,"gpu":true,"gpu_backend":"cuda"}]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn start_slow_drip() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow-drip mock server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let stop_inner = Arc::clone(&stop_c);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream
+                                .set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                            let mut req = [0u8; 1024];
+                            let _ = stream.read(&mut req);
+                            let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{\"nodes\":[";
+                            if stream.write_all(hdr).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                            for _ in 0..40 {
+                                if stop_inner.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                                if stream.write_all(b" ").is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn start_ipv6_only_online_cuda() -> Option<(Self, u16)> {
+        let listener = TcpListener::bind("[::1]:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        listener.set_nonblocking(true).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let body = r#"{"nodes":[{"id":"w6","online":true,"gpu":true,"gpu_backend":"cuda"}]}"#;
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut req = [0u8; 1024];
+                        let _ = stream.read(&mut req);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Some((
+            Self {
+                base_url: format!("http://localhost:{port}"),
+                stop,
+                handle: Some(handle),
+            },
+            port,
+        ))
+    }
 }
 
 impl Drop for MockRemoteWorkersServer {
@@ -142,6 +273,7 @@ fn main() {
     let xml_sha = cfg_lines
         .next()
         .unwrap_or("1111111111111111111111111111111111111111111111111111111111111111");
+    let stop_url_file = cfg_lines.next().unwrap_or("");
 
     if args.first().map(String::as_str) == Some("--cache-sig") {
         println!(
@@ -280,6 +412,14 @@ fn main() {
                 br#"{"units":10,"parsed":10,"coverage":1.0,"ambiguous":0,"np_layer":false,"by_unit":{},"fail_reason":{}}"#,
             )
             .unwrap();
+            if !stop_url_file.is_empty() {
+                if let Ok(marker_p) = fs::read_to_string(stop_url_file) {
+                    let mp = marker_p.trim();
+                    if !mp.is_empty() {
+                        let _ = fs::write(mp, b"down");
+                    }
+                }
+            }
             if mode == "fallback" {
                 eprintln!("klaw-sem: {{\"routine_stats\":true}}");
                 eprintln!("klaw-gpu remote: connect timeout; local fallback for 60s");
@@ -408,6 +548,10 @@ impl MockHarness {
     }
 
     fn set_mode(&self, bin_name: &str, mode: &str) {
+        self.set_mode_with_extra(bin_name, mode, "");
+    }
+
+    fn set_mode_with_extra(&self, bin_name: &str, mode: &str, extra_line: &str) {
         let dst = self
             .rust_root
             .join("target")
@@ -415,7 +559,11 @@ impl MockHarness {
             .join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(
             format!("{}.cfg", dst.display()),
-            format!("{mode}\n{}\n{}\n", self.env_log.display(), self.xml_sha),
+            format!(
+                "{mode}\n{}\n{}\n{extra_line}\n",
+                self.env_log.display(),
+                self.xml_sha
+            ),
         )
         .unwrap();
     }
@@ -1123,4 +1271,206 @@ fn issue_1146_negative_remote_local_cuda_fallback_no_sem_worker_error_and_gpu_of
             && ol_log.contains("--gpu off 모드이나 earley_gpu_executed=39 (> 0) 실행됨"),
         "missing warning when GPU backend executes under --gpu off:\n{ol_log}"
     );
+}
+
+#[test]
+fn issue_1146_midrun_remote_queue_drop_reprobes_and_bounds_slow_drip_and_multi_addr() {
+    let h = MockHarness::new("midrun_reprobe_bounds");
+    let kb = env!("CARGO_BIN_EXE_klaw-build");
+
+    // 1) NB-2 residual: Remote queue is ONLINE at startup preflight, then drops offline DURING
+    //    `klaw-sem` execution while `klaw-sem` reports local `backend=cuda, earley_gpu_executed=39`
+    //    with NO stderr lines. Post-sem refresh must re-probe `/v1/workers` and classify as
+    //    `local-fallback` (never falsely claiming `remote_state=online(cuda)`).
+    let flip_marker = h.dir.join("queue_went_down.marker");
+    let marker_ptr = h.dir.join("marker_ptr.txt");
+    fs::write(&marker_ptr, flip_marker.to_string_lossy().as_bytes()).unwrap();
+    h.set_mode_with_extra("klaw-sem", "ok", &marker_ptr.to_string_lossy());
+    let srv_flip = MockRemoteWorkersServer::start_flip_on_marker(flip_marker.clone());
+
+    let out_mid_all = h.dir.join("out_midrun_drop_all");
+    let o_mid = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_mid_all.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_flip.base_url,
+        ])
+        .output()
+        .unwrap();
+    let mid_log = combined_out(&o_mid);
+    assert!(
+        o_mid.status.success(),
+        "mid-run remote drop all build failed:\n{mid_log}"
+    );
+    assert!(
+        !mid_log.contains("[gpu] 경고: 원격 GPU 큐 점검 실패"),
+        "startup preflight should have succeeded while server was online:\n{mid_log}"
+    );
+    assert!(
+        mid_log.contains("remote_state=local-fallback")
+            && mid_log.contains("[5 sem][gpu] 경고:")
+            && mid_log.contains("미사용/로컬 폴백 실행됨 (실제 backend=cuda)"),
+        "post-sem re-probe missed mid-run remote queue drop:\n{mid_log}"
+    );
+    let mid_stages: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_mid_all.join("build_stages.json")).unwrap())
+            .unwrap();
+    assert_eq!(mid_stages["gpu_remote_status"], "local-fallback");
+    assert!(
+        mid_stages["gpu_remote_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no online GPU worker"),
+        "mid-run drop build_stages.json missing gpu_remote_error: {mid_stages}"
+    );
+
+    // Same mid-run drop under `full --gpu remote`: top-level `build_status.json` must also reflect `local-fallback`.
+    let _ = fs::remove_file(&flip_marker);
+    let out_mid_full = h.dir.join("out_midrun_drop_full");
+    let o_mid_full = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "full",
+            "--snap",
+            &h.snap.to_string_lossy(),
+            "--out",
+            &out_mid_full.to_string_lossy(),
+            "--law-only",
+            "--no-docs",
+            "--no-trty",
+            "--no-lean",
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_flip.base_url,
+        ])
+        .output()
+        .unwrap();
+    let mid_full_log = combined_out(&o_mid_full);
+    assert!(
+        o_mid_full.status.success(),
+        "mid-run remote drop full build failed:\n{mid_full_log}"
+    );
+    let mid_full_status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_mid_full.join("build_status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mid_full_status["gpu_remote_status"], "local-fallback");
+    assert!(
+        mid_full_status["gpu_remote_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no online GPU worker"),
+        "mid-run drop full build_status.json missing gpu_remote_error: {mid_full_status}"
+    );
+
+    // Reset klaw-sem sidecar back to clean `ok` without flip marker.
+    h.set_mode("klaw-sem", "ok");
+
+    // 2) New valid NB (a): Slow-drip `/v1/workers` server trickling 1 byte every 100ms must be cut off
+    //    strictly by overall probe deadline (`KLAW_GPU_REMOTE_PROBE_TIMEOUT_MS=400`) instead of hanging.
+    let srv_slow = MockRemoteWorkersServer::start_slow_drip();
+    let out_slow = h.dir.join("out_slow_drip");
+    let t_slow = std::time::Instant::now();
+    let o_slow = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env("KLAW_GPU_REMOTE_PROBE_TIMEOUT_MS", "400")
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_slow.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_slow.base_url,
+        ])
+        .output()
+        .unwrap();
+    let slow_elapsed = t_slow.elapsed();
+    let slow_log = combined_out(&o_slow);
+    assert!(
+        o_slow.status.success(),
+        "slow-drip remote probe build should degrade cleanly:\n{slow_log}"
+    );
+    assert!(
+        slow_elapsed < std::time::Duration::from_millis(3200),
+        "slow-drip server was not bounded by overall deadline (elapsed={slow_elapsed:?}):\n{slow_log}"
+    );
+    assert!(
+        slow_log.contains("remote_state=local-fallback") && slow_log.contains("timed out"),
+        "slow-drip probe must report timeout fallback:\n{slow_log}"
+    );
+
+    // 3) New valid NB (b): Multi-address host (`localhost:<port>`) where one family (e.g. 127.0.0.1)
+    //    is closed/refused and `[::1]:<port>` is listening — trying all resolved addresses must succeed
+    //    when `localhost` resolves to both IPv4 and IPv6.
+    use std::net::ToSocketAddrs;
+    if let Some((srv_v6, port_v6)) = MockRemoteWorkersServer::start_ipv6_only_online_cuda() {
+        let resolved: Vec<_> = format!("localhost:{port_v6}")
+            .to_socket_addrs()
+            .map(|it| it.collect())
+            .unwrap_or_default();
+        let has_v4 = resolved.iter().any(|a| a.is_ipv4());
+        let has_v6 = resolved.iter().any(|a| a.is_ipv6());
+        if has_v4 && has_v6 {
+            let out_multi = h.dir.join("out_multi_addr_v6");
+            let o_multi = Command::new(kb)
+                .env("KLAW_RUST_ROOT", &h.rust_root)
+                .env_remove("KLAW_GPU_REMOTE_URL")
+                .args([
+                    "all",
+                    "--raw",
+                    &h.raw_law.to_string_lossy(),
+                    "--out",
+                    &out_multi.to_string_lossy(),
+                    "--date",
+                    "20261220",
+                    "--jobs",
+                    "1",
+                    "--no-lean",
+                    "--gpu",
+                    "remote",
+                    "--gpu-remote-url",
+                    &srv_v6.base_url,
+                ])
+                .output()
+                .unwrap();
+            let multi_log = combined_out(&o_multi);
+            assert!(
+                o_multi.status.success(),
+                "multi-addr localhost build failed:\n{multi_log}"
+            );
+            assert!(
+                multi_log.contains("remote_state=online(cuda)")
+                    && !multi_log.contains("[5 sem][gpu] 경고:"),
+                "multi-addr fallback across 127.0.0.1 -> [::1] failed:\n{multi_log}"
+            );
+        }
+    }
 }
