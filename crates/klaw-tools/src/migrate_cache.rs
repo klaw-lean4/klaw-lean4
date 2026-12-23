@@ -268,6 +268,31 @@ fn sync_dir_best_effort(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir_best_effort(_dir: &Path) {}
 
+/// 디렉터리 fsync. 실패를 호출자가 보고할 수 있도록 결과로 돌려준다 (INV-07).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    let f = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    f.sync_all().map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// 기존 매니페스트 바이트를 임시 파일 스테이징 + rename + 디렉터리 fsync 로 원자적 복원한다 (INV-07).
+fn restore_manifest_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| format!("{}: 부모 디렉터리가 없습니다", target.display()))?;
+    let tmp = stage_temp_file(dir, bytes)?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: rename 실패: {e}", target.display()));
+    }
+    sync_dir(dir).map_err(|e| format!("{}: 디렉터리 fsync 실패: {e}", dir.display()))
+}
+
 /// 문맥 `.pkl` → `parse_ctx_v2` Pack 스트리밍 청크 상한(`klaw-build` `PACK_PENDING_MAX_*` 와 동일 예산, #1064 NB-3).
 const CTX_MIGRATE_CHUNK_MAX_ENTRIES: usize = 2048;
 const CTX_MIGRATE_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -1039,7 +1064,18 @@ pub fn run(args: &[String]) -> i32 {
 
     let sem_dst = sem_dir.join("_manifest.jsonl");
     let shard_dst = shards_dir.join("_manifest.jsonl");
-    let old_sem_backup = fs::read(&sem_dst).ok();
+    // 백업 읽기에서 NotFound 만 "기존 매니페스트 없음"이고, 권한·루프 등의 읽기 실패는
+    // rename 전 사전 오류로 닫아 기존 매니페스트를 잃지 않는다 (INV-07).
+    let old_sem_backup = match fs::read(&sem_dst) {
+        Ok(prev) => Some(prev),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = fs::remove_file(&sem_tmp);
+            let _ = fs::remove_file(&shard_tmp);
+            eprintln!("migrate-cache sem 백업 읽기 FAIL: {}: {e}", sem_dst.display());
+            return 1;
+        }
+    };
 
     if let Err(e) = fs::rename(&sem_tmp, &sem_dst) {
         let _ = fs::remove_file(&sem_tmp);
@@ -1049,25 +1085,37 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Err(e) = fs::rename(&shard_tmp, &shard_dst) {
         let _ = fs::remove_file(&shard_tmp);
-        match old_sem_backup {
-            Some(prev) => {
-                if let Err(re) = fs::write(&sem_dst, prev) {
-                    eprintln!("migrate-cache 경고: sem 매니페스트 롤백 복원 실패 ({}): {re}", sem_dst.display());
-                }
-            }
-            None => {
-                if let Err(re) = fs::remove_file(&sem_dst) {
-                    if re.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("migrate-cache 경고: sem 매니페스트 롤백 삭제 실패 ({}): {re}", sem_dst.display());
-                    }
-                }
-            }
+        let rollback = match &old_sem_backup {
+            Some(prev) => restore_manifest_bytes(&sem_dst, prev),
+            None => match fs::remove_file(&sem_dst) {
+                Ok(()) => sync_dir(&sem_dir),
+                Err(re) if re.kind() == std::io::ErrorKind::NotFound => sync_dir(&sem_dir),
+                Err(re) => Err(format!("{}: 삭제 실패: {re}", sem_dst.display())),
+            },
+        };
+        if let Err(re) = rollback {
+            eprintln!(
+                "migrate-cache 오류: sem 매니페스트 롤백 실패 ({}): {re}",
+                sem_dst.display()
+            );
         }
         eprintln!("migrate-cache shards rename FAIL: {}: {e}", shard_dst.display());
         return 1;
     }
-    sync_dir_best_effort(&sem_dir);
-    sync_dir_best_effort(&shards_dir);
+    // 성공 후에도 디렉터리 fsync 실패를 침묵하지 않는다 (INV-07).
+    let mut sync_errs: Vec<String> = Vec::new();
+    if let Err(se) = sync_dir(&sem_dir) {
+        sync_errs.push(format!("{}: {se}", sem_dir.display()));
+    }
+    if let Err(se) = sync_dir(&shards_dir) {
+        sync_errs.push(format!("{}: {se}", shards_dir.display()));
+    }
+    if !sync_errs.is_empty() {
+        for se in &sync_errs {
+            eprintln!("migrate-cache 디렉터리 fsync FAIL: {se}");
+        }
+        return 1;
+    }
 
     println!("migrate-cache OK (sem={sem_n}, shards={shard_n})");
     0
@@ -1837,6 +1885,162 @@ mod tests {
         let got_v2_str = String::from_utf8_lossy(&got_v2);
         assert!(got_v2_str.contains("\"id\": \"002\""), "{got_v2_str}");
         assert!(!got_v2_str.contains("\"id\": \"001\""), "old V1 record must not be salvaged: {got_v2_str}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn leftover_manifest_temps(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("._manifest.jsonl.tmp-").then_some(n)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn inv10_migrate_cache_rejects_non_prefix_shard_files_and_preserves_manifests() {
+        let root = std::env::temp_dir().join(format!("klaw_migrate_prefix1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        fs::write(root.join("sem/_manifest.jsonl"), "OLD_SEM\n").unwrap();
+        fs::write(root.join("shards/_manifest.jsonl"), "OLD_SHARDS\n").unwrap();
+
+        for bad in ["norms.jsonl", ".hidden.jsonl"] {
+            let p = root.join("shards").join(bad);
+            fs::write(&p, "{\"x\":1}\n").unwrap();
+            assert_eq!(
+                run(&["--build".into(), root_s.clone()]),
+                1,
+                "접두사 밖 샤드 {bad} 는 명시 실패해야 한다"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(),
+                "OLD_SEM\n",
+                "접두사 거부 시 기존 sem 매니페스트를 보존해야 한다"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("shards/_manifest.jsonl")).unwrap(),
+                "OLD_SHARDS\n",
+                "접두사 거부 시 기존 shards 매니페스트를 보존해야 한다"
+            );
+            assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+            assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
+            fs::remove_file(&p).unwrap();
+        }
+
+        // 양성 대조: 거부 파일을 치우면 같은 입력이 성공한다.
+        assert_eq!(run(&["--build".into(), root_s]), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_migrate_cache_shards_merkle_root_and_footer_match_schema() {
+        fn sha_of(s: &str) -> String {
+            let mut h = Sha256::new();
+            h.update(s.as_bytes());
+            sha256_hex(&h.finalize())
+        }
+        let root = std::env::temp_dir().join(format!("klaw_migrate_shards1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        let s1 = "{\"n\":1}\n{\"n\":2}\n";
+        let s2 = "{\"q\":1}\n";
+        fs::write(root.join("shards/norm-0.jsonl"), s1).unwrap();
+        fs::write(root.join("shards/qty-1.jsonl"), s2).unwrap();
+
+        assert_eq!(run(&["--build".into(), root.to_string_lossy().into_owned()]), 0);
+        let raw = fs::read_to_string(root.join("shards/_manifest.jsonl")).unwrap();
+        let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["shard_file"], "norm-0.jsonl");
+        assert_eq!(lines[0]["sha256"], sha_of(s1));
+        assert_eq!(lines[0]["rows"], 2);
+        assert_eq!(lines[0]["byte_len"], s1.len() as u64);
+        assert_eq!(lines[1]["shard_file"], "qty-1.jsonl");
+        assert_eq!(lines[1]["sha256"], sha_of(s2));
+        assert_eq!(lines[1]["rows"], 1);
+        assert_eq!(lines[1]["byte_len"], s2.len() as u64);
+        assert_eq!(lines[2]["count"], 2);
+        assert_eq!(lines[2]["total_rows"], 3);
+        assert_eq!(lines[2]["total_bytes"], (s1.len() + s2.len()) as u64);
+
+        let mut expected = Sha256::new();
+        expected.update(b"klaw-shards-manifest-v1\n");
+        expected.update(format!("norm-0.jsonl\t{}\t2\t{}\n", sha_of(s1), s1.len()).as_bytes());
+        expected.update(format!("qty-1.jsonl\t{}\t1\t{}\n", sha_of(s2), s2.len()).as_bytes());
+        assert_eq!(
+            lines[2]["_merkle_root"].as_str().unwrap(),
+            sha256_hex(&expected.finalize()),
+            "shards 머클 루트는 도메인 문자열과 파일명 키 산식으로 계산돼야 한다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_backup_read_error_closes_before_rename() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("klaw_migrate_bkerr1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        // 기존 매니페스트가 자기 자신을 가리켜 읽기가 NotFound 가 아닌 오류(ELOOP)로 실패하게 한다.
+        symlink("_manifest.jsonl", root.join("sem/_manifest.jsonl")).unwrap();
+        // shards rename 이 실패하도록 대상을 비어 있지 않은 디렉터리로 둔다.
+        fs::create_dir(root.join("shards/_manifest.jsonl")).unwrap();
+        fs::write(root.join("shards/_manifest.jsonl/keep"), "x").unwrap();
+
+        let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
+        assert_eq!(code, 1, "백업 읽기 실패는 사전 오류로 닫아야 한다");
+        let md = fs::symlink_metadata(root.join("sem/_manifest.jsonl")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "백업 읽기 실패 시 sem rename 을 수행하면 안 된다"
+        );
+        assert_eq!(
+            fs::read_link(root.join("sem/_manifest.jsonl")).unwrap(),
+            PathBuf::from("_manifest.jsonl")
+        );
+        assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+        assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_restores_previous_sem_manifest_atomically_on_shards_rename_fail() {
+        let root = std::env::temp_dir().join(format!("klaw_migrate_rb1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        fs::write(root.join("sem/_manifest.jsonl"), "OLD_SEM_MANIFEST\n").unwrap();
+        // shards rename 이 실패하도록 대상을 비어 있지 않은 디렉터리로 둔다.
+        fs::create_dir(root.join("shards/_manifest.jsonl")).unwrap();
+        fs::write(root.join("shards/_manifest.jsonl/keep"), "x").unwrap();
+
+        let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
+        assert_eq!(code, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(),
+            "OLD_SEM_MANIFEST\n",
+            "shards rename 실패 시 기존 sem 매니페스트를 원자적으로 복원해야 한다"
+        );
+        assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+        assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -242,7 +242,8 @@ fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
             (Ok(tp), Ok(tq)) => tp == tq,
             _ => false,
         },
-        Kind::Other(_) => true, // 종류가 같은지는 호출부에서 확인한다.
+        // 종류가 같은 특수 파일(FIFO·소켓 등)도 권한까지 비교한다 (INV-05).
+        Kind::Other(_) => same_mode(&p, &q),
         Kind::File => {
             let name = rel
                 .file_name()
@@ -431,7 +432,12 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
                     _ => diffs.push(format!("READ_ERR {}", k.display())),
                 }
             }
-            (Some(ka), Some(kb)) if ka == kb => {}
+            (Some(ka), Some(kb)) if ka == kb => {
+                // 동일 종류 특수 파일(FIFO·소켓 등)도 모드를 비교한다 (INV-05).
+                if matches!(ka, Kind::Other(_)) && !same_mode(&old.join(k), &new.join(k)) {
+                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                }
+            }
             _ => diffs.push(format!("TYPE_DIFF {}", k.display())),
         }
     }
@@ -1014,6 +1020,86 @@ mod review990_tests {
         assert!(diffs2.iter().any(|d| d.contains("ONLY_NEW") && d.contains("only_new.txt")), "{diffs2:?}");
         assert!(diffs2.iter().any(|d| d.contains("TYPE_DIFF") && d.contains("clash")), "{diffs2:?}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod issue1158_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_strict_bytes_and_compare_check_special_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().join(format!("klaw_cb_issue1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(b.join("sub")).unwrap();
+        fs::write(a.join("sub/f.txt"), "x").unwrap();
+        fs::write(b.join("sub/f.txt"), "x").unwrap();
+        fs::set_permissions(a.join("sub/f.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(b.join("sub/f.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(a.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(b.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        let _sa = UnixListener::bind(a.join("sock")).unwrap();
+        let _sb = UnixListener::bind(b.join("sock")).unwrap();
+        fs::set_permissions(a.join("sock"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(b.join("sock"), fs::Permissions::from_mode(0o666)).unwrap();
+
+        let (_, diffs) = compare_strict_bytes(&a, &b);
+        assert!(diffs.iter().any(|d| d == "MODE_DIFF sub/f.txt"), "{diffs:?}");
+        assert!(diffs.iter().any(|d| d == "MODE_DIFF sub"), "{diffs:?}");
+        assert!(
+            diffs.iter().any(|d| d == "MODE_DIFF sock"),
+            "동일 종류 특수 파일의 권한 차이를 무시하면 안 된다: {diffs:?}"
+        );
+        let (_, _, bad) = compare(&a, &b);
+        assert!(
+            bad.iter().any(|d| d.contains("sock")),
+            "기본 compare 도 특수 파일 권한 차이를 보고해야 한다: {bad:?}"
+        );
+
+        // 권한을 맞추면 양쪽 모드 모두 SAME 이어야 한다.
+        fs::set_permissions(a.join("sub/f.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(a.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(a.join("sock"), fs::Permissions::from_mode(0o666)).unwrap();
+        let (_, diffs_eq) = compare_strict_bytes(&a, &b);
+        assert!(diffs_eq.is_empty(), "mode equal must be SAME: {diffs_eq:?}");
+        let (_, _, bad_eq) = compare(&a, &b);
+        assert!(bad_eq.is_empty(), "mode equal must be SAME: {bad_eq:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inv10_strict_bytes_canonicalize_failure_closes_with_exit_2() {
+        use std::os::unix::io::AsRawFd;
+        let root = std::env::temp_dir().join(format!("klaw_cb_canon1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let old = root.join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("f.txt"), "x").unwrap();
+        let gone = root.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let fd = File::open(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        let ghost = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        assert!(Path::new(&ghost).is_dir(), "전제: is_dir 은 통과한다");
+        assert!(
+            fs::canonicalize(&ghost).is_err(),
+            "전제: canonicalize 는 실패한다"
+        );
+        let rc = run(&[
+            "--strict-bytes".into(),
+            old.to_string_lossy().into_owned(),
+            ghost,
+        ]);
+        assert_eq!(rc, 2, "canonicalize 실패는 fail-closed 종료 2 여야 한다");
+        drop(fd);
         let _ = fs::remove_dir_all(&root);
     }
 }

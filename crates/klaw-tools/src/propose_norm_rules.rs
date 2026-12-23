@@ -165,10 +165,12 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
     for f in &files {
         let txt = fs::read_to_string(f)
             .map_err(|e| format!("sem 파일을 읽지 못함 ({}): {e}", f.display()))?;
+        let mut header_pending = true;
         for ln in txt.lines() {
             if ln.trim().is_empty() {
                 continue;
             }
+            let is_header_line = std::mem::take(&mut header_pending);
             let r = match serde_json::from_str::<Value>(ln) {
                 Ok(v @ Value::Object(_)) => v,
                 _ => {
@@ -177,6 +179,12 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
                 }
             };
             if r.get("_meta") == Some(&Value::Bool(true)) {
+                if is_header_line {
+                    continue;
+                }
+                // 헤더는 첫 비어 있지 않은 줄로 제한한다. 그 밖의 `_meta: true` 행은
+                // 헤더가 아니므로 실패 행을 침묵 누락하지 않도록 malformed 로 센다 (INV-05).
+                malformed += 1;
                 continue;
             }
             let ok = match r.get("ok") {
@@ -2146,6 +2154,52 @@ mod tests {
         let files = sem_files(&build).unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("0001.jsonl"));
+        let fails = collect_failures(&build, &work).unwrap();
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0].text, "실패 문장입니다.");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv05_collect_failures_counts_meta_true_after_first_line_as_malformed() {
+        let root = tmp("meta_mid_1158");
+        let build = root.join("build");
+        let work = root.join("work");
+        fs::create_dir_all(build.join("sem")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            build.join("sem/0001.jsonl"),
+            concat!(
+                "{\"_meta\":true,\"version\":\"v1\"}\n",
+                "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"괜찮은 문장.\",\"ok\":true}\n",
+                "{\"_meta\":true,\"law\":\"0001\",\"art\":1001,\"unit\":\"text\",\"text\":\"숨기면 안 되는 실패 문장.\",\"ok\":false,\"reason\":\"noPred\"}\n"
+            ),
+        )
+        .unwrap();
+        let err = collect_failures(&build, &work).unwrap_err();
+        assert!(
+            err.contains("1개"),
+            "첫 줄 밖 `_meta: true` 행은 malformed 1건으로 세야 한다: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_collect_failures_allows_meta_header_as_first_nonempty_line() {
+        let root = tmp("meta_first_nonempty_1158");
+        let build = root.join("build");
+        let work = root.join("work");
+        fs::create_dir_all(build.join("sem")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            build.join("sem/0001.jsonl"),
+            concat!(
+                "\n",
+                "{\"_meta\":true,\"version\":\"v1\"}\n",
+                "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"실패 문장입니다.\",\"ok\":false,\"reason\":\"noPred\"}\n"
+            ),
+        )
+        .unwrap();
         let fails = collect_failures(&build, &work).unwrap();
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].text, "실패 문장입니다.");
