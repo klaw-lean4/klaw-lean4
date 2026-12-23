@@ -1429,10 +1429,9 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         eprintln!("[주의] stage_ckpt 슬라이스 레코드 부재 ({sk}) — 빠른 스킵을 건너뜁니다");
         return false;
     };
-    if b.ckpt.cur_input_sha.is_empty()
-        || sl.input_files_sha256.is_empty()
-        || sl.input_files_sha256 != b.ckpt.cur_input_sha
-    {
+    // 빈 슬라이스 해시는 별도 분기가 필요 없다: 현재 해시가 비면 첫 조건이, 비어 있지 않으면
+    // 빈 맵과의 불일치가 거부한다 (Mut-C 생존 분기 제거, 레거시 빈 해시 거부는 테스트로 고정).
+    if b.ckpt.cur_input_sha.is_empty() || sl.input_files_sha256 != b.ckpt.cur_input_sha {
         eprintln!(
             "[주의] 빠른 스킵 무결성 검증 실패 (stage_ckpt 입력 파일 해시 부재 또는 불일치) — 단계별 체크포인트 게이트로 전환합니다"
         );
@@ -2915,18 +2914,30 @@ fn flush_slice_to_manifest_locked_with_exclusions(
     manifest.schema = CKPT_SCHEMA;
     let mut slice_ckpt = slice_ckpt;
     // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합하되,
-    // 이번 실행에서 기록에 실패한 단계(`failed_stages`)는 이전 레코드를 되살리지 않고 제거해
-    // 다음 실행 스킵을 확실히 비활성화한다 (#1159).
+    // 병합은 양쪽 입력 해시가 비어 있지 않고 일치할 때만 허용한다. 입력이 바뀌었거나
+    // 어느 한쪽 해시가 비어 있으면 이전 단계 레코드는 낡은 입력의 산출물을 가리킬 수
+    // 있으므로 병합하지 않고 과잉무효화한다 (BLK-1, #1170). 이번 실행에서 기록에 실패한
+    // 단계(`failed_stages`)도 이전 레코드를 되살리지 않고 제거해 다음 실행 스킵을
+    // 확실히 비활성화한다 (#1159). 빈 해시 flush 가 이전 해시를 상속하던 폴백(Mut-D)은
+    // 낡은 해시 아래 단계 레코드를 되살리는 경로라 제거했다.
     if let Some(prev) = manifest.slices.get(slice_key) {
-        for (stage, rec) in &prev.stages {
-            if failed_stages.contains(stage) {
-                continue;
+        let same_inputs = !slice_ckpt.input_files_sha256.is_empty()
+            && slice_ckpt.input_files_sha256 == prev.input_files_sha256;
+        if same_inputs {
+            for (stage, rec) in &prev.stages {
+                if failed_stages.contains(stage) {
+                    continue;
+                }
+                slice_ckpt
+                    .stages
+                    .entry(stage.clone())
+                    .or_insert_with(|| rec.clone());
             }
-            slice_ckpt.stages.entry(stage.clone()).or_insert_with(|| rec.clone());
-        }
-        if slice_ckpt.input_files_sha256.is_empty() {
-            slice_ckpt.input_files_sha256 = prev.input_files_sha256.clone();
-            slice_ckpt.input_files_meta = prev.input_files_meta.clone();
+            // 해시가 같음이 확인된 경우에만, 이번 flush 에 메타가 없을 때 이전 메타를
+            // 이어받아 다음 실행의 mtime 가드 재해싱을 피한다.
+            if slice_ckpt.input_files_meta.is_empty() {
+                slice_ckpt.input_files_meta = prev.input_files_meta.clone();
+            }
         }
     }
     slice_ckpt.last_flush_unix_ms = SystemTime::now()
@@ -4810,6 +4821,149 @@ mod tests {
         assert!(!verify_fast_unchanged_guard(&b_transient));
         assert!(!crate::stage_fast_unchanged(&mut b_transient).unwrap());
         assert!(!try_skip_stage(&mut b_transient, "parse").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1170_flush_merges_prev_stages_only_on_matching_input_sha() {
+        // BLK-1 (#1170): 입력 해시가 바뀐 부분 flush 가 이전 입력의 단계 레코드를 새 해시
+        // 아래 병합하면 다음 실행이 낡은 블롭을 스킵할 수 있다(과소무효화). 양쪽 해시가
+        // 비어 있지 않고 일치할 때만 병합하고, 불일치·빈값은 과잉무효화해야 한다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_merge_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sk = "slice_merge_probe";
+
+        let sha = |v: &str| -> BTreeMap<String, String> {
+            BTreeMap::from([("001.xml".to_string(), v.to_string())])
+        };
+        let meta = |size: u64| -> BTreeMap<String, FileMetaGuardSerial> {
+            BTreeMap::from([(
+                "001.xml".to_string(),
+                FileMetaGuardSerial {
+                    size,
+                    mtime_ns: 7,
+                    ctime_ns: 0,
+                    ino: 0,
+                    dev: 0,
+                },
+            )])
+        };
+        let rec = |sig: &str| StageRecord {
+            sig: sig.to_string(),
+            ..Default::default()
+        };
+        let slice = |input: BTreeMap<String, String>,
+                     input_meta: BTreeMap<String, FileMetaGuardSerial>,
+                     stages: &[(&str, &str)]|
+         -> SliceCkpt {
+            SliceCkpt {
+                last_flush_unix_ms: 0,
+                input_files_sha256: input,
+                input_files_meta: input_meta,
+                stages: stages
+                    .iter()
+                    .map(|(st, sig)| (st.to_string(), rec(sig)))
+                    .collect(),
+            }
+        };
+        let seed_prev = |prev: SliceCkpt| {
+            let mp = manifest_path(&dir);
+            fs::create_dir_all(mp.parent().unwrap()).unwrap();
+            let m = CkptManifest {
+                schema: CKPT_SCHEMA,
+                slices: BTreeMap::from([(sk.to_string(), prev)]),
+            };
+            fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+        let persisted = || load_manifest_warn(&dir).unwrap().slices.remove(sk).unwrap();
+
+        // 1) 양성 대조: 같은 입력 해시의 부분 flush 는 이전 후단 레코드를 병합하고,
+        //    이번 flush 에 메타가 없으면 이전 메타를 이어받는다. 기록 실패 단계는 제외한다.
+        seed_prev(slice(
+            sha("V1SHA"),
+            meta(11),
+            &[("parse", "V1SIG"), ("check", "V1CHK")],
+        ));
+        let failed = BTreeSet::from(["check".to_string()]);
+        flush_slice_to_manifest_locked_with_exclusions(
+            &dir,
+            sk,
+            slice(sha("V1SHA"), BTreeMap::new(), &[("resolve", "V1RES")]),
+            &failed,
+        )
+        .unwrap();
+        let p = persisted();
+        assert_eq!(
+            p.stages["parse"].sig, "V1SIG",
+            "same-input prev stage must merge"
+        );
+        assert_eq!(p.stages["resolve"].sig, "V1RES");
+        assert!(
+            !p.stages.contains_key("check"),
+            "failed stage must stay evicted even on same-input merge"
+        );
+        assert_eq!(
+            p.input_files_meta["001.xml"].size, 11,
+            "same-input flush without meta must inherit prev meta"
+        );
+
+        // 2) 음성 대조(BLK-1 실측 프로브 재현): V1 parse 뒤 V2 해시로 resolve 만 flush 하면
+        //    V1 parse 레코드가 V2 해시 아래 남으면 안 된다.
+        seed_prev(slice(sha("V1SHA"), meta(11), &[("parse", "V1SIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(sha("V2SHA"), BTreeMap::new(), &[("resolve", "V2RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert_eq!(p.input_files_sha256, sha("V2SHA"));
+        assert!(
+            !p.stages.contains_key("parse"),
+            "stale V1 stage record must not survive under V2 input hash"
+        );
+        assert_eq!(p.stages.len(), 1);
+        assert!(
+            p.input_files_meta.is_empty(),
+            "meta from a different input must not be inherited"
+        );
+
+        // 3) 음성 대조: 빈 해시 flush 는 이전 해시·단계·메타를 상속하지 않는다(Mut-D 폴백 제거).
+        seed_prev(slice(sha("V1SHA"), meta(11), &[("parse", "V1SIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(BTreeMap::new(), BTreeMap::new(), &[("resolve", "RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert!(
+            p.input_files_sha256.is_empty(),
+            "empty-hash flush must not inherit prev input hash"
+        );
+        assert!(!p.stages.contains_key("parse"));
+        assert!(p.input_files_meta.is_empty());
+
+        // 4) 음성 대조: 이전 해시가 빈 레거시 슬라이스의 단계도 병합하지 않는다.
+        seed_prev(slice(BTreeMap::new(), meta(11), &[("parse", "OLDSIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(sha("V1SHA"), BTreeMap::new(), &[("resolve", "V1RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert!(
+            !p.stages.contains_key("parse"),
+            "legacy prev slice without input hash must not merge stages"
+        );
+        assert!(p.input_files_meta.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
