@@ -1429,9 +1429,12 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         eprintln!("[주의] stage_ckpt 슬라이스 레코드 부재 ({sk}) — 빠른 스킵을 건너뜁니다");
         return false;
     };
-    if !b.ckpt.cur_input_sha.is_empty() && sl.input_files_sha256 != b.ckpt.cur_input_sha {
+    if b.ckpt.cur_input_sha.is_empty()
+        || sl.input_files_sha256.is_empty()
+        || sl.input_files_sha256 != b.ckpt.cur_input_sha
+    {
         eprintln!(
-            "[주의] 빠른 스킵 무결성 검증 실패 (stage_ckpt 입력 파일 해시 불일치) — 단계별 체크포인트 게이트로 전환합니다"
+            "[주의] 빠른 스킵 무결성 검증 실패 (stage_ckpt 입력 파일 해시 부재 또는 불일치) — 단계별 체크포인트 게이트로 전환합니다"
         );
         return false;
     }
@@ -4675,6 +4678,138 @@ mod tests {
             !verify_fast_unchanged_guard(&b_legacy),
             "legacy slice without input_files_sha256 must be rejected conservatively"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1170_empty_cur_input_sha_and_readable_old_manifest_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_empty_sha_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        for f in [
+            "summary.json", "faults.jsonl", "brackets.jsonl", "equiv.jsonl",
+            "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl",
+            "deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl",
+        ] {
+            let init = if f == "summary.json" { r#"{"laws":0}"# } else { "" };
+            fs::write(out_dir.join(f), init).unwrap();
+        }
+        assert!(crate::outputs_ready(&out_dir, true, true, false));
+
+        let raw_xml = raw_dir.join("001.xml");
+        let v1_bytes = "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n";
+        let v2_bytes = "<법령><기본정보><법령ID>001</법령ID><조문내용>개정</조문내용></기본정보></법령>\n";
+        fs::write(&raw_xml, v1_bytes).unwrap();
+
+        let mk_raw_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(), "--raw".into(), raw_dir.to_string_lossy().into(),
+                "--out".into(), out_dir.to_string_lossy().into(),
+                "--cache-dir".into(), cache_dir.to_string_lossy().into(),
+                "--date".into(), "20261223".into(), "--incremental".into(),
+                "--no-lean".into(), "--no-sem".into(), "--jobs".into(), "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            Build::new(args, env).unwrap()
+        };
+
+        let mut b_v1 = mk_raw_build();
+        init_runtime(&mut b_v1);
+        let v1_sha = b_v1.ckpt.cur_input_sha.clone();
+        assert!(!v1_sha.is_empty());
+        let slice_key = b_v1.ckpt.slice_key.clone();
+
+        for st in required_active_stages() {
+            b_v1.ckpt.new_stages.insert(
+                st.to_string(),
+                StageRecord {
+                    sig: b_v1.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                    blobs: BTreeMap::new(),
+                    outputs: BTreeMap::new(),
+                    store_outputs: BTreeMap::new(),
+                    store_file_count: None,
+                    absent_outputs: vec![format!("__absent_probe_{st}__.out")],
+                    dir_counts: BTreeMap::new(),
+                    meta: Value::Null,
+                },
+            );
+        }
+        flush_manifest(&mut b_v1).expect("V1 manifest flush must succeed");
+
+        let write_state_json = |b_ref: &Build, sha_map: &BTreeMap<String, String>| {
+            let st_val = serde_json::json!({
+                "sha256": { "001": "law_sha" },
+                "files_sha256": sha_map,
+                "args_sig": b_ref.args_sig,
+                "edges": []
+            });
+            fs::write(b_ref.state_path(), serde_json::to_vec(&st_val).unwrap()).unwrap();
+        };
+
+        // 1) 양성 대조: 정상 cur_input_sha + 일치하는 매니페스트·state.json 에서는 실제 stage_fast_unchanged 가 true 반환.
+        write_state_json(&b_v1, &v1_sha);
+        let mut b_pos = mk_raw_build();
+        init_runtime(&mut b_pos);
+        crate::stage_prepare(&mut b_pos).unwrap();
+        assert!(b_pos.outputs_ok && verify_fast_unchanged_guard(&b_pos));
+        assert!(crate::stage_fast_unchanged(&mut b_pos).unwrap());
+
+        // 2) 읽기 가능한 구 매니페스트 케이스: .manifest.lock 잠금 실패 시 기존 V1 manifest.json 은 읽기 가능하게 남고,
+        //    비엄격 모드는 계속 진행해 state.json 만 V2 해시로 갱신될 수 있다.
+        fs::write(&raw_xml, v2_bytes).unwrap();
+        let lock_p = cache_dir.join("stage_ckpt").join(".manifest.lock");
+        let _ = fs::remove_file(&lock_p);
+        fs::create_dir_all(lock_p.join("blocker")).unwrap();
+
+        let mut b_v2_flush = mk_raw_build();
+        init_runtime(&mut b_v2_flush);
+        let v2_sha = b_v2_flush.ckpt.cur_input_sha.clone();
+        assert!(!v2_sha.is_empty() && v2_sha != v1_sha);
+        b_v2_flush.ckpt.new_stages = b_v1.ckpt.new_stages.clone();
+
+        let strict_err = flush_manifest_with_strict(&mut b_v2_flush, "final", true).unwrap_err();
+        assert!(strict_err.starts_with("[ckpt:manifest]"), "{strict_err}");
+        crate::flush_manifest_after_stage(&mut b_v2_flush, "final").unwrap();
+
+        let readable_old_mf = load_manifest_warn(&cache_dir)
+            .expect("old V1 manifest.json must remain intact and readable");
+        assert_eq!(readable_old_mf.slices[&slice_key].input_files_sha256, v1_sha);
+        write_state_json(&b_v2_flush, &v2_sha);
+
+        let mut b_v2_norm = mk_raw_build();
+        init_runtime(&mut b_v2_norm);
+        crate::stage_prepare(&mut b_v2_norm).unwrap();
+        assert!(!verify_fast_unchanged_guard(&b_v2_norm));
+        assert!(!crate::stage_fast_unchanged(&mut b_v2_norm).unwrap());
+        assert!(!try_skip_stage(&mut b_v2_norm, "parse").unwrap());
+
+        // 3) BLK-1 회귀: init_runtime 시점에 일시적 원문 부재로 cur_input_sha 가 비어 있고,
+        //    stage_fast_unchanged 직전 V2 원문이 복구되어 state.json(V2)과 일치하더라도 fail-closed(false) 여야 한다.
+        let mut b_transient = mk_raw_build();
+        fs::remove_file(&raw_xml).unwrap();
+        init_runtime(&mut b_transient);
+        assert!(b_transient.ckpt.cur_input_sha.is_empty());
+        fs::write(&raw_xml, v2_bytes).unwrap();
+        crate::stage_prepare(&mut b_transient).unwrap();
+        assert!(b_transient.outputs_ok);
+        assert!(!verify_fast_unchanged_guard(&b_transient));
+        assert!(!crate::stage_fast_unchanged(&mut b_transient).unwrap());
+        assert!(!try_skip_stage(&mut b_transient, "parse").unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }
