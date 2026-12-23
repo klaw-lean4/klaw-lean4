@@ -700,6 +700,8 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
     let mut gen_bracket = 0i32;
     let mut gen_brace = 0i32;
     while i < tokens.len() {
+        let in_decl_generic_angles =
+            generic_depth > 0 && gen_paren == 0 && gen_bracket == 0 && gen_brace == 0;
         if generic_depth == 0 {
             if opens_decl_generic_params(tokens, i) {
                 generic_depth = 1;
@@ -798,7 +800,17 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
             i = stream_end;
             continue;
         }
-        out.push(tokens[i]);
+        // 선언 제네릭 파라미터 목록(`< ... >`, 괄호·대괄호·중괄호 바깥) 안에서는 렉서 최장 일치로
+        // 합쳐진 `>>` 를 `>` 두 토큰으로 분리해 직렬화한다. 앞 프로덕션 파라미터 바운드가 `>` 로 끝나고
+        // 마지막 `#[cfg(test)]` 파라미터와 선행 쉼표가 제거될 때(`A: Into<u8>, #[cfg(test)] T` -> `> >`)
+        // 처음부터 단일 파라미터였던 형태(`A: Into<u8>>` -> `>>`)와 토큰 그룹핑이 갈리는 과잉 무효화를 막는다
+        // (#1168 validNB-1). `{ 8 >> 2 }`·`[u8; 8 >> 1]` 시프트 연산은 `gen_brace`/`gen_bracket > 0` 이므로 보존된다.
+        if in_decl_generic_angles && tokens[i] == Tok::Punct(">>") {
+            out.push(Tok::Punct(">"));
+            out.push(Tok::Punct(">"));
+        } else {
+            out.push(tokens[i]);
+        }
         i += 1;
     }
     Ok(out)

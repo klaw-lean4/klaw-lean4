@@ -1351,6 +1351,89 @@ pub fn prod() -> u32 { 1 }
             "production body after kept-parameter plus `#[cfg(test)]` `>>`-bound parameter must remain hashed"
         );
 
+        // validNB-1(#6846): 프로덕션 제네릭 파라미터 바운드가 `>` 로 끝나고 후행 `#[cfg(test)]` 파라미터가
+        // 제거될 때(`> >`)와 처음부터 `#[cfg(test)]` 파라미터가 없어 렉서가 `>>` 로 묶은 형태가
+        // 중첩 깊이(짝수·홀수) 및 선언 종류(`fn`/`struct`/`enum`/`trait`/`impl`/`type`)에 관계없이
+        // 동일한 서명을 내야 하며, 프로덕션 바운드·본문·중괄호/대괄호 시프트 변경은 계속 검출해야 한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn gclose1<A: Into<u8>, #[cfg(test)] T: Clone>(a: A) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let gclose1_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for variant in [
+            "pub fn gclose1<A: Into<u8>, #[cfg(test)] T: Clone,>(a: A) -> u32 { 1 }\n",
+            "pub fn gclose1<A: Into<u8>, #[cfg(test)] T: Into<u16>>(a: A) -> u32 { 1 }\n",
+            "pub fn gclose1<A: Into<u8>, #[cfg(test)] T: Into<Vec<Vec<u16>>>>(a: A) -> u32 { 1 }\n",
+            "pub fn gclose1<#[cfg(test)] T: Clone, A: Into<u8>>(a: A) -> u32 { 1 }\n",
+            "pub fn gclose1<A: Into<u8>>(a: A) -> u32 { 1 }\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), variant).unwrap();
+            assert_eq!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                gclose1_base,
+                "trailing #[cfg(test)] generic param after `>`-ending bound must match single-param `>>` form: {variant}"
+            );
+        }
+        for mutated in [
+            "pub fn gclose1<A: Into<u16>>(a: A) -> u32 { 1 }\n",
+            "pub fn gclose1<A: Into<u8>, #[cfg(test)] T: Clone>(a: A) -> u32 { 2 }\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), mutated).unwrap();
+            assert_ne!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                gclose1_base,
+                "production bound or body mutation must rotate signature: {mutated}"
+            );
+        }
+
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct GCloseS<A: Into<u8>, #[cfg(test)] T> { pub a: A }\n\
+             pub enum GCloseE<A: Into<Vec<Vec<u8>>>, #[cfg(test)] T> { V(A) }\n\
+             pub trait GCloseTr<A: Into<Vec<u8>>, #[cfg(test)] T> { fn m(&self, a: A); }\n\
+             pub type GCloseTy<A: Into<Vec<Vec<Vec<u8>>>>, #[cfg(test)] T> = Vec<A>;\n\
+             pub struct GHost;\n\
+             impl<A: Into<u8>, #[cfg(test)] T> GCloseTr<A> for GHost { fn m(&self, _a: A) {} }\n",
+        )
+        .unwrap();
+        let gclose_decls = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct GCloseS<A: Into<u8>> { pub a: A }\n\
+             pub enum GCloseE<A: Into<Vec<Vec<u8>>>> { V(A) }\n\
+             pub trait GCloseTr<A: Into<Vec<u8>>> { fn m(&self, a: A); }\n\
+             pub type GCloseTy<A: Into<Vec<Vec<Vec<u8>>>>> = Vec<A>;\n\
+             pub struct GHost;\n\
+             impl<A: Into<u8>> GCloseTr<A> for GHost { fn m(&self, _a: A) {} }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            gclose_decls,
+            "struct/enum/trait/type/impl declarations across odd/even `>` closing depths must normalize identically"
+        );
+
+        // 중괄호·대괄호 const 시프트 연산(`>>`)은 제네릭 각도 괄호 분리 대상이 아니어야 한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct CShift<A = [u8; { 8 >> 1 }]>(pub A, pub [u8; 8 >> 1]);\n",
+        )
+        .unwrap();
+        let cshift_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for cshift_mut in [
+            "pub struct CShift<A = [u8; { 8 >> 2 }]>(pub A, pub [u8; 8 >> 1]);\n",
+            "pub struct CShift<A = [u8; { 8 >> 1 }]>(pub A, pub [u8; 8 >> 2]);\n",
+            "pub struct CShift<A = [u8; { 8 > > 1 }]>(pub A, pub [u8; 8 >> 1]);\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), cshift_mut).unwrap();
+            assert_ne!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                cshift_base,
+                "const-generic brace/bracket shift expression must keep `>>` distinct: {cshift_mut}"
+            );
+        }
+
         // nb1(#6718): 마지막 필드·튜플 필드·열거형 변형이 `#[cfg(test)]` 로 스킵될 때 앞 항목의
         // 후행 쉼표가 남지 않아야 하며(안전 방향 과잉 무효화 해소), 중간 필드 스킵은 구분자를 보존한다.
         std::fs::write(
