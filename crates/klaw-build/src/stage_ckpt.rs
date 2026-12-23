@@ -2952,11 +2952,17 @@ fn flush_slice_to_manifest_locked_with_exclusions(
 
     let body = serde_json::to_vec_pretty(&manifest).map_err(e("serialize stage_ckpt manifest"))?;
     let tmp = unique_tmp_path(&mp);
-    {
+    let tmp_write = (|| -> R<()> {
         let mut f = create_new_file(&tmp)?;
         f.write_all(&body)
             .map_err(e("write stage_ckpt manifest tmp"))?;
         f.sync_all().map_err(e("sync stage_ckpt manifest tmp"))?;
+        Ok(())
+    })();
+    if let Err(err) = tmp_write {
+        // write_all/sync_all 부분 실패(예: ENOSPC)로 남은 부분 tmp 파일도 정리한다 (#1170).
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     fs::rename(&tmp, &mp).map_err(|x| {
         let _ = fs::remove_file(&tmp);
@@ -4447,16 +4453,19 @@ mod tests {
             "cleanly recorded parse stage must skip on warm rerun"
         );
 
-        // 2) 단계 블롭 경로 쓰기 실패 주입(기존 블롭을 보존한 채 blobs_dir 를 읽기 전용 0555 로 잠금):
-        //    - 기존 블롭이 디스크에 그대로 남아 있어도 기록 실패한 단계는 매니페스트 병합 시 prev.stages 에서 제거되어야 한다(M3 대조).
+        // 2) 단계 블롭 경로 쓰기 실패 주입(결정론적: blobs_dir 자리를 일반 파일로 치환 -> 어떤 uid/OS 에서도
+        //    record_stage_after_exec_inner 의 `fs::create_dir_all(&blobs_dir)` 가 실패한다):
+        //    - 기존 매니페스트의 parse 레코드는 prev.stages 에 남아 있으므로, 기록 실패한 단계를 매니페스트 병합 시
+        //      제거하지 않으면(M3) 낡은 레코드가 되살아난다.
         //    - 기본 모드(strict=false): 경고 후 Ok(()) 로 본 빌드 계속 진행 + 기존 매니페스트의 parse 레코드 제거로 다음 실행 스킵 비활성화.
         //    - 엄격 모드(strict=true): 즉시 Err 반환.
         let blobs_dir = b1.ckpt.blobs_dir.clone().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        }
+        let _ = fs::remove_dir_all(&blobs_dir);
+        fs::write(&blobs_dir, b"not a directory\n").unwrap();
+        assert!(
+            fs::create_dir_all(&blobs_dir).is_err(),
+            "regular file at blobs_dir must deterministically fail create_dir_all on any uid/OS"
+        );
 
         let mut b_blob_strict = mk_build();
         b_blob_strict.laws_path = Some(laws_file.clone());
@@ -4476,11 +4485,6 @@ mod tests {
         flush_manifest_with_strict(&mut b_blob_warn, "parse", false)
             .expect("manifest flush removing failed stage record must succeed");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let persisted_after_blob_fail = load_manifest_warn(&cache_dir).expect("manifest exists");
         assert!(
             !persisted_after_blob_fail
@@ -4501,6 +4505,10 @@ mod tests {
             !verify_fast_unchanged_guard(&b_after_blob_fail),
             "fast_unchanged guard must also reject slice missing failed stage record"
         );
+
+        // 주입 제거: blobs_dir 를 다시 디렉터리로 되돌려 3) 의 정상 단계 기록이 가능하게 한다.
+        fs::remove_file(&blobs_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
 
         // 3) 매니페스트 flush 쓰기 실패 주입(manifest.json 경로를 비어 있지 않은 디렉터리로 치환 -> rename EISDIR):
         //    - 단계 기록(record_stage_after_exec)은 성공한 상태에서 단계 직후 flush_manifest_after_stage 가 호출되더라도
@@ -4532,6 +4540,140 @@ mod tests {
         assert!(
             !verify_fast_unchanged_guard(&b_after_mf_fail),
             "unflushed manifest must keep fast_unchanged disabled on next run"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1159_fast_unchanged_guard_rejects_stale_input_sha() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1159_guard_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let raw_xml = raw_dir.join("001.xml");
+        fs::write(
+            &raw_xml,
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+
+        let b_base = mk_build();
+        assert!(
+            !b_base.ckpt.cur_input_sha.is_empty(),
+            "baseline input file sha must be computed"
+        );
+        let slice_key = b_base.ckpt.slice_key.clone();
+
+        // 가드를 통과할 수 있는 합성 슬라이스: required_active_stages() 10개 레코드가 현재 빌드의
+        // 단계 서명과 일치하고, 산출물 검증은 존재하지 않는 absent_outputs 로 비공허(vacuous 아님)를 만족한다.
+        let mut stages = BTreeMap::new();
+        for st in required_active_stages() {
+            stages.insert(
+                st.to_string(),
+                StageRecord {
+                    sig: b_base.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                    blobs: BTreeMap::new(),
+                    outputs: BTreeMap::new(),
+                    store_outputs: BTreeMap::new(),
+                    store_file_count: None,
+                    absent_outputs: vec![format!("__absent_probe_{st}__.out")],
+                    dir_counts: BTreeMap::new(),
+                    meta: Value::Null,
+                },
+            );
+        }
+        let write_slice = |input_sha: BTreeMap<String, String>| {
+            let mut m = CkptManifest {
+                schema: CKPT_SCHEMA,
+                slices: BTreeMap::new(),
+            };
+            m.slices.insert(
+                slice_key.clone(),
+                SliceCkpt {
+                    last_flush_unix_ms: 0,
+                    input_files_sha256: input_sha,
+                    input_files_meta: BTreeMap::new(),
+                    stages: stages.clone(),
+                },
+            );
+            let mp = manifest_path(&cache_dir);
+            fs::create_dir_all(mp.parent().unwrap()).unwrap();
+            fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+
+        // 1) 양성 대조: 슬라이스의 input_files_sha256 이 현재 입력과 같으면 가드가 통과한다.
+        write_slice(b_base.ckpt.cur_input_sha.clone());
+        let b_pos = mk_build();
+        assert!(
+            verify_fast_unchanged_guard(&b_pos),
+            "matching input sha slice must pass fast_unchanged guard (positive control)"
+        );
+
+        // 2) 음성 대조(BLK-1 / 변이 M6): 원문 내용이 바뀌어 현재 입력 해시가 슬라이스와 달라지면
+        //    단계 서명·산출물 검증은 모두 통과하더라도 가드는 반드시 false 를 반환해야 한다.
+        fs::write(
+            &raw_xml,
+            "<법령><기본정보><법령ID>001</법령ID><조문내용>개정</조문내용></기본정보></법령>\n",
+        )
+        .unwrap();
+        let b_neg = mk_build();
+        assert_ne!(
+            b_neg.ckpt.cur_input_sha, b_base.ckpt.cur_input_sha,
+            "changed raw input must change cur_input_sha"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_neg),
+            "stale slice input_files_sha256 must be rejected by fast_unchanged guard after input change"
+        );
+        let mut b_neg_skip = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_neg_skip, "parse").unwrap(),
+            false,
+            "stale slice must not 0s-skip parse after input content change"
+        );
+
+        // 3) 레거시 슬라이스(input_files_sha256 이 빈 맵)도 보수적으로 거부한다.
+        write_slice(BTreeMap::new());
+        let b_legacy = mk_build();
+        assert!(
+            !verify_fast_unchanged_guard(&b_legacy),
+            "legacy slice without input_files_sha256 must be rejected conservatively"
         );
 
         let _ = fs::remove_dir_all(&dir);
