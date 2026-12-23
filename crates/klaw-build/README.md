@@ -90,6 +90,22 @@ target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no
 - `state.json` 은 단계 끝에서 캐시에 복사 보존하고, 다음 실행 출력에 없을 때만 복원합니다. 산출물 자체는 복원하지 않으므로 `fast_unchanged` 는 산출물이 실재하고 `args_sig`·파일 해시가 맞을 때만 멈춥니다.
 - 이미 실제 경로인 `sem/`·`lean/.lake` 는 덮어쓰지 않고 경고만 남깁니다. `--no-lean` 이면 `lean/` 을 만들지 않습니다.
 
+### 단계별 체크포인트(`stage_ckpt`) 기록 실패 정책 및 스킵 시간 실측 (#1032, #1159)
+
+- **최적화 계층 기록 실패 정책 통일 (`KLAW_STRICT_STAGE_CKPT`)**:
+  - 기본 모드(`KLAW_STRICT_STAGE_CKPT=0` 또는 미설정): 단계 실행 성공 직후 체크포인트 블롭 기록(`record_stage_after_exec`)이나 매니페스트 기록(`flush_manifest_after_stage` 및 최종 `flush_manifest_with_policy`)에 쓰기·잠금 실패가 발생하더라도 이미 완료된 본 빌드를 실패시키지 않고 `[주의]` 경고를 남긴 뒤 계속 진행합니다. 기록에 실패한 단계는 매니페스트 병합 시 `prev.stages`에서 명시적으로 제거(매니페스트 쓰기 자체가 실패한 경우에도 잠금 없는 공유 파일 삭제 없이 다음 실행의 입력·서명·산출물 SHA-256 대조로 불일치 레코드를 거부)하여 다음 실행에서 낡은 레코드로 스킵되는 과소무효화를 차단합니다.
+  - 엄격 모드(`KLAW_STRICT_STAGE_CKPT=1`/`true`/`yes`/`on`): 단계 체크포인트 기록 실패와 단계별·최종 매니페스트 flush 실패 모두 즉시 비영(non-zero) 오류로 빌드를 중단합니다.
+- **병렬 `--cache-sig` 프로브 및 0초 스킵 대표 코퍼스 실측 (`corpus-law` 표본: 법률 191건 + 행정규칙 411건 = 602 XML, 61.73 MiB, `--date 20261218 --incremental --no-lean --jobs 2`)**:
+
+| 실행 경로 | 총 소요 시간 | 콜드 대비 단축 | `bin_sigs_probe_ms` (11개 바이너리) | 동작 요약 |
+|---|---:|---:|---:|---|
+| `cold_build` | `44.18 s` (`44,181.9 ms`) | 기준 (1.0×) | `237.07 ms` (콜드 기동) | 12개 단계 전체 실행 (`out/` `53.20 MiB`, `cache/` `223.21 MiB`) |
+| `warm_fast_unchanged` | `0.34 s` (`342.4 ms`) | **129.1×** | `17.56 ms` | 기본 `mtime+size` 입력 게이트 + 산출물·체크포인트 무결성 확인 후 `fast_unchanged` 조기 종료 |
+| `warm_verify_input_sha` (`--verify-input-sha`) | `0.37 s` (`366.5 ms`) | **120.6×** | `16.86 ms` | 602개 원문 XML(`61.73 MiB`) 전 바이트 SHA-256 해싱 강제(`+24.1 ms`) 후 `fast_unchanged` 조기 종료 |
+| `warm_stage_by_stage_0s_skip` | `0.50 s` (`501.3 ms`) | **88.1×** | `17.82 ms` | `fast_unchanged` 우회 후 9개 단계(`parse`~`shards`) 산출물·블롭 SHA-256 전수 검증 기반 0초 스킵 |
+
+  - 11개 외부 단계 바이너리(`klaw-xml`~`klaw-store`) `--cache-sig` 병렬 프로브는 웜 페이지 캐시에서 `16.9~17.8 ms`(순차 실행 `12.3 ms`와 동급), 콜드 페이지 캐시 첫 기동에서도 `237.1 ms`(전체 콜드 빌드의 `0.54%`)로 상한이 묶입니다. 기동 시 입력·산출물 해시 검증과 프로브 합계(`0.34~0.50 s`)는 콜드 빌드(`44.18 s`) 대비 약 `0.8~1.1%`에 불과하여 코퍼스 규모에서도 약 `43.7 s`의 스킵 이득이 유지됩니다.
+
 ## 맞춘 파이썬 의미 (함정)
 
 - JSON 꼴: `json.dumps(ensure_ascii=False)`(구분자 `, `·`: `), `indent=1`. serde_json 은 `preserve_order`(dict 차례)와

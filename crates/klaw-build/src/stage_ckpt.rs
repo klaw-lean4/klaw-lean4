@@ -1078,12 +1078,13 @@ pub struct StageCkptRuntime {
     skipped_set: BTreeSet<String>,
     invalidated_state_once: bool,
     new_stages: BTreeMap<String, StageRecord>,
+    record_failed_stages: BTreeSet<String>,
 }
 
 impl StageCkptRuntime {
-    /// 이번 실행에서 기록(실행 완료·검증 스킵 복원 포함)된 단계 레코드가 있는지(BLK-8 단계별 flush 게이트).
-    pub fn has_recorded_stages(&self) -> bool {
-        !self.new_stages.is_empty()
+    /// 이번 실행에서 매니페스트에 반영할 변경(신규/복원 단계 레코드 또는 기록 실패로 인한 단계 제외)이 있는지.
+    pub fn has_manifest_updates(&self) -> bool {
+        !self.new_stages.is_empty() || !self.record_failed_stages.is_empty()
     }
 }
 
@@ -1101,6 +1102,7 @@ impl Default for StageCkptRuntime {
             skipped_set: BTreeSet::new(),
             invalidated_state_once: false,
             new_stages: BTreeMap::new(),
+            record_failed_stages: BTreeSet::new(),
         }
     }
 }
@@ -1427,6 +1429,12 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         eprintln!("[주의] stage_ckpt 슬라이스 레코드 부재 ({sk}) — 빠른 스킵을 건너뜁니다");
         return false;
     };
+    if !b.ckpt.cur_input_sha.is_empty() && sl.input_files_sha256 != b.ckpt.cur_input_sha {
+        eprintln!(
+            "[주의] 빠른 스킵 무결성 검증 실패 (stage_ckpt 입력 파일 해시 불일치) — 단계별 체크포인트 게이트로 전환합니다"
+        );
+        return false;
+    }
     let blobs_dir = cd.join("stage_ckpt").join("blobs").join(&sk);
     for req_stage in required_active_stages() {
         let Some(rec) = sl.stages.get(req_stage) else {
@@ -1627,6 +1635,7 @@ pub fn try_skip_stage(b: &mut Build, stage: &str) -> R<bool> {
     println!("[ckpt] {stage} 단계 0초 스킵 (서명·산출물 해시 일치)");
     b.ckpt.skipped_stages.push(stage.to_string());
     b.ckpt.skipped_set.insert(stage.to_string());
+    b.ckpt.record_failed_stages.remove(stage);
     b.ckpt.new_stages.insert(stage.to_string(), rec);
     Ok(true)
 }
@@ -2644,10 +2653,24 @@ fn record_stage_after_exec_inner(
     Ok(Some(rec))
 }
 
-/// 단계가 성공적으로 실행된 직후 산출물 해시와 중간 블롭을 기록한다 (`#1017` B2 / N5).
+/// 단계가 성공적으로 실행된 직후 산출물 해시와 중간 블롭을 기록한다 (`#1017` B2 / N5, `#1159`).
 /// 기본적으로 체크포인트 기록 실패는 경고 후 해당 단계 레코드를 생략(스킵 비활성화)하여 본 빌드를 중단시키지 않으며,
 /// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류로 실패시킨다.
 pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[Value]) -> R<()> {
+    record_stage_after_exec_with_strict(
+        b,
+        stage,
+        stage_added_mods,
+        env_flag("KLAW_STRICT_STAGE_CKPT", false),
+    )
+}
+
+pub(crate) fn record_stage_after_exec_with_strict(
+    b: &mut Build,
+    stage: &str,
+    stage_added_mods: &[Value],
+    strict: bool,
+) -> R<()> {
     if !b.ckpt.enabled {
         return Ok(());
     }
@@ -2664,13 +2687,15 @@ pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[V
                     leftovers.join(", ")
                 );
             }
+            b.ckpt.record_failed_stages.remove(stage);
             b.ckpt.new_stages.insert(stage.to_string(), rec);
             Ok(())
         }
         Ok(None) => Ok(()),
         Err(err) => {
             b.ckpt.new_stages.remove(stage);
-            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
+            b.ckpt.record_failed_stages.insert(stage.to_string());
+            if strict {
                 Err(err)
             } else {
                 eprintln!(
@@ -2748,7 +2773,39 @@ pub fn flush_manifest(b: &mut Build) -> R<()> {
         input_files_meta: input_meta,
         stages: b.ckpt.new_stages.clone(),
     };
-    flush_slice_to_manifest_locked(cd, &b.ckpt.slice_key, slice_ckpt)
+    flush_slice_to_manifest_locked_with_exclusions(
+        cd,
+        &b.ckpt.slice_key,
+        slice_ckpt,
+        &b.ckpt.record_failed_stages,
+    )
+}
+
+/// `record_stage_after_exec` 와 동일한 실패 정책으로 `stage_ckpt/manifest.json` 을 기록한다 (`#1159`).
+/// 기본 모드(`KLAW_STRICT_STAGE_CKPT=0`/미설정)에서는 매니페스트 잠금·쓰기 실패 시 경고를 남기고
+/// 본 빌드를 계속 진행하며(미기록 단계는 다음 실행 스킵 비활성화),
+/// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류(`[ckpt:manifest] ...`)로 빌드를 실패시킨다.
+pub fn flush_manifest_with_policy(b: &mut Build, context: &str) -> R<()> {
+    flush_manifest_with_strict(b, context, env_flag("KLAW_STRICT_STAGE_CKPT", false))
+}
+
+pub(crate) fn flush_manifest_with_strict(b: &mut Build, context: &str, strict: bool) -> R<()> {
+    match flush_manifest(b) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if strict {
+                Err(format!("[ckpt:manifest] {err}"))
+            } else {
+                // 공유 `--cache-dir` 의 다른 슬라이스 빌드가 기록한 `manifest.json` 을 잠금 없이 지우지 않는다.
+                // 이전 매니페스트 레코드가 남아 있어도 다음 실행에서 `cur_input_sha`·`want_sig`·산출물/블롭 SHA-256
+                // 전수 대조가 불일치 레코드를 거부하므로 과소무효화 없이 해당 슬라이스의 신규 스킵 영속화만 생략된다.
+                eprintln!(
+                    "[주의] {context} stage_ckpt/manifest.json 기록 생략 ({err}) — 빌드는 계속하며 다음 실행 스킵 영속화를 생략합니다"
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 슬라이스 키 형식(64-hex SHA-256)인지. GC 가 지울 디렉터리 이름을 이 형식으로 제한해
@@ -2824,10 +2881,25 @@ fn gc_orphan_blob_dirs(
     removed
 }
 
+#[cfg(test)]
 fn flush_slice_to_manifest_locked(
     cache_dir: &Path,
     slice_key: &str,
     slice_ckpt: SliceCkpt,
+) -> R<()> {
+    flush_slice_to_manifest_locked_with_exclusions(
+        cache_dir,
+        slice_key,
+        slice_ckpt,
+        &BTreeSet::new(),
+    )
+}
+
+fn flush_slice_to_manifest_locked_with_exclusions(
+    cache_dir: &Path,
+    slice_key: &str,
+    slice_ckpt: SliceCkpt,
+    failed_stages: &BTreeSet<String>,
 ) -> R<()> {
     let ckpt_root = cache_dir.join("stage_ckpt");
     fs::create_dir_all(&ckpt_root).map_err(e("mkdir stage_ckpt"))?;
@@ -2839,10 +2911,14 @@ fn flush_slice_to_manifest_locked(
     });
     manifest.schema = CKPT_SCHEMA;
     let mut slice_ckpt = slice_ckpt;
-    // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합한다.
-    // 낡은 레코드가 남아도 try_skip_stage 가 서명·부모·산출물 해시를 전수 검증한다.
+    // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합하되,
+    // 이번 실행에서 기록에 실패한 단계(`failed_stages`)는 이전 레코드를 되살리지 않고 제거해
+    // 다음 실행 스킵을 확실히 비활성화한다 (#1159).
     if let Some(prev) = manifest.slices.get(slice_key) {
         for (stage, rec) in &prev.stages {
+            if failed_stages.contains(stage) {
+                continue;
+            }
             slice_ckpt.stages.entry(stage.clone()).or_insert_with(|| rec.clone());
         }
         if slice_ckpt.input_files_sha256.is_empty() {
@@ -4301,6 +4377,162 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n_chk, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1159_ckpt_write_failure_policy_unifies_stage_and_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1159_policy_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+
+        let laws_file = dir.join("laws_tmp.jsonl");
+        fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
+
+        // 1) 기준선 양성: 정상 기록 및 매니페스트 flush 후 다음 실행에서 parse 0초 스킵 적중.
+        let mut b1 = mk_build();
+        b1.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b1, "parse", &[], false)
+            .expect("baseline stage ckpt record must succeed");
+        assert!(b1.ckpt.has_manifest_updates());
+        flush_manifest_with_strict(&mut b1, "parse", false)
+            .expect("baseline manifest flush must succeed");
+
+        let mut b_warm = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_warm, "parse").unwrap(),
+            true,
+            "cleanly recorded parse stage must skip on warm rerun"
+        );
+
+        // 2) 단계 블롭 경로 쓰기 실패 주입(기존 블롭을 보존한 채 blobs_dir 를 읽기 전용 0555 로 잠금):
+        //    - 기존 블롭이 디스크에 그대로 남아 있어도 기록 실패한 단계는 매니페스트 병합 시 prev.stages 에서 제거되어야 한다(M3 대조).
+        //    - 기본 모드(strict=false): 경고 후 Ok(()) 로 본 빌드 계속 진행 + 기존 매니페스트의 parse 레코드 제거로 다음 실행 스킵 비활성화.
+        //    - 엄격 모드(strict=true): 즉시 Err 반환.
+        let blobs_dir = b1.ckpt.blobs_dir.clone().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let mut b_blob_strict = mk_build();
+        b_blob_strict.laws_path = Some(laws_file.clone());
+        assert!(
+            record_stage_after_exec_with_strict(&mut b_blob_strict, "parse", &[], true).is_err(),
+            "strict mode must fail immediately on stage ckpt blob write error"
+        );
+
+        let mut b_blob_warn = mk_build();
+        b_blob_warn.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b_blob_warn, "parse", &[], false)
+            .expect("default non-strict mode must warn and continue when stage ckpt blob write fails");
+        assert!(
+            b_blob_warn.ckpt.has_manifest_updates(),
+            "failed stage record must mark manifest exclusion update"
+        );
+        flush_manifest_with_strict(&mut b_blob_warn, "parse", false)
+            .expect("manifest flush removing failed stage record must succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let persisted_after_blob_fail = load_manifest_warn(&cache_dir).expect("manifest exists");
+        assert!(
+            !persisted_after_blob_fail
+                .slices
+                .get(&b1.ckpt.slice_key)
+                .unwrap()
+                .stages
+                .contains_key("parse"),
+            "failed stage record must be evicted from persisted manifest instead of resurrected from prev.stages"
+        );
+        let mut b_after_blob_fail = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_after_blob_fail, "parse").unwrap(),
+            false,
+            "stage whose ckpt record failed must be excluded from warm skip even when old blobs remain on disk"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_after_blob_fail),
+            "fast_unchanged guard must also reject slice missing failed stage record"
+        );
+
+        // 3) 매니페스트 flush 쓰기 실패 주입(manifest.json 경로를 비어 있지 않은 디렉터리로 치환 -> rename EISDIR):
+        //    - 단계 기록(record_stage_after_exec)은 성공한 상태에서 단계 직후 flush_manifest_after_stage 가 호출되더라도
+        //      기본 모드(strict=false)는 빌드를 중단시키지 않고 Ok(()) 를 반환하며 다음 실행 스킵만 비활성화.
+        //    - 엄격 모드(strict=true)는 즉시 Err("[ckpt:manifest] ...") 반환.
+        let mp = manifest_path(&cache_dir);
+        let _ = fs::remove_file(&mp);
+        fs::create_dir_all(mp.join("blocker")).unwrap();
+
+        let mut b_mf_strict = mk_build();
+        b_mf_strict.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b_mf_strict, "parse", &[], true).unwrap();
+        let strict_err = flush_manifest_with_strict(&mut b_mf_strict, "parse", true)
+            .expect_err("strict mode must fail when manifest.json flush fails");
+        assert!(strict_err.starts_with("[ckpt:manifest]"), "{strict_err}");
+
+        let mut b_mf_warn = mk_build();
+        b_mf_warn.laws_path = Some(laws_file);
+        record_stage_after_exec_with_strict(&mut b_mf_warn, "parse", &[], false).unwrap();
+        crate::flush_manifest_after_stage(&mut b_mf_warn, "parse")
+            .expect("default flush_manifest_after_stage must warn and keep build running on manifest write failure");
+
+        let mut b_after_mf_fail = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_after_mf_fail, "parse").unwrap(),
+            false,
+            "unflushed manifest must keep warm skip disabled on next run"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_after_mf_fail),
+            "unflushed manifest must keep fast_unchanged disabled on next run"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

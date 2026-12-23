@@ -6907,15 +6907,14 @@ fn can_dag_parallel(b: &Build) -> bool {
     )
 }
 
-/// 단계 완료 직후 체크포인트 매니페스트를 원자적으로 flush 한다(BLK-8).
-/// 실패를 경고로 삼키면 재개 보장이 침묵 실패하므로 오류로 올린다.
-fn flush_manifest_after_stage(b: &mut Build) -> R<()> {
-    // prepare/fast_unchanged 처럼 기록 대상이 아닌 단계 뒤에는 아직 완료 레코드가 없어 기존 매니페스트를
-    // 빈 단계 맵으로 덮어쓰게 된다. 기록된 새 단계가 있을 때만 flush 한다(BLK-8).
-    if !b.ckpt.has_recorded_stages() {
+/// 단계 완료 직후 체크포인트 매니페스트를 원자적으로 flush 한다(BLK-8, #1159).
+/// `record_stage_after_exec` 와 동일한 실패 정책(기본값: 경고 후 본 빌드 계속 진행·미기록 단계 스킵 비활성화,
+/// `KLAW_STRICT_STAGE_CKPT=1`: 즉시 오류 반환)으로 일원화한다.
+pub(crate) fn flush_manifest_after_stage(b: &mut Build, context: &str) -> R<()> {
+    if !b.ckpt.has_manifest_updates() {
         return Ok(());
     }
-    stage_ckpt::flush_manifest(b).map_err(|x| format!("[ckpt:manifest] {x}"))
+    stage_ckpt::flush_manifest_with_policy(b, context)
 }
 
 /// 3-way 병렬(`emit` + `tables` + `sem`) 중 일부만 실패했을 때, 이미 성공한 형제 단계들의
@@ -6981,7 +6980,7 @@ fn record_dag_3way_partial_completions(
         }
         Err(x) => errs.push(format!("[sem] {x}")),
     }
-    if let Err(fe) = flush_manifest_after_stage(b) {
+    if let Err(fe) = flush_manifest_after_stage(b, "emit+tables+sem(partial)") {
         errs.push(fe);
     }
     errs.join("; ")
@@ -7090,7 +7089,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                     if let Err(x) = stage_ckpt::record_stage_after_exec(b, "emit", &emods_ckpt)
                         .and_then(|_| stage_ckpt::record_stage_after_exec(b, "tables", &tmods_ckpt))
                         .and_then(|_| stage_ckpt::record_stage_after_exec(b, "sem", &[]))
-                        .and_then(|_| flush_manifest_after_stage(b))
+                        .and_then(|_| flush_manifest_after_stage(b, "emit+tables+sem"))
                     {
                         res = Err(format!("[ckpt] {x}"));
                         break;
@@ -7159,7 +7158,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                     b.mods.clone()
                 };
                 if let Err(x) = stage_ckpt::record_stage_after_exec(b, name, &added_mods)
-                    .and_then(|_| flush_manifest_after_stage(b))
+                    .and_then(|_| flush_manifest_after_stage(b, name))
                 {
                     res = Err(format!("[{name}:ckpt] {x}"));
                     break;
@@ -7173,12 +7172,8 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
         idx += 1;
     }
     if res.is_ok() && stopped.is_none() {
-        if let Err(x) = stage_ckpt::flush_manifest(b) {
-            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
-                res = Err(format!("[ckpt:manifest] {x}"));
-            } else {
-                eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
-            }
+        if let Err(x) = stage_ckpt::flush_manifest_with_policy(b, "final") {
+            res = Err(x);
         }
     }
     if let Some(t) = b.tmp.take() {
@@ -26310,7 +26305,7 @@ fn fixture() {}
         stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
         stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
         stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
-        flush_manifest_after_stage(&mut b1).unwrap();
+        flush_manifest_after_stage(&mut b1, "check").unwrap();
 
         // 3-way 병렬 중 emit·tables 는 성공하고 sem 은 실패한 상황을 시뮬레이션한다.
         let mut mem = HashMap::new();
