@@ -692,7 +692,44 @@ fn match_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
 fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
+    // 아이템 선언(`fn`/`struct`/`enum`/`union`/`trait`/`type`/`impl`)의 제네릭 파라미터 목록 `< ... >`
+    // 깊이. 이 안의 `#[cfg(test)]` 는 아이템·필드가 아니라 제네릭 파라미터에 붙은 속성이므로
+    // `skip_annotated_item` 대신 `skip_generic_param` 으로 파라미터 하나만 스킵한다(#1168 re-review).
+    let mut generic_depth = 0i32;
+    let mut gen_paren = 0i32;
+    let mut gen_bracket = 0i32;
+    let mut gen_brace = 0i32;
     while i < tokens.len() {
+        if generic_depth == 0 {
+            if opens_decl_generic_params(tokens, i) {
+                generic_depth = 1;
+                gen_paren = 0;
+                gen_bracket = 0;
+                gen_brace = 0;
+            }
+        } else {
+            match tokens[i] {
+                Tok::Punct("(") => gen_paren += 1,
+                Tok::Punct(")") => gen_paren = (gen_paren - 1).max(0),
+                Tok::Punct("[") => gen_bracket += 1,
+                Tok::Punct("]") => gen_bracket = (gen_bracket - 1).max(0),
+                Tok::Punct("{") => gen_brace += 1,
+                Tok::Punct("}") => gen_brace = (gen_brace - 1).max(0),
+                _ => {}
+            }
+            if gen_paren == 0 && gen_bracket == 0 && gen_brace == 0 {
+                match tokens[i] {
+                    Tok::Punct("<") => generic_depth += 1,
+                    Tok::Punct("<<") => generic_depth += 2,
+                    Tok::Punct(">") => generic_depth -= 1,
+                    Tok::Punct(">>") => generic_depth -= 2,
+                    _ => {}
+                }
+                if generic_depth < 0 {
+                    generic_depth = 0;
+                }
+            }
+        }
         // 연속된 외부 속성 묶음(`#[allow(...)] #[cfg(test)] ...`) 전체를 한 단위로 검사한다.
         if let Some(first_end) = match_outer_attr(tokens, i)? {
             let mut attrs = vec![(i, first_end)];
@@ -705,7 +742,51 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
                 .iter()
                 .any(|&(s, e)| is_test_only_cfg(&tokens[s + 2..e - 1]));
             if any_test_cfg {
-                i = skip_annotated_item(tokens, j)?;
+                let end = if generic_depth > 0 {
+                    skip_generic_param(tokens, j)?
+                } else {
+                    skip_annotated_item(tokens, j)?
+                };
+                // 마지막 필드·변형·제네릭 파라미터를 스킵해 뒤에 구분자가 없으면(닫는 구분자 직전),
+                // 앞 항목이 남긴 후행 쉼표도 지워 테스트 전용 항목 유무로 서명이 갈리지 않게 한다.
+                if matches!(tokens.get(end), Some(Tok::Punct("}" | ")" | ">" | ">>")))
+                    && out.last() == Some(&Tok::Punct(","))
+                {
+                    out.pop();
+                }
+                if generic_depth == 1 {
+                    let closes_list = matches!(tokens.get(end), Some(Tok::Punct(">" | ">>")));
+                    if closes_list && out.last() == Some(&Tok::Punct("<")) {
+                        // 테스트 전용 제네릭 파라미터만 남은 빈 목록 `< >` 는 통째로 지워
+                        // 제네릭이 없던 형태와 서명이 같아지게 한다(과잉 무효화 방지).
+                        out.pop();
+                        if tokens.get(end) == Some(&Tok::Punct(">>")) {
+                            generic_depth = 0;
+                        } else {
+                            generic_depth -= 1;
+                        }
+                        if generic_depth <= 0 {
+                            generic_depth = 0;
+                            gen_paren = 0;
+                            gen_bracket = 0;
+                            gen_brace = 0;
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                    if tokens.get(end) == Some(&Tok::Punct(">>")) {
+                        // `T: Into<u8>>` 처럼 건너뛴 파라미터의 내부 제네릭 닫힘과 목록 닫힘이 `>>` 한
+                        // 토큰으로 합쳐져 있으면, 남는 목록 닫힘 `>` 하나로 축약한다.
+                        out.push(Tok::Punct(">"));
+                        generic_depth = 0;
+                        gen_paren = 0;
+                        gen_bracket = 0;
+                        gen_brace = 0;
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i = end;
                 continue;
             }
         }
@@ -721,6 +802,90 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
         i += 1;
     }
     Ok(out)
+}
+
+/// `<` 가 아이템 선언(`fn`/`struct`/`enum`/`union`/`trait`/`type` 이름 뒤 또는 `impl` 뒤)의
+/// 제네릭 파라미터 목록을 여는지 판정한다.
+fn opens_decl_generic_params(tokens: &[Tok<'_>], i: usize) -> bool {
+    if tokens.get(i) != Some(&Tok::Punct("<")) {
+        return false;
+    }
+    let Some(prev) = i.checked_sub(1).and_then(|p| tokens.get(p)) else {
+        return false;
+    };
+    if *prev == Tok::Ident("impl") {
+        return true;
+    }
+    if !matches!(prev, Tok::Ident(_)) {
+        return false;
+    }
+    let Some(prev2) = i.checked_sub(2).and_then(|p| tokens.get(p)) else {
+        return false;
+    };
+    matches!(
+        prev2,
+        Tok::Ident("fn" | "struct" | "enum" | "union" | "trait" | "type")
+    )
+}
+
+/// `< ... >` 제네릭 파라미터 목록 안의 `#[cfg(test)]` 제네릭 파라미터를 다음 최상위 `,`(함께 소비)
+/// 또는 목록을 닫는 `>` 직전까지 스킵한다. `skip_annotated_item` 은 아이템·필드 문맥을 전제하므로
+/// 제네릭 파라미터 뒤의 `>` 를 추적하지 못한 채 함수 본문의 닫는 `}` 에서 멈춰 뒤쪽 프로덕션
+/// 토큰을 통째로 삼킨다(과소 무효화, #1168 re-review). 구분자 불균형이나 모호한 `<<` 는 원문 폴백(Err).
+fn skip_generic_param(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut k = start;
+    while k < tokens.len() {
+        let top = paren == 0 && bracket == 0 && brace == 0;
+        match tokens[k] {
+            Tok::Punct("(") => paren += 1,
+            Tok::Punct(")") => {
+                paren -= 1;
+                if paren < 0 {
+                    return Err(());
+                }
+            }
+            Tok::Punct("[") => bracket += 1,
+            Tok::Punct("]") => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return Err(());
+                }
+            }
+            Tok::Punct("{") => brace += 1,
+            Tok::Punct("}") => {
+                brace -= 1;
+                if brace < 0 {
+                    return Err(());
+                }
+            }
+            Tok::Punct("<") if top => angle += 1,
+            Tok::Punct("<<") if top => return Err(()),
+            Tok::Punct(">") if top => {
+                if angle == 0 {
+                    return Ok(k);
+                }
+                angle -= 1;
+            }
+            Tok::Punct(">>") if top => {
+                if angle <= 1 {
+                    // `T: Into<u8>>` 처럼 내부 제네릭 닫힘과 파라미터 목록 닫힘이 `>>` 한 토큰으로
+                    // 합쳐진 경우: 닫는 토큰은 소비하지 않고 종료한다.
+                    return Ok(k);
+                }
+                angle -= 2;
+            }
+            Tok::Punct(",") if top && angle == 0 => {
+                return Ok(k + 1);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Err(())
 }
 
 /// 단항 `!` 연산자 뒤에 올 수 있는 키워드(`if !(c)`, `while !(c)` 등)는 매크로 이름이 아니다.

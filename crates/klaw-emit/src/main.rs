@@ -1083,6 +1083,358 @@ pub fn prod() -> u32 { 1 }
     }
 
     #[test]
+    fn inv10_cfg_test_generic_params_and_last_item_trailing_comma_1157() {
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_emit_1157_gen_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = init_valid_workspace_fixture(&tmp);
+        let runner = compile_emit_build_runner(&tmp, "emit_build_1157_gen");
+
+        // BLK1(#6718): `#[cfg(test)]` 제네릭 파라미터 뒤 `>` 를 추적하지 못해 함수 본문·뒤쪽 토큰을
+        // 통째로 삼키던 과소 무효화. 테스트 전용 파라미터만 남은 `< >` 는 지워 제네릭이 없던 형태와 같아진다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn f<#[cfg(test)] T: Clone>(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let fn_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn f(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            fn_base,
+            "skipped #[cfg(test)] fn generic parameter must normalize like the parameterless signature"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "// note\npub fn f<#[cfg(test)] U: Copy>(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            fn_base,
+            "test-only fn generic parameter rename/bound edit must keep signature invariant"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn f<#[cfg(test)] T: Clone>(x: u32) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            fn_base,
+            "production body after #[cfg(test)] fn generic parameter must remain hashed"
+        );
+
+        // struct 제네릭 파라미터와 뒤따르는 프로덕션 필드.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct S<#[cfg(test)] T: Clone> { pub a: u32 }\n",
+        )
+        .unwrap();
+        let st_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct S { pub a: u32 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            st_base,
+            "skipped #[cfg(test)] struct generic parameter must preserve the struct body"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct S<#[cfg(test)] T: Clone> { pub a: u64 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            st_base,
+            "production struct field after #[cfg(test)] generic parameter must remain hashed"
+        );
+
+        // impl 제네릭 파라미터: 스킵 뒤 타깃 타입과 본문이 모두 보존돼야 한다.
+        let im_v1 = "pub trait Marker {}\npub struct S<U>(U);\nimpl<#[cfg(test)] T: Clone> Marker for S<u32> { pub fn g(&self) -> u32 { 1 } }\n";
+        std::fs::write(crate_dir.join("src/lib.rs"), im_v1).unwrap();
+        let im_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            im_v1.replace("impl<#[cfg(test)] T: Clone> Marker", "impl Marker"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            im_base,
+            "skipped #[cfg(test)] impl generic parameter must preserve the impl target and body"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            im_v1.replace("S<u32>", "S<u64>"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            im_base,
+            "impl target type after #[cfg(test)] generic parameter must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            im_v1.replace("u32 { 1 }", "u32 { 2 }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            im_base,
+            "impl body after #[cfg(test)] generic parameter must remain hashed"
+        );
+
+        // trait 제네릭 파라미터와 수명 제네릭 파라미터.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub trait Tr<#[cfg(test)] T: Clone> { fn g() -> u32 { 1 } }\n",
+        )
+        .unwrap();
+        let tr_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub trait Tr<#[cfg(test)] T: Clone> { fn g() -> u32 { 2 } }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            tr_base,
+            "trait body after #[cfg(test)] generic parameter must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn life<#[cfg(test)] 'a: 'static>(x: &'a u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let lt_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn life<#[cfg(test)] 'a>(x: &'a u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            lt_base,
+            "test-only lifetime generic parameter bound change must keep signature invariant"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn life<#[cfg(test)] 'a: 'static>(x: &'a u32) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            lt_base,
+            "production body after #[cfg(test)] lifetime generic parameter must remain hashed"
+        );
+
+        // const 제네릭 파라미터: 종전 RAW 폴백 대신 정밀 정규화(주석 변경 불변·본문 변경 검출).
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn cg<#[cfg(test)] const N: usize>(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let cg_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "// comment\npub fn cg<#[cfg(test)] const N: usize>(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cg_base,
+            "const generic parameter #[cfg(test)] must not fall back to RAW source hashing"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn cg<#[cfg(test)] const N: usize>(x: u32) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cg_base,
+            "production body after #[cfg(test)] const generic parameter must remain hashed"
+        );
+
+        // 다중 제네릭 파라미터·후행 쉼표·내부 제네릭이 `>>` 로 합쳐진 바운드의 정규화.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn multi<U, #[cfg(test)] T: Clone>(x: U) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let multi_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for variant in [
+            "pub fn multi<U, #[cfg(test)] T: Clone,>(x: U) -> u32 { 1 }\n",
+            "pub fn multi<#[cfg(test)] T: Clone, U>(x: U) -> u32 { 1 }\n",
+            "pub fn multi<U>(x: U) -> u32 { 1 }\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), variant).unwrap();
+            assert_eq!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                multi_base,
+                "test-only generic parameter variants must normalize identically: {variant}"
+            );
+        }
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn multi<U, #[cfg(test)] T: Clone>(x: U) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            multi_base,
+            "production body after mixed generic parameters must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nb<#[cfg(test)] T: Into<u8>>(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let nb_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nb(x: u32) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            nb_base,
+            "skipped generic parameter with nested `>>` bound must normalize like the parameterless signature"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nb<#[cfg(test)] T: Into<u8>>(x: u32) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            nb_base,
+            "production body after nested-generic-bound `#[cfg(test)]` parameter must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nbu<U, #[cfg(test)] T: Into<u8>>(x: U) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let nbu_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nbu<U>(x: U) -> u32 { 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            nbu_base,
+            "skipped generic parameter with nested `>>` bound after a kept parameter must collapse cleanly"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn nbu<U, #[cfg(test)] T: Into<u8>>(x: U) -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            nbu_base,
+            "production body after kept-parameter plus `#[cfg(test)]` `>>`-bound parameter must remain hashed"
+        );
+
+        // nb1(#6718): 마지막 필드·튜플 필드·열거형 변형이 `#[cfg(test)]` 로 스킵될 때 앞 항목의
+        // 후행 쉼표가 남지 않아야 하며(안전 방향 과잉 무효화 해소), 중간 필드 스킵은 구분자를 보존한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct LastF { pub a: u32, #[cfg(test)] pub b: u32 }\n",
+        )
+        .unwrap();
+        let last_field = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for variant in [
+            "pub struct LastF { pub a: u32, #[cfg(test)] pub b: u32, }\n",
+            "pub struct LastF { pub a: u32 }\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), variant).unwrap();
+            assert_eq!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                last_field,
+                "trailing #[cfg(test)] field must not leave a trailing comma in the signature: {variant}"
+            );
+        }
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct LastT(pub u32, #[cfg(test)] pub Vec<u8>);\n",
+        )
+        .unwrap();
+        let last_tup = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for variant in [
+            "pub struct LastT(pub u32, #[cfg(test)] pub Vec<u8>,);\n",
+            "pub struct LastT(pub u32);\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), variant).unwrap();
+            assert_eq!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                last_tup,
+                "trailing #[cfg(test)] tuple field must not leave a trailing comma: {variant}"
+            );
+        }
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub enum LastE { A, #[cfg(test)] B }\n",
+        )
+        .unwrap();
+        let last_enum = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        for variant in [
+            "pub enum LastE { A, #[cfg(test)] B, }\n",
+            "pub enum LastE { A }\n",
+        ] {
+            std::fs::write(crate_dir.join("src/lib.rs"), variant).unwrap();
+            assert_eq!(
+                run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+                last_enum,
+                "trailing #[cfg(test)] enum variant must not leave a trailing comma: {variant}"
+            );
+        }
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct MidF { pub a: u32, #[cfg(test)] pub b: u8, pub c: u64 }\n",
+        )
+        .unwrap();
+        let mid_field = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct MidF { pub a: u32, pub c: u64 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            mid_field,
+            "skipped middle #[cfg(test)] field must keep the production separator intact"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub struct MidF { pub a: u32, #[cfg(test)] pub b: u8, pub c: u128 }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            mid_field,
+            "production field after skipped middle #[cfg(test)] field must remain hashed"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn inv10_workspace_manifest_and_lock_fail_closed_and_propagated_1157() {
         let tmp = std::env::temp_dir().join(format!(
             "klaw_emit_1157_ws_{}_{}",
