@@ -35,7 +35,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 기존 deflate(1) Pack 의 매직(읽기 호환 전용).
@@ -368,6 +368,11 @@ pub struct BucketIndex {
     pub live: BTreeMap<String, IndexEntry>,
     pub total_records: u64,
     pub dead_records: u64,
+}
+
+fn empty_bucket_index() -> Arc<BucketIndex> {
+    static EMPTY: OnceLock<Arc<BucketIndex>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(BucketIndex::default())))
 }
 
 impl BucketIndex {
@@ -1223,7 +1228,7 @@ pub struct ParsePackStore {
     read_only: bool,
     /// 버전 규격 디렉터리 이름에서 도출한 기대 의미 버전(토큰). 임의 이름이면 `None`.
     expected_semantic_ver: Option<String>,
-    idx_cache: Mutex<HashMap<u8, BucketIndex>>,
+    idx_cache: Mutex<HashMap<u8, Arc<BucketIndex>>>,
     /// `idx_cache` 엔트리가 결박된, 실제 파일 바이트 전체 SHA-256 검증을 통과한 버킷 `file_sha256`(#1104).
     /// 오직 검증된 경로만 기록한다: `open_attested_v3_bucket` 은 해시 일치 확인 후, `write_bucket_file` 은
     /// 방금 계산·기록한 파일 해시로, `put_bucket` 은 매니페스트 해시와 실제 바이트 일치(`committed`)를
@@ -1644,7 +1649,7 @@ impl ParsePackStore {
     ///   Linux coarse clock 동일 틱 제자리 덮어쓰기+`set_modified` 교체도 100% 탐지한다.
     /// - 매니페스트 읽기 1회(원시 바이트 동일 시 JSON 재파싱 0회) + 버킷 `open` 1회 + 스트리밍 해시 1회로
     ///   인덱스 조회와 `get` 레코드 읽기를 같은 파일 디스크립터에서 처리해 이중 열기·TOCTOU 를 없앤다.
-    fn open_attested_v3_bucket(&self, bucket: u8) -> Option<(File, u64, BucketIndex)> {
+    fn open_attested_v3_bucket(&self, bucket: u8) -> Option<(File, u64, Arc<BucketIndex>)> {
         let (st, m) = self.manifest_state();
         if st != ManifestState::Valid {
             self.evict_bucket_caches(bucket);
@@ -1729,16 +1734,17 @@ impl ParsePackStore {
         if let (Ok(idx_guard), Ok(sha_guard)) = (self.idx_cache.lock(), self.idx_sha_cache.lock()) {
             if sha_guard.get(&bucket).is_some_and(|s| s == &actual) {
                 if let Some(cached) = idx_guard.get(&bucket) {
-                    return Some((f, file_len, cached.clone()));
+                    return Some((f, file_len, Arc::clone(cached)));
                 }
             }
         }
         match read_v3_index_from_file(&mut f, file_len) {
             Ok(ix) => {
+                let ix = Arc::new(ix);
                 if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
                     (self.idx_cache.lock(), self.idx_sha_cache.lock())
                 {
-                    idx_guard.insert(bucket, ix.clone());
+                    idx_guard.insert(bucket, Arc::clone(&ix));
                     sha_guard.insert(bucket, actual);
                 }
                 Some((f, file_len, ix))
@@ -1847,32 +1853,38 @@ impl ParsePackStore {
     /// 검증하지 않는다. 이 경로는 미검증 인덱스를 `idx_cache`/`idx_sha_cache` 에 결박하지 않으므로
     /// 기대 해시가 같은 캐시 항목은 오직 실제 바이트를 검증한 경로만 기록한다. 따라서 이 인덱스의 live 키가 실제 증명(attested)되었다는 보장은 없으며,
     /// 레코드 사용과 자가치유 판정은 반드시 해시 증명을 강제하는 `get` 을 거쳐야 한다(#1104).
-    pub fn load_index(&self, bucket: u8) -> BucketIndex {
+    pub fn load_index(&self, bucket: u8) -> Arc<BucketIndex> {
         if self.expected_semantic_ver.is_some() {
             let Some(expected_sha) = self.expected_versioned_bucket_sha(bucket) else {
-                return BucketIndex::default();
+                return empty_bucket_index();
             };
             if let (Ok(idx_guard), Ok(sha_guard)) =
                 (self.idx_cache.lock(), self.idx_sha_cache.lock())
             {
                 if sha_guard.get(&bucket).is_some_and(|s| s == &expected_sha) {
                     if let Some(cached) = idx_guard.get(&bucket) {
-                        return cached.clone();
+                        return Arc::clone(cached);
                     }
                 }
             }
-            return self.load_index_strict(bucket).unwrap_or_default();
+            return self
+                .load_index_strict(bucket)
+                .map(Arc::new)
+                .unwrap_or_else(empty_bucket_index);
         }
         if let Ok(guard) = self.idx_cache.lock() {
             if let Some(cached) = guard.get(&bucket) {
-                return cached.clone();
+                return Arc::clone(cached);
             }
         }
-        let loaded = self.load_index_strict(bucket).unwrap_or_default();
+        let loaded = self
+            .load_index_strict(bucket)
+            .map(Arc::new)
+            .unwrap_or_else(empty_bucket_index);
         if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
             (self.idx_cache.lock(), self.idx_sha_cache.lock())
         {
-            idx_guard.insert(bucket, loaded.clone());
+            idx_guard.insert(bucket, Arc::clone(&loaded));
             sha_guard.remove(&bucket);
         }
         loaded
@@ -2151,11 +2163,12 @@ impl ParsePackStore {
         &self,
         bucket: u8,
         records_area: &[u8],
-        idx: &BucketIndex,
+        idx: BucketIndex,
         verified_keys: HashSet<String>,
         updates: &Mutex<ManifestBatchUpdates>,
     ) -> Result<(), String> {
-        let file_bytes = wrap_v3_file(records_area, idx)?;
+        let idx = Arc::new(idx);
+        let file_bytes = wrap_v3_file(records_area, &idx)?;
         let file_sha = sha256_hex(&file_bytes);
         let bpath = self.bucket_path(bucket);
         self.atomic_write_tier_c(&bpath, &file_bytes)?;
@@ -2176,7 +2189,7 @@ impl ParsePackStore {
         if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
             (self.idx_cache.lock(), self.idx_sha_cache.lock())
         {
-            idx_guard.insert(bucket, idx.clone());
+            idx_guard.insert(bucket, Arc::clone(&idx));
             sha_guard.insert(bucket, file_sha.clone());
         }
         if let Some((len, mtime_ns)) = Self::file_meta_key(&bpath) {
@@ -2335,7 +2348,7 @@ impl ParsePackStore {
             let items: Vec<(String, Vec<u8>)> = raws.into_iter().collect();
             let (new_blob, new_idx) = build_bucket_v3(&items)?;
             let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
-            self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, updates)?;
+            self.write_bucket_file(bucket, &new_blob, new_idx, all_verified, updates)?;
             return Ok(changed);
         }
 
@@ -2401,7 +2414,7 @@ impl ParsePackStore {
             if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
                 (self.idx_cache.lock(), self.idx_sha_cache.lock())
             {
-                idx_guard.insert(bucket, idx.clone());
+                idx_guard.insert(bucket, Arc::new(idx));
                 if let Some(mb) = &manifest_entry {
                     sha_guard.insert(bucket, mb.file_sha256.clone());
                 } else {
@@ -2466,7 +2479,7 @@ impl ParsePackStore {
             }
             (blob, idx, vkeys)
         };
-        self.write_bucket_file(bucket, &final_blob, &final_idx, verified_keys, updates)?;
+        self.write_bucket_file(bucket, &final_blob, final_idx, verified_keys, updates)?;
         Ok(written)
     }
 
@@ -2488,7 +2501,7 @@ impl ParsePackStore {
         let items: Vec<(String, Vec<u8>)> = merged.into_iter().collect();
         let (new_blob, new_idx) = build_bucket_v3(&items)?;
         let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
-        self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, updates)?;
+        self.write_bucket_file(bucket, &new_blob, new_idx, all_verified, updates)?;
         Ok(batch_keys.len())
     }
 
@@ -2555,7 +2568,7 @@ impl ParsePackStore {
             }
             let (new_blob, new_idx) = compact_bucket_bytes_v3(&records_area, &idx);
             let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
-            self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, &updates)?;
+            self.write_bucket_file(bucket, &new_blob, new_idx, all_verified, &updates)?;
         } else {
             let Some(idx) = self.load_index_strict(bucket) else {
                 return Ok(false);
@@ -2570,7 +2583,7 @@ impl ParsePackStore {
                     let (records_area, _) = split_v3_file(&blob)?;
                     let (new_blob, new_idx) = compact_bucket_bytes_v3(&records_area, &idx);
                     let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
-                    self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, &updates)?;
+                    self.write_bucket_file(bucket, &new_blob, new_idx, all_verified, &updates)?;
                 }
                 PackKind::LegacyDeflate => {
                     let mut items: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2586,7 +2599,7 @@ impl ParsePackStore {
                     items.sort_by(|a, b| a.0.cmp(&b.0));
                     let (new_blob, new_idx) = build_bucket_v3(&items)?;
                     let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
-                    self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, &updates)?;
+                    self.write_bucket_file(bucket, &new_blob, new_idx, all_verified, &updates)?;
                 }
                 PackKind::Unknown => return Err("알 수 없는 pack 매직 — compact 할 수 없습니다".into()),
             }
@@ -4970,6 +4983,174 @@ mod tests {
         // 양성 복구: 주입 해제 후 재기록이 성공하고 조회 히트한다.
         store.put_batch(&v3).unwrap();
         assert_eq!(store.get(&k1).as_deref(), Some(br#"{"v":3}"#.as_slice()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1156_load_index_shares_arc_and_invalidates_on_update_with_bench() {
+        let base = mk_tmp("issue1156_arc_bench");
+        let dir_ver = base.join("parse_ctx_v_1156115611561156");
+        let store = ParsePackStore::new(dir_ver.clone());
+
+        const ENTRY_COUNT: usize = 4096;
+        const BENCH_ITERS: usize = 1000;
+        let entries: Vec<(String, Vec<u8>)> = (0..ENTRY_COUNT)
+            .map(|i| {
+                (
+                    format!("4e{i:062x}"),
+                    format!(r#"{{"id":{i},"context":true}}"#).into_bytes(),
+                )
+            })
+            .collect();
+        assert_eq!(store.put_batch(&entries).unwrap(), ENTRY_COUNT);
+
+        // (1) 양성(버전 규격): attested 캐시 적중은 깊은 복제 없이 동일 Arc<BucketIndex> 를 공유한다.
+        let ix1 = store.load_index(0x4e);
+        let ix2 = store.load_index(0x4e);
+        assert_eq!(ix1.live.len(), ENTRY_COUNT);
+        assert!(
+            Arc::ptr_eq(&ix1, &ix2),
+            "versioned cache hit must share Arc<BucketIndex> without deep clone"
+        );
+        assert!(
+            Arc::ptr_eq(&store.load_index(0x99), &store.load_index(0x99)),
+            "empty bucket fallback must share static empty Arc<BucketIndex>"
+        );
+
+        // (2) 합성 벤치 실측: 4,096 엔트리 버킷 × 1,000회 조회에서 깊은 복제 vs Arc 공유 비교.
+        let t_clone = std::time::Instant::now();
+        let mut clone_sum = 0usize;
+        for _ in 0..BENCH_ITERS {
+            let cloned: BucketIndex = (*ix1).clone();
+            clone_sum = clone_sum.wrapping_add(cloned.live.len());
+        }
+        let elapsed_deep_clone = t_clone.elapsed();
+
+        let t_arc = std::time::Instant::now();
+        let mut arc_sum = 0usize;
+        for _ in 0..BENCH_ITERS {
+            let shared = store.load_index(0x4e);
+            arc_sum = arc_sum.wrapping_add(shared.live.len());
+        }
+        let elapsed_arc_hit = t_arc.elapsed();
+        assert_eq!(clone_sum, ENTRY_COUNT * BENCH_ITERS);
+        assert_eq!(arc_sum, ENTRY_COUNT * BENCH_ITERS);
+        let avoided_key_bytes = ENTRY_COUNT * 64 * BENCH_ITERS;
+        eprintln!(
+            "[#1156 벤치] entries={ENTRY_COUNT}, iters={BENCH_ITERS}: deep_clone={elapsed_deep_clone:?} vs load_index(Arc)={elapsed_arc_hit:?}, avoided_key_heap_bytes={avoided_key_bytes}"
+        );
+
+        // (3) 양성(비버전): 첫 적재 후 후속 캐시 적중은 동일 Arc<BucketIndex> 를 공유한다.
+        let ustore = ParsePackStore::new(base.join("legacy_unversioned_pack"));
+        assert_eq!(ustore.put_batch(&entries[..32]).unwrap(), 32);
+        ustore.idx_cache.lock().unwrap().clear();
+        let u1 = ustore.load_index(0x4e);
+        let u2 = ustore.load_index(0x4e);
+        assert_eq!(u1.live.len(), 32);
+        assert!(
+            Arc::ptr_eq(&u1, &u2),
+            "unversioned cache hit must share Arc<BucketIndex>"
+        );
+        // (3b) 비버전 load_index 는 미검증 인덱스를 적재할 때 기존 idx_sha_cache 결박을 해제한다(M7).
+        assert!(
+            !ustore.idx_sha_cache.lock().unwrap().contains_key(&0x4e),
+            "unversioned load_index must remove idx_sha_cache binding"
+        );
+        let ustore_m7 = ParsePackStore::new(base.join("legacy_unversioned_pack_m7"));
+        assert_eq!(ustore_m7.put_batch(&entries[..8]).unwrap(), 8);
+        assert!(
+            ustore_m7.idx_sha_cache.lock().unwrap().contains_key(&0x4e),
+            "precondition: fresh unversioned write binds idx_sha_cache"
+        );
+        ustore_m7.idx_cache.lock().unwrap().clear();
+        assert_eq!(ustore_m7.load_index(0x4e).live.len(), 8);
+        assert!(
+            !ustore_m7.idx_sha_cache.lock().unwrap().contains_key(&0x4e),
+            "unversioned load_index must remove idx_sha_cache binding (M7)"
+        );
+
+        // (4) 음성 1(갱신·컴팩션 무효화 및 기존 스냅샷 불변성):
+        let k_extra = format!("4e{:062x}", ENTRY_COUNT + 1);
+        assert_eq!(
+            store
+                .put_batch(&[(k_extra, br#"{"id":"extra"}"#.to_vec())])
+                .unwrap(),
+            1
+        );
+        let ix_after_put = store.load_index(0x4e);
+        assert!(
+            !Arc::ptr_eq(&ix1, &ix_after_put),
+            "put_batch must rotate cached Arc"
+        );
+        assert_eq!(
+            ix1.live.len(),
+            ENTRY_COUNT,
+            "caller snapshot must remain immutable"
+        );
+        assert_eq!(ix_after_put.live.len(), ENTRY_COUNT + 1);
+
+        assert_eq!(
+            store
+                .put_batch(&[(entries[0].0.clone(), br#"{"id":0,"rev":2}"#.to_vec())])
+                .unwrap(),
+            1
+        );
+        let ix_dead = store.load_index(0x4e);
+        assert_eq!(ix_dead.dead_records, 1);
+        assert!(store.compact_bucket(0x4e).unwrap());
+        let ix_compact = store.load_index(0x4e);
+        assert!(
+            !Arc::ptr_eq(&ix_dead, &ix_compact),
+            "compact_bucket must rotate cached Arc"
+        );
+        assert_eq!(ix_compact.dead_records, 0);
+
+        // (5) 음성 2(외부 라이터 매니페스트 전진 시 옛 Arc 미서빙 + 미증명 경로 비결박):
+        let k_ext = format!("4e{:062x}", ENTRY_COUNT + 2);
+        assert_eq!(
+            ParsePackStore::new(dir_ver)
+                .put_batch(&[(k_ext.clone(), br#"{"id":"ext"}"#.to_vec())])
+                .unwrap(),
+            1
+        );
+        let ix_unver1 = store.load_index(0x4e);
+        let ix_unver2 = store.load_index(0x4e);
+        assert!(
+            !Arc::ptr_eq(&ix_compact, &ix_unver1),
+            "stale pre-advance Arc must not be served"
+        );
+        assert!(ix_unver1.live.contains_key(&k_ext));
+        assert!(
+            !Arc::ptr_eq(&ix_unver1, &ix_unver2),
+            "unverified load_index must not bind Arc into idx_cache"
+        );
+        assert_eq!(
+            store.get(&k_ext).as_deref(),
+            Some(br#"{"id":"ext"}"#.as_slice())
+        );
+        assert!(Arc::ptr_eq(
+            &store.load_index(0x4e),
+            &store.load_index(0x4e)
+        ));
+
+        // (6) open_attested_v3_bucket 캐시 적중 공유(M6): get 직후 직접 호출 2회는 동일 Arc 를 공유한다.
+        let att1 = store
+            .open_attested_v3_bucket(0x4e)
+            .expect("attested open 1")
+            .2;
+        let att2 = store
+            .open_attested_v3_bucket(0x4e)
+            .expect("attested open 2")
+            .2;
+        assert!(
+            Arc::ptr_eq(&att1, &att2),
+            "open_attested_v3_bucket cache hit must share Arc<BucketIndex>"
+        );
+        assert!(
+            Arc::ptr_eq(&att1, &store.load_index(0x4e)),
+            "attested and load_index cache hits must share the same Arc"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

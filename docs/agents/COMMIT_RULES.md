@@ -74,6 +74,11 @@ Agent-Session: <session-or-run-id>
 Verified-By: <실행한 검증 명령 또는 klaw-gov 게이트>
 ```
 
+### 정본과 게이트 역할 분담 및 기푸시 커밋 수용 원칙
+
+- **규범 정본과 검사 도구**: 커밋 작성자·트레일러 규범의 정본은 본 문서(§4~§5)입니다. `crates/klaw-tools/src/commit_authors.rs`의 `klaw-tools commit-authors --range <base..head>`는 §4의 공용·봇 이메일 차단을 검사하는 수동 CLI 도구이며, 현재 CI 워크플로·검사 스크립트(`scripts/check.sh`, `.github/workflows/ci.yml`, `.github/workflows/governance.yml`)에는 연결되어 있지 않습니다. 에이전트 커밋의 `Agent-Session`/`Verified-By` 트레일러 구비 여부는 `docs/agents/REVIEW_PROTOCOL.md`의 적대적 사전 리뷰에서 대조합니다(§4의 인간 직접 커밋은 에이전트 전용 트레일러 강제 대상이 아닙니다).
+- **히스토리 불변 우선 및 수용 근거**: 이미 원격에 푸시되었거나 병합된 과거 커밋(예: `klaw-lean4/klaw-lean4#1019` 초기 커밋 `46b778b3`)에 에이전트 트레일러가 없는 경우, §7의 **히스토리 재작성 금지(`git commit --amend`, `git rebase`, `git push --force` 금지)**가 우선하므로 과거 커밋을 소급 개변하지 않습니다. 대신 후속 커밋에 정규 트레일러를 완비하고 PR 본문 `## 5. Verification Evidence`에 전체 검증 근거를 명시하는 것을 정식 수용 조건으로 합니다.
+
 ---
 
 ## 6. 보안·민감정보 커밋 금지
