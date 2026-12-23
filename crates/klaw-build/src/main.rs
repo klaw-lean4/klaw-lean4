@@ -29088,4 +29088,94 @@ fn fixture() {}
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// INV-10 (#1146 Round 3 validNB-1, Cue M7): `aggregate_full_child_gpu_statuses` 는
+    /// `run_full` 이 `child_build_outs` 에 넣는 순서(`law` → `ordin` 샤드 → `kdocs` 단일·샤드)를
+    /// 끝까지 순회해야 한다. 특히 `prec` 샤드(`prec/p00`, `prec/p01`)처럼 목록 뒤쪽에 놓인
+    /// `kdocs` 자식이 유일한 `local-fallback` 인 경우에도 `saw_fallback`·첫 오류가 전파되어야
+    /// 하며, 앞 3개 자식만 보는 절단 뮤턴트(예: `take(3)`)는 이 테스트에서 실패한다.
+    #[test]
+    fn inv10_1146_aggregate_full_child_gpu_statuses_kdocs_shard_fallback() {
+        let dir = mk_temp_dir("inv10_1146_agg_kdocs_shards");
+        let law_d = dir.join("law");
+        let ord_p00 = dir.join("ordin").join("p00");
+        let ord_p01 = dir.join("ordin").join("p01");
+        let doc_single = dir.join("detc");
+        let prec_p00 = dir.join("prec").join("p00");
+        let prec_p01 = dir.join("prec").join("p01");
+        // `run_full` 의 child_build_outs 푸시 순서와 같은 순서로 목록을 만든다.
+        let children = vec![
+            law_d.clone(),
+            ord_p00.clone(),
+            ord_p01.clone(),
+            doc_single.clone(),
+            prec_p00.clone(),
+            prec_p01.clone(),
+        ];
+        for d in &children {
+            fs::create_dir_all(d).unwrap();
+        }
+        let online = r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#;
+        let write_stages = |d: &Path, body: &str| fs::write(d.join("build_stages.json"), body).unwrap();
+        for d in &children {
+            write_stages(d, online);
+        }
+
+        // 0) 전 자식 온라인 양성 대조: 폴백 없음, online 상태 보존.
+        let agg_ok = aggregate_full_child_gpu_statuses(&children);
+        assert!(!agg_ok.saw_fallback);
+        assert_eq!(agg_ok.online_status.as_deref(), Some("online(cuda)"));
+        assert!(agg_ok.remote_error.is_none());
+        assert!(agg_ok.worker_error.is_none());
+
+        // 1) 유일한 폴백이 목록 마지막 `kdocs` 샤드(`prec/p01`)에 있는 경우.
+        //    앞 3개 자식(law·ordin/p00·ordin/p01)만 훑는 절단 뮤턴트는 여기서 saw_fallback=false 로 실패한다.
+        assert!(children.len() > 3);
+        assert_eq!(children.iter().position(|p| p == &prec_p01), Some(children.len() - 1));
+        write_stages(
+            &prec_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p01 queue dropped","gpu_worker_error":"prec_p01 worker hiccup"}"#,
+        );
+        let agg_last = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_last.saw_fallback, "kdocs shard fallback at tail must propagate");
+        assert_eq!(agg_last.remote_error.as_deref(), Some("prec_p01 queue dropped"));
+        assert_eq!(agg_last.worker_error.as_deref(), Some("prec_p01 worker hiccup"));
+        assert_eq!(agg_last.online_status.as_deref(), Some("online(cuda)"));
+
+        // 2) 앞 `kdocs` 샤드(`prec/p00`)만 폴백이고 뒤 샤드가 온라인이어도 폴백은 지워지지 않는다.
+        write_stages(&prec_p01, online);
+        write_stages(
+            &prec_p00,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p00 queue dropped","gpu_worker_error":null}"#,
+        );
+        let agg_head = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_head.saw_fallback, "kdocs shard fallback must not be cleared by later online shard");
+        assert_eq!(agg_head.remote_error.as_deref(), Some("prec_p00 queue dropped"));
+        assert!(agg_head.worker_error.is_none());
+
+        // 3) ordin 샤드와 마지막 kdocs 샤드가 모두 폴백이면 먼저 순회한 ordin 오류를 보존하고,
+        //    worker_error 는 자식 순서상 첫 비어 있지 않은 값(prec)을 유지한다.
+        write_stages(
+            &ord_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"ordin_p01 queue dropped","gpu_worker_error":null}"#,
+        );
+        write_stages(
+            &prec_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p01 queue dropped","gpu_worker_error":"prec_p01 worker hiccup"}"#,
+        );
+        let agg_both = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_both.saw_fallback);
+        assert_eq!(agg_both.remote_error.as_deref(), Some("ordin_p01 queue dropped"));
+        assert_eq!(agg_both.worker_error.as_deref(), Some("prec_p01 worker hiccup"));
+
+        // 4) 마지막 kdocs 샤드의 `build_stages.json` 이 없어도(미생성/제거) 앞 자식 폴백은 유지되고 패닉하지 않는다.
+        write_stages(&ord_p01, online);
+        let _ = fs::remove_file(prec_p01.join("build_stages.json"));
+        let agg_missing = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_missing.saw_fallback);
+        assert_eq!(agg_missing.remote_error.as_deref(), Some("prec_p00 queue dropped"));
+        assert!(agg_missing.worker_error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
