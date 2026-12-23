@@ -1,20 +1,109 @@
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn mk_temp_dir(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!(
-        "klaw_issue1146_{tag}_{}_{n}",
-        std::process::id()
-    ));
+    let d = std::env::temp_dir().join(format!("klaw_issue1146_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let out = h.finalize();
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct MockRemoteWorkersServer {
+    base_url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockRemoteWorkersServer {
+    fn start(workers_json_body: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock remote server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut req = [0u8; 1024];
+                        let _ = stream.read(&mut req);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            workers_json_body.len(),
+                            workers_json_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn start_online_cuda() -> Self {
+        Self::start(r#"{"nodes":[{"id":"w1","online":true,"gpu":true,"gpu_backend":"cuda"}]}"#)
+    }
+
+    fn start_no_online_gpu() -> Self {
+        Self::start(r#"{"nodes":[{"id":"w0","online":true,"gpu":false}]}"#)
+    }
+}
+
+impl Drop for MockRemoteWorkersServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+const SAMPLE_LAW_XML: &str = r#"<법령>
+  <기본정보>
+    <법령ID>0001</법령ID>
+    <법령명_한글>원격로그검증시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+    <공포일자>20251201</공포일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목>목적</조문제목>
+      <조문내용>제1조(목적) 이 법은 테스트 조문을 규정함을 목적으로 한다.</조문내용>
+    </조문단위>
+  </조문>
+</법령>
+"#;
 
 const MOCK_GPU_PIPELINE_RS: &str = r###"
 use std::env;
@@ -50,6 +139,9 @@ fn main() {
     let mut cfg_lines = sidecar.lines();
     let mode = cfg_lines.next().unwrap_or("ok");
     let env_log = cfg_lines.next().unwrap_or("");
+    let xml_sha = cfg_lines
+        .next()
+        .unwrap_or("1111111111111111111111111111111111111111111111111111111111111111");
 
     if args.first().map(String::as_str) == Some("--cache-sig") {
         println!(
@@ -101,13 +193,9 @@ fn main() {
                 let bname = Path::new(fpath)
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("law1.xml");
-                let id_stem = Path::new(bname)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("0001");
+                    .unwrap_or("0001.xml");
                 println!(
-                    "{{\"file\":{fpath:?},\"err\":null,\"law\":{{\"file\":{bname:?},\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"id\":{id_stem:?},\"name\":{id_stem:?},\"kind\":\"법률\",\"effective\":\"20260101\",\"prom_date\":\"20251201\",\"org\":\"법제처\",\"articles\":[{{\"no\":1000,\"code\":1000,\"title\":\"목적\",\"effective\":\"20260101\",\"text\":\"제1조 테스트 조문.\",\"paras\":[]}}],\"amendment\":\"\",\"roundtrip_checked\":1,\"roundtrip_ok\":1,\"structure\":\"law\",\"eff_clause\":null,\"addendum\":\"\",\"addendum_date\":\"\",\"base_date\":\"20251201\",\"annex_known\":true,\"annexes\":[],\"expiry\":{{\"targets\":[],\"skipped\":[]}}}}}}"
+                    "{{\"file\":{fpath:?},\"err\":null,\"law\":{{\"file\":{bname:?},\"sha256\":{xml_sha:?},\"id\":\"0001\",\"name\":\"원격로그검증시험법\",\"kind\":\"법률\",\"effective\":\"20260101\",\"prom_date\":\"20251201\",\"org\":\"법제처\",\"articles\":[{{\"no\":1000,\"code\":1000,\"title\":\"목적\",\"effective\":\"20260101\",\"text\":\"제1조 테스트 조문.\",\"paras\":[]}}],\"amendment\":\"\",\"roundtrip_checked\":1,\"roundtrip_ok\":1,\"structure\":\"law\",\"eff_clause\":null,\"addendum\":\"\",\"addendum_date\":\"\",\"base_date\":\"20251201\",\"annex_known\":true,\"annexes\":[],\"expiry\":{{\"targets\":[],\"skipped\":[]}}}}}}"
                 );
             }
         }
@@ -200,6 +288,12 @@ fn main() {
                     br#"{"laws":1,"cached":0,"errors":0,"junyong_moved":0,"gpu":{"backend":"cpu","prewarm_batches":1,"prewarm_sentences":10,"earley_gpu_executed":0,"dag_cache_hits":0}}"#,
                 )
                 .unwrap();
+            } else if mode == "off_clean" {
+                fs::write(
+                    arg_val(&args, "--report").unwrap(),
+                    br#"{"laws":1,"cached":0,"errors":0,"junyong_moved":0,"gpu":{"backend":"off","prewarm_batches":0,"prewarm_sentences":0,"earley_gpu_executed":0,"dag_cache_hits":0}}"#,
+                )
+                .unwrap();
             } else {
                 fs::write(
                     arg_val(&args, "--report").unwrap(),
@@ -243,6 +337,7 @@ struct MockHarness {
     snap: PathBuf,
     raw_law: PathBuf,
     env_log: PathBuf,
+    xml_sha: String,
 }
 
 impl MockHarness {
@@ -271,6 +366,12 @@ impl MockHarness {
         )
         .unwrap();
 
+        let snap = dir.join("snap_20261220");
+        let raw_law = snap.join("law").join("body");
+        fs::create_dir_all(&raw_law).unwrap();
+        fs::write(raw_law.join("0001.xml"), SAMPLE_LAW_XML).unwrap();
+        let xml_sha = sha256_hex(SAMPLE_LAW_XML.as_bytes());
+
         let all_bins = [
             "klaw-xml",
             "klaw-resolve",
@@ -291,19 +392,10 @@ impl MockHarness {
             fs::copy(&base_bin, &dst).unwrap();
             fs::write(
                 format!("{}.cfg", dst.display()),
-                format!("ok\n{}\n", env_log.display()),
+                format!("ok\n{}\n{}\n", env_log.display(), xml_sha),
             )
             .unwrap();
         }
-
-        let snap = dir.join("snap_20261220");
-        let raw_law = snap.join("law").join("body");
-        fs::create_dir_all(&raw_law).unwrap();
-        fs::write(
-            raw_law.join("0001.xml"),
-            "<법령><기본정보><법령ID>0001</법령ID></기본정보></법령>",
-        )
-        .unwrap();
 
         Self {
             dir,
@@ -311,6 +403,7 @@ impl MockHarness {
             snap,
             raw_law,
             env_log,
+            xml_sha,
         }
     }
 
@@ -322,7 +415,7 @@ impl MockHarness {
             .join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(
             format!("{}.cfg", dst.display()),
-            format!("{mode}\n{}\n", self.env_log.display()),
+            format!("{mode}\n{}\n{}\n", self.env_log.display(), self.xml_sha),
         )
         .unwrap();
     }
@@ -345,7 +438,7 @@ fn combined_out(o: &Output) -> String {
 }
 
 #[test]
-fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_scheme_fast() {
+fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_and_credentials_fast() {
     let h = MockHarness::new("failfast");
     let kb = env!("CARGO_BIN_EXE_klaw-build");
 
@@ -367,8 +460,16 @@ fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_scheme_fast() {
         ])
         .output()
         .unwrap();
-    assert_eq!(o1.status.code(), Some(2), "all --gpu remote without URL must exit 2: {}", combined_out(&o1));
-    assert!(!out_all.exists(), "out_dir must not be created on --gpu remote config error");
+    assert_eq!(
+        o1.status.code(),
+        Some(2),
+        "all --gpu remote without URL must exit 2: {}",
+        combined_out(&o1)
+    );
+    assert!(
+        !out_all.exists(),
+        "out_dir must not be created on --gpu remote config error"
+    );
     assert!(combined_out(&o1).contains("KLAW_GPU_REMOTE_URL"));
 
     // 2) `full --gpu remote` without URL -> exit 2 before creating --out
@@ -390,7 +491,12 @@ fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_scheme_fast() {
         ])
         .output()
         .unwrap();
-    assert_eq!(o2.status.code(), Some(2), "full --gpu remote without URL must exit 2: {}", combined_out(&o2));
+    assert_eq!(
+        o2.status.code(),
+        Some(2),
+        "full --gpu remote without URL must exit 2: {}",
+        combined_out(&o2)
+    );
     assert!(!out_full.exists());
 
     // 3) `slice --gpu remote` without URL -> exit 2 before touching filesystem
@@ -413,7 +519,12 @@ fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_scheme_fast() {
         ])
         .output()
         .unwrap();
-    assert_eq!(o3.status.code(), Some(2), "slice --gpu remote without URL must exit 2: {}", combined_out(&o3));
+    assert_eq!(
+        o3.status.code(),
+        Some(2),
+        "slice --gpu remote without URL must exit 2: {}",
+        combined_out(&o3)
+    );
     assert!(!out_slice.exists());
 
     // 4) Malformed / non-http `--gpu-remote-url` -> exit 2 instead of silent ignore
@@ -435,16 +546,93 @@ fn issue_1146_gpu_remote_requires_url_and_rejects_non_http_scheme_fast() {
         ])
         .output()
         .unwrap();
-    assert_eq!(o4.status.code(), Some(2), "https:// remote URL must be rejected: {}", combined_out(&o4));
+    assert_eq!(
+        o4.status.code(),
+        Some(2),
+        "https:// remote URL must be rejected: {}",
+        combined_out(&o4)
+    );
     assert!(combined_out(&o4).contains("http://"));
+
+    // 5) NB-1: userinfo / query / fragment URLs must fail fast (exit 2) without leaking secrets
+    let secret = "TopSecretToken98765";
+    for (subcmd, bad_url) in [
+        ("all", format!("http://user:{secret}@127.0.0.1:18088")),
+        ("full", format!("http://127.0.0.1:18088/?token={secret}")),
+        ("slice", format!("http://127.0.0.1:18088/#{secret}")),
+    ] {
+        let out_cred = h.dir.join(format!("out_cred_{subcmd}"));
+        let mut cmd = Command::new(kb);
+        cmd.env("KLAW_RUST_ROOT", &h.rust_root)
+            .env("KLAW_GPU_REMOTE_URL", &bad_url);
+        match subcmd {
+            "all" => {
+                cmd.args([
+                    "all",
+                    "--raw",
+                    &h.raw_law.to_string_lossy(),
+                    "--out",
+                    &out_cred.to_string_lossy(),
+                    "--gpu",
+                    "remote",
+                    "--no-lean",
+                ]);
+            }
+            "full" => {
+                cmd.args([
+                    "full",
+                    "--snap",
+                    &h.snap.to_string_lossy(),
+                    "--out",
+                    &out_cred.to_string_lossy(),
+                    "--gpu",
+                    "remote",
+                    "--law-only",
+                    "--no-lean",
+                ]);
+            }
+            _ => {
+                cmd.args([
+                    "slice",
+                    "--base",
+                    &h.raw_law.to_string_lossy(),
+                    "--target",
+                    "0001",
+                    "--out",
+                    &out_cred.to_string_lossy(),
+                    "--gpu",
+                    "remote",
+                    "--no-lean",
+                ]);
+            }
+        }
+        let oc = cmd.output().unwrap();
+        let text = combined_out(&oc);
+        assert_eq!(
+            oc.status.code(),
+            Some(2),
+            "{subcmd} must reject credential/query/fragment URL: {text}"
+        );
+        assert!(
+            !out_cred.exists(),
+            "{subcmd} must not create --out on rejected URL"
+        );
+        assert!(
+            !text.contains(secret),
+            "{subcmd} leaked secret from URL into CLI output: {text}"
+        );
+    }
 }
 
 #[test]
 fn issue_1146_positive_active_gpu_logs_summary_propagates_remote_url_and_isolates_local_mode() {
     let h = MockHarness::new("pos");
+    let srv = MockRemoteWorkersServer::start_online_cuda();
+    let base_url = srv.base_url.clone();
+    let trailing_url = format!("{base_url}/");
     let kb = env!("CARGO_BIN_EXE_klaw-build");
 
-    // A) Positive `full --gpu auto --gpu-remote-url http://127.0.0.1:18088/`
+    // A) Positive `full --gpu auto --gpu-remote-url http://127.0.0.1:<port>/`
     h.clear_log();
     let out_full = h.dir.join("out_full_ok");
     let o = Command::new(kb)
@@ -468,19 +656,24 @@ fn issue_1146_positive_active_gpu_logs_summary_propagates_remote_url_and_isolate
             "--gpu",
             "auto",
             "--gpu-remote-url",
-            "http://127.0.0.1:18088/",
+            &trailing_url,
         ])
         .output()
         .unwrap();
     let log = combined_out(&o);
-    assert!(o.status.success(), "klaw-build full --gpu auto failed:\n{log}");
+    assert!(
+        o.status.success(),
+        "klaw-build full --gpu auto failed:\n{log}"
+    );
     assert!(
         log.contains("[gpu] 설정(full): mode=auto, backend_env=auto,")
-            && log.contains("remote=http://127.0.0.1:18088"),
+            && log.contains(&format!("remote={base_url}")),
         "missing full startup GPU summary line:\n{log}"
     );
     assert!(
-        log.contains("[5 sem][gpu] mode=auto, backend=cuda, prewarm_batches=3, prewarm_sentences=42, earley_gpu_executed=39, dag_cache_hits=11, remote=http://127.0.0.1:18088"),
+        log.contains(&format!(
+            "[5 sem][gpu] mode=auto, backend=cuda, prewarm_batches=3, prewarm_sentences=42, earley_gpu_executed=39, dag_cache_hits=11, remote={base_url}, remote_state=online(cuda)"
+        )),
         "missing [5 sem][gpu] execution summary line:\n{log}"
     );
     assert!(
@@ -492,34 +685,138 @@ fn issue_1146_positive_active_gpu_logs_summary_propagates_remote_url_and_isolate
         serde_json::from_str(&fs::read_to_string(out_full.join("build_status.json")).unwrap())
             .unwrap();
     assert_eq!(full_status["gpu_mode"], "auto");
-    assert_eq!(full_status["gpu_remote_url"], "http://127.0.0.1:18088");
+    assert_eq!(full_status["gpu_remote_url"], base_url);
+    assert_eq!(full_status["gpu_remote_status"], "online(cuda)");
+    assert!(full_status["gpu_worker_error"].is_null());
 
     let law_stages: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(out_full.join("law").join("build_stages.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(law_stages["gpu_mode"], "auto");
-    assert_eq!(law_stages["gpu_remote_url"], "http://127.0.0.1:18088");
+    assert_eq!(law_stages["gpu_remote_url"], base_url);
+    assert_eq!(law_stages["gpu_remote_status"], "online(cuda)");
+    assert!(law_stages["gpu_remote_error"].is_null());
     assert!(law_stages["gpu_worker_error"].is_null());
     assert_eq!(law_stages["gpu_sem"]["backend"], "cuda");
     assert_eq!(law_stages["gpu_sem"]["earley_gpu_executed"], 39);
 
     let child_env = h.read_log();
     assert!(
-        child_env.contains("klaw-gpu|sub=worker|gpu=auto|be=auto|remote=http://127.0.0.1:18088"),
+        child_env.contains(&format!(
+            "klaw-gpu|sub=worker|gpu=auto|be=auto|remote={base_url}"
+        )),
         "worker did not receive normalized remote URL:\n{child_env}"
     );
     assert!(
-        child_env.contains("klaw-sem|sub=run|gpu=auto|be=auto|remote=http://127.0.0.1:18088"),
+        child_env.contains(&format!(
+            "klaw-sem|sub=run|gpu=auto|be=auto|remote={base_url}"
+        )),
         "klaw-sem did not receive normalized remote URL:\n{child_env}"
     );
 
-    // B) `--gpu local` must strip ambient KLAW_GPU_REMOTE_URL so local builds never leak to remote queue
+    // B) NB-4: `all --gpu remote` configured ONLY via KLAW_GPU_REMOTE_URL environment variable
+    h.clear_log();
+    let out_rem_env = h.dir.join("out_remote_env_ok");
+    let o_rem = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env("KLAW_GPU_REMOTE_URL", &trailing_url)
+        .env_remove("KLAW_GPU")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_rem_env.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+        ])
+        .output()
+        .unwrap();
+    let rem_log = combined_out(&o_rem);
+    assert!(
+        o_rem.status.success(),
+        "all --gpu remote via KLAW_GPU_REMOTE_URL failed:\n{rem_log}"
+    );
+    assert!(
+        rem_log.contains(&format!(
+            "[5 sem][gpu] mode=remote, backend=cuda, prewarm_batches=3, prewarm_sentences=42, earley_gpu_executed=39, dag_cache_hits=11, remote={base_url}, remote_state=online(cuda)"
+        )),
+        "missing remote env-only summary line:\n{rem_log}"
+    );
+    assert!(
+        !rem_log.contains("[5 sem][gpu] 경고:") && !rem_log.contains("[gpu] 경고:"),
+        "unexpected warning on healthy --gpu remote env-only run:\n{rem_log}"
+    );
+    let rem_stages: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_rem_env.join("build_stages.json")).unwrap())
+            .unwrap();
+    assert_eq!(rem_stages["gpu_mode"], "remote");
+    assert_eq!(rem_stages["gpu_remote_url"], base_url);
+    assert_eq!(rem_stages["gpu_remote_status"], "online(cuda)");
+
+    // C) NB-4: `slice` positive propagation to child `all` and `slice/build_status.json`
+    h.clear_log();
+    let out_slice_ok = h.dir.join("out_slice_remote_ok");
+    let o_sl = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env("KLAW_GPU_REMOTE_URL", &trailing_url)
+        .env_remove("KLAW_GPU")
+        .args([
+            "slice",
+            "--base",
+            &out_full.join("law").to_string_lossy(),
+            "--target",
+            "0001",
+            "--out",
+            &out_slice_ok.to_string_lossy(),
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+        ])
+        .output()
+        .unwrap();
+    let sl_log = combined_out(&o_sl);
+    assert!(
+        o_sl.status.success(),
+        "slice --gpu remote positive run failed:\n{sl_log}"
+    );
+    let sl_status: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_slice_ok.join("build_status.json")).unwrap())
+            .unwrap();
+    assert_eq!(sl_status["result"], "ok");
+    assert_eq!(sl_status["gpu_mode"], "remote");
+    assert_eq!(sl_status["gpu_remote_url"], base_url);
+    assert_eq!(sl_status["gpu_remote_status"], "online(cuda)");
+    assert!(sl_status["gpu_worker_error"].is_null());
+    let sl_child_stages: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_slice_ok.join("build").join("build_stages.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sl_child_stages["gpu_mode"], "remote");
+    assert_eq!(sl_child_stages["gpu_remote_url"], base_url);
+    assert_eq!(sl_child_stages["gpu_remote_status"], "online(cuda)");
+    let sl_env = h.read_log();
+    assert!(
+        sl_env.contains(&format!(
+            "klaw-sem|sub=run|gpu=remote|be=auto|remote={base_url}"
+        )),
+        "slice did not propagate remote URL to child all/klaw-sem:\n{sl_env}"
+    );
+
+    // D) `--gpu local` must strip ambient KLAW_GPU_REMOTE_URL so local builds never leak to remote queue
     h.clear_log();
     let out_local = h.dir.join("out_local_isolated");
     let o_loc = Command::new(kb)
         .env("KLAW_RUST_ROOT", &h.rust_root)
-        .env("KLAW_GPU_REMOTE_URL", "http://127.0.0.1:18088")
+        .env("KLAW_GPU_REMOTE_URL", &base_url)
         .args([
             "all",
             "--raw",
@@ -538,7 +835,10 @@ fn issue_1146_positive_active_gpu_logs_summary_propagates_remote_url_and_isolate
         .unwrap();
     let loc_log = combined_out(&o_loc);
     assert!(o_loc.status.success(), "all --gpu local failed:\n{loc_log}");
-    assert!(loc_log.contains("remote=off (--gpu local)"), "missing local remote-off marker:\n{loc_log}");
+    assert!(
+        loc_log.contains("remote=off (--gpu local), remote_state=off"),
+        "missing local remote-off marker:\n{loc_log}"
+    );
     let loc_env = h.read_log();
     assert!(
         loc_env.contains("klaw-sem|sub=run|gpu=local|be=auto|remote=<unset>"),
@@ -548,6 +848,7 @@ fn issue_1146_positive_active_gpu_logs_summary_propagates_remote_url_and_isolate
         serde_json::from_str(&fs::read_to_string(out_local.join("build_stages.json")).unwrap())
             .unwrap();
     assert!(loc_stages["gpu_remote_url"].is_null());
+    assert!(loc_stages["gpu_remote_status"].is_null());
 }
 
 #[test]
@@ -578,7 +879,10 @@ fn issue_1146_negative_surfaces_worker_failure_stderr_and_cpu_fallback_warnings(
         .output()
         .unwrap();
     let log = combined_out(&o);
-    assert!(o.status.success(), "fallback build should still complete:\n{log}");
+    assert!(
+        o.status.success(),
+        "fallback build should still complete:\n{log}"
+    );
     assert!(
         log.contains("[gpu] 경고: klaw-gpu worker 기동/왕복 점검 실패")
             && log.contains("CUDA driver initialization failed: stub error 999"),
@@ -593,7 +897,7 @@ fn issue_1146_negative_surfaces_worker_failure_stderr_and_cpu_fallback_warnings(
         "routine klaw-sem JSON stats line should not be forwarded as GPU warning:\n{log}"
     );
     assert!(
-        log.contains("[5 sem][gpu] mode=cuda, backend=cpu, prewarm_batches=1, prewarm_sentences=10, earley_gpu_executed=0, dag_cache_hits=0, remote=off (KLAW_GPU_REMOTE_URL 미설정)"),
+        log.contains("[5 sem][gpu] mode=cuda, backend=cpu, prewarm_batches=1, prewarm_sentences=10, earley_gpu_executed=0, dag_cache_hits=0, remote=off (KLAW_GPU_REMOTE_URL 미설정), remote_state=off"),
         "missing [5 sem][gpu] fallback summary line:\n{log}"
     );
     assert!(
@@ -610,5 +914,213 @@ fn issue_1146_negative_surfaces_worker_failure_stderr_and_cpu_fallback_warnings(
     assert!(
         werr.contains("CUDA driver initialization failed: stub error 999"),
         "build_stages.json gpu_worker_error missing worker stderr: {stages}"
+    );
+}
+
+#[test]
+fn issue_1146_negative_remote_local_cuda_fallback_no_sem_worker_error_and_gpu_off_leak() {
+    let h = MockHarness::new("neg_nb235");
+    let kb = env!("CARGO_BIN_EXE_klaw-build");
+
+    // A) NB-2: `--gpu remote` and `--gpu auto` when remote queue has no online GPU worker,
+    // while child klaw-sem falls back to local `backend=cuda, earley_gpu_executed=39` with NO stderr.
+    let srv_empty = MockRemoteWorkersServer::start_no_online_gpu();
+    for mode_flag in ["remote", "auto"] {
+        let out_rem_fb = h.dir.join(format!("out_rem_cuda_fb_{mode_flag}"));
+        let o_rf = Command::new(kb)
+            .env("KLAW_RUST_ROOT", &h.rust_root)
+            .env_remove("KLAW_GPU_REMOTE_URL")
+            .args([
+                "all",
+                "--raw",
+                &h.raw_law.to_string_lossy(),
+                "--out",
+                &out_rem_fb.to_string_lossy(),
+                "--date",
+                "20261220",
+                "--jobs",
+                "1",
+                "--no-lean",
+                "--gpu",
+                mode_flag,
+                "--gpu-remote-url",
+                &srv_empty.base_url,
+            ])
+            .output()
+            .unwrap();
+        let rf_log = combined_out(&o_rf);
+        assert!(
+            o_rf.status.success(),
+            "remote->local cuda fallback build should complete ({mode_flag}):\n{rf_log}"
+        );
+        assert!(
+            rf_log.contains("remote_state=local-fallback"),
+            "missing remote_state=local-fallback in {mode_flag} mode:\n{rf_log}"
+        );
+        assert!(
+            rf_log.contains("[5 sem][gpu] 경고:")
+                && rf_log.contains("미사용/로컬 폴백 실행됨 (실제 backend=cuda)")
+                && rf_log.contains("no online GPU worker"),
+            "missing explicit local-cuda fallback warning in {mode_flag} mode:\n{rf_log}"
+        );
+        let rf_stages: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out_rem_fb.join("build_stages.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rf_stages["gpu_remote_status"], "local-fallback");
+        assert!(
+            rf_stages["gpu_remote_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no online GPU worker"),
+            "missing gpu_remote_error in build_stages.json: {rf_stages}"
+        );
+    }
+
+    // B) NB-3: `--no-sem` path on both `all` and `full` must still record `gpu_worker_error`
+    h.set_mode("klaw-gpu", "fail_worker");
+    let out_nosem_all = h.dir.join("out_nosem_all");
+    let o_ns = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_nosem_all.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-sem",
+            "--no-lean",
+            "--gpu",
+            "cuda",
+        ])
+        .output()
+        .unwrap();
+    let ns_log = combined_out(&o_ns);
+    assert!(
+        o_ns.status.success(),
+        "all --no-sem --gpu cuda failed:\n{ns_log}"
+    );
+    let ns_stages: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_nosem_all.join("build_stages.json")).unwrap())
+            .unwrap();
+    assert!(
+        ns_stages["gpu_worker_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CUDA driver initialization failed: stub error 999"),
+        "all --no-sem build_stages.json lost gpu_worker_error: {ns_stages}"
+    );
+
+    let out_nosem_full = h.dir.join("out_nosem_full");
+    let o_nsf = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "full",
+            "--snap",
+            &h.snap.to_string_lossy(),
+            "--out",
+            &out_nosem_full.to_string_lossy(),
+            "--law-only",
+            "--no-docs",
+            "--no-trty",
+            "--no-sem",
+            "--no-lean",
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--gpu",
+            "cuda",
+        ])
+        .output()
+        .unwrap();
+    let nsf_log = combined_out(&o_nsf);
+    assert!(
+        o_nsf.status.success(),
+        "full --no-sem --gpu cuda failed:\n{nsf_log}"
+    );
+    let nsf_status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_nosem_full.join("build_status.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        nsf_status["gpu_worker_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CUDA driver initialization failed: stub error 999"),
+        "full --no-sem build_status.json lost gpu_worker_error: {nsf_status}"
+    );
+
+    // C) NB-5: `--gpu off` is silent when backend=off, and warns if GPU actually executed
+    h.set_mode("klaw-gpu", "ok");
+    h.set_mode("klaw-sem", "off_clean");
+    let out_off_clean = h.dir.join("out_off_clean");
+    let o_oc = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_off_clean.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    let oc_log = combined_out(&o_oc);
+    assert!(
+        o_oc.status.success(),
+        "all --gpu off clean failed:\n{oc_log}"
+    );
+    assert!(
+        !oc_log.contains("[5 sem][gpu]"),
+        "clean --gpu off must not emit [5 sem][gpu] lines:\n{oc_log}"
+    );
+
+    h.set_mode("klaw-sem", "ok"); // reports backend="cuda", earley_gpu_executed=39 under --gpu off
+    let out_off_leak = h.dir.join("out_off_leak");
+    let o_ol = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_off_leak.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    let ol_log = combined_out(&o_ol);
+    assert!(
+        o_ol.status.success(),
+        "all --gpu off leak run failed:\n{ol_log}"
+    );
+    assert!(
+        ol_log.contains("[5 sem][gpu] mode=off, backend=cuda")
+            && ol_log.contains("[5 sem][gpu] 경고:")
+            && ol_log.contains("--gpu off 모드이나 실제 GPU backend(cuda)가 보고됨")
+            && ol_log.contains("--gpu off 모드이나 earley_gpu_executed=39 (> 0) 실행됨"),
+        "missing warning when GPU backend executes under --gpu off:\n{ol_log}"
     );
 }

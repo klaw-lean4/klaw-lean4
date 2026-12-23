@@ -966,6 +966,16 @@ pub fn run_slice(argv: &[String]) -> i32 {
         final_rc = rc_lake;
     }
 
+    let child_stages: Option<Value> = fs::read_to_string(build_out.join("build_stages.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let child_gpu_field = |k: &str| -> Value {
+        child_stages
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     let mut status = json!({
         "driver": "rust",
         "mode": "slice",
@@ -981,6 +991,9 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "detc": base_detc,
         "gpu_mode": gpu_mode.as_str(),
         "gpu_remote_url": eff_gpu_remote,
+        "gpu_remote_status": child_gpu_field("gpu_remote_status"),
+        "gpu_remote_error": child_gpu_field("gpu_remote_error"),
+        "gpu_worker_error": child_gpu_field("gpu_worker_error"),
         "steps": steps,
         "result": if final_rc == 0 { "ok" } else { "failed" },
     });
