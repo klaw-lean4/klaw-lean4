@@ -808,17 +808,31 @@ fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
                 }
                 continue;
             }
-            if v.get("ok") != Some(&Value::Bool(true)) {
+            // collect_failures·collect_vocab 과 대칭으로 `ok` 는 bool, `text` 는 비어 있지 않은 문자열이어야 한다.
+            // 아니면 정상 문장이 아니므로 침묵 스킵하지 않고 malformed 로 거부한다 (INV-05, #1167 R3 validNB-1).
+            let ok = match v.get("ok") {
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            let text = match v.get("text").and_then(Value::as_str) {
+                Some(t) if !t.is_empty() => t,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            if !ok {
                 continue;
             }
-            if let Some(t) = v.get("text").and_then(Value::as_str) {
-                let unit = v
-                    .get("unit")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                seen.insert((t.to_string(), unit));
-            }
+            let unit = v
+                .get("unit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            seen.insert((text.to_string(), unit));
         }
     }
     if malformed > 0 {
@@ -2477,6 +2491,139 @@ mod tests {
             rules.to_string_lossy().into_owned(),
         ]);
         assert_eq!(code_ok, 0, "손상 행이 없는 양성 대조는 gate 가 성공해야 한다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `ok` 비-bool·누락, `ok:true`+`text` 누락·비문자열·빈문자열 행 목록 (R3 validNB-1).
+    const OK_TEXT_SCHEMA_DAMAGE_CASES: [(&str, &str); 7] = [
+        (
+            "ok_missing",
+            r#"{"law":"0001","art":1001,"unit":"text","text":"손상 문장입니다."}"#,
+        ),
+        (
+            "ok_string",
+            r#"{"law":"0001","art":1002,"unit":"text","text":"손상 문장입니다.","ok":"true"}"#,
+        ),
+        (
+            "ok_number",
+            r#"{"law":"0001","art":1003,"unit":"text","text":"손상 문장입니다.","ok":1}"#,
+        ),
+        (
+            "text_missing",
+            r#"{"law":"0001","art":1004,"unit":"text","ok":true}"#,
+        ),
+        (
+            "text_number",
+            r#"{"law":"0001","art":1005,"unit":"text","ok":true,"text":123}"#,
+        ),
+        (
+            "text_null",
+            r#"{"law":"0001","art":1006,"unit":"text","ok":true,"text":null}"#,
+        ),
+        (
+            "text_empty",
+            r#"{"law":"0001","art":1007,"unit":"text","ok":true,"text":""}"#,
+        ),
+    ];
+
+    /// collect_ok_sentences 의 `ok`/`text` 스키마 검증이 collect_failures 와 대칭이다 (INV-05/INV-10, #1167 R3 validNB-1).
+    #[test]
+    fn inv05_collect_ok_sentences_rejects_ok_text_schema_damage_like_collect_failures() {
+        for (tag, bad) in OK_TEXT_SCHEMA_DAMAGE_CASES {
+            let root = tmp(&format!("ok_schema_{tag}"));
+            let build = write_build(
+                &root,
+                &[(
+                    "0001.jsonl",
+                    &format!(
+                        "{{\"_meta\":true,\"version\":\"v1\"}}\n{{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}}\n{bad}\n"
+                    ),
+                )],
+            );
+            let work = root.join("work");
+            fs::create_dir_all(&work).unwrap();
+            let e_ok = collect_ok_sentences(&build).unwrap_err();
+            let e_fail = collect_failures(&build, &work).unwrap_err();
+            assert!(
+                e_ok.contains("1개"),
+                "{tag}: ok/text 스키마 손상 행 1건을 malformed 로 세야 한다: {e_ok}"
+            );
+            assert!(
+                e_fail.contains("1개"),
+                "{tag}: collect_failures 도 같은 행을 malformed 로 세어야 대칭이다: {e_fail}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // 양성 대조: 정상 `ok:true` 행과 실패 행이 섞이면 정상 문장만 목록에 들어간다.
+        let root = tmp("ok_schema_clean");
+        let build = write_build(
+            &root,
+            &[(
+                "0001.jsonl",
+                concat!(
+                    "{\"_meta\":true,\"version\":\"v1\"}\n",
+                    "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n",
+                    "{\"law\":\"0001\",\"art\":1001,\"unit\":\"text\",\"text\":\"실패 문장입니다.\",\"ok\":false,\"reason\":\"noPred\"}\n"
+                ),
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert_eq!(
+            collect_ok_sentences(&build).unwrap(),
+            vec![("좋은 문장입니다.".to_string(), "text".to_string())]
+        );
+        assert_eq!(collect_failures(&build, &work).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// failures.jsonl 캐시가 적중해 collect_ok_sentences 가 유일한 sem 검증인 종단 경로에서도
+    /// `ok`/`text` 스키마 손상 행을 gate 가 종료 1 로 거부한다 (INV-10 대조, INV-05, #1167 R3 validNB-1).
+    #[test]
+    fn inv10_run_gate_rejects_ok_text_schema_damage_even_with_cached_failures() {
+        let root = tmp("gate_ok_schema_cached_1167");
+        let run_gate_case = |sub: &Path, bad: Option<&str>| -> i32 {
+            let sem = match bad {
+                Some(bad) => format!(
+                    "{{\"_meta\":true,\"version\":\"v1\"}}\n{{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}}\n{bad}\n"
+                ),
+                None => "{\"_meta\":true,\"version\":\"v1\"}\n{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n".to_string(),
+            };
+            let build = write_build(sub, &[("0001.jsonl", &sem)]);
+            let work = sub.join("work");
+            fs::create_dir_all(&work).unwrap();
+            let rules = sub.join("norm_rules.json");
+            fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+            fs::write(
+                work.join("proposals.jsonl"),
+                "{\"find\":\"좋은\",\"to\":\"좋 은\",\"by\":\"rule\"}\n",
+            )
+            .unwrap();
+            let files = sem_files(&build).unwrap();
+            cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--rules".into(),
+                rules.to_string_lossy().into_owned(),
+            ])
+        };
+        for (tag, bad) in OK_TEXT_SCHEMA_DAMAGE_CASES {
+            let code = run_gate_case(&root.join(tag), Some(bad));
+            assert_eq!(
+                code, 1,
+                "{tag}: failures 캐시가 적중해도 ok/text 스키마 손상 sem 행은 gate 가 종료 1 로 거부해야 한다"
+            );
+        }
+        // 양성 대조: 손상 행이 없으면 같은 캐시 적중 조건에서 gate 가 정상 통과한다.
+        let code_ok = run_gate_case(&root.join("clean"), None);
+        assert_eq!(
+            code_ok, 0,
+            "손상 행이 없는 양성 대조는 같은 캐시 적중 조건에서 gate 가 성공해야 한다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
