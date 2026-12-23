@@ -48,6 +48,11 @@
 - [ ] 불필요한 `@mention` 스팸 미포함
 ```
 
+### 정본과 거버넌스 게이트 정합성 및 소급 적용 기준
+
+- **정본과 기계 게이트 일치**: 필수 6개 영문 섹션 헤더(`## 1. Issue & Mission` ~ `## 6. Security / Mention Clean`), 미션 트랙 라벨(`mission:M0`~`M4`), 이슈 연결(`Fixes`/`Closes`/`Refs #<번호>`) 규격은 본 문서 §2가 규범 정본이며, `.github/workflows/governance.yml`이 실행하는 `crates/klaw-tools/src/pr_check.rs`(`klaw-tools pr-check --event`)가 동일 계약을 1:1로 기계 강제합니다.
+- **게이트 도입 이전 병합본 수용 근거**: `pr-check` 기계 게이트 도입(`klaw-lean4/klaw-lean4#1073`) 이전에 병합된 과거 PR(예: `klaw-lean4/klaw-lean4#1019`, 2026-12-19 병합)의 구 헤더 양식은 병합 기록 보존 원칙에 따라 당시 상태로 수용하며, 이후 개설·갱신되는 모든 PR은 예외 없이 §2 및 `pr-check` 게이트를 통과해야 합니다.
+
 ---
 
 ## 3. PR 라이프사이클
