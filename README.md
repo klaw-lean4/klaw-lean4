@@ -12,7 +12,7 @@
 [![Axioms Audited (law+admrul)](https://img.shields.io/badge/Axioms_Audited_law%2Badmrul-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
-**한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](docs/guide/README.md) · [개발자 가이드](docs/DEVELOPER.md)
+**한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [개발자 가이드](docs/DEVELOPER.md)
 
 [핵심 검증 결과](#핵심-검증-결과) · [네 가지 검증 영역](#네-가지-검증-영역) · [실제 확인 사례](#원문-대조로-확인한-실제-사례) · [검증 원리](#검증-원리와-등급-체계) · [코퍼스 통계](#전체-코퍼스-상세-통계) · [모듈형 생태계](#모듈형-생태계와-안내)
 
@@ -249,7 +249,7 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 
 ### 문서 안내와 참여
 
-- **비전공자·법률 독자**: [비전공자 해설서](docs/guide/README.md) · [원문 대조 검토 절차](docs/REVIEW.md) · [엄밀성과 신뢰 경계](docs/RIGOR.md)
+- **비전공자·법률 독자**: [비전공자 해설서](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [원문 대조 검토 절차](docs/REVIEW.md) · [엄밀성과 신뢰 경계](docs/RIGOR.md)
 - **개발자·기여자**: [개발자 및 로컬 재현 가이드](docs/DEVELOPER.md) · [기여 안내](CONTRIBUTING.md) · [에이전트 거버넌스](AGENTS.md) · [보안 정책](SECURITY.md)
 
 ### 라이선스
