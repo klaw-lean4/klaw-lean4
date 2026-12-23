@@ -709,10 +709,107 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
                 continue;
             }
         }
+        // 매크로 토큰열(`macro_rules!` 본문·매크로 호출 인자) 안의 `#[cfg(...)]` 는 실제 속성이 아니라
+        // 매크로가 해석하는 토큰일 수 있다(`macro_rules!` 패턴의 `$i:item` 등). 안쪽을 `#[cfg(test)]` 스킵
+        // 대상으로 삼으면 프로덕션 토큰이 통째로 사라지므로(과소 무효화), 토큰열 전체를 원형 보존한다 (#1168).
+        if let Some(stream_end) = match_macro_token_stream(tokens, i)? {
+            out.extend_from_slice(&tokens[i..stream_end]);
+            i = stream_end;
+            continue;
+        }
         out.push(tokens[i]);
         i += 1;
     }
     Ok(out)
+}
+
+/// 단항 `!` 연산자 뒤에 올 수 있는 키워드(`if !(c)`, `while !(c)` 등)는 매크로 이름이 아니다.
+fn is_bang_operator_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "while"
+            | "match"
+            | "return"
+            | "break"
+            | "yield"
+            | "let"
+            | "in"
+            | "as"
+            | "move"
+            | "ref"
+            | "mut"
+            | "for"
+            | "loop"
+            | "dyn"
+            | "const"
+            | "static"
+            | "unsafe"
+            | "async"
+            | "await"
+            | "where"
+            | "fn"
+            | "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "union"
+            | "type"
+            | "use"
+            | "mod"
+            | "pub"
+            | "extern"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+    )
+}
+
+/// `ident! { ... }`·`ident! ( ... )`·`ident! [ ... ]` 또는 `macro_rules! name { ... }` 매크로 토큰열의
+/// 끝(닫는 구분자 다음 인덱스)을 반환한다. 해당하지 않으면 `None`, 구분자 불균형이면 `Err`(원문 폴백).
+fn match_macro_token_stream(tokens: &[Tok<'_>], i: usize) -> Result<Option<usize>, ()> {
+    let Some(Tok::Ident(name)) = tokens.get(i).copied() else {
+        return Ok(None);
+    };
+    if tokens.get(i + 1) != Some(&Tok::Punct("!")) {
+        return Ok(None);
+    }
+    let mut j = i + 2;
+    if name == "macro_rules" {
+        if matches!(tokens.get(j), Some(Tok::Ident(_))) {
+            j += 1;
+        }
+    } else if is_bang_operator_keyword(name) {
+        return Ok(None);
+    }
+    if !matches!(
+        tokens.get(j),
+        Some(Tok::Punct("(")) | Some(Tok::Punct("[")) | Some(Tok::Punct("{"))
+    ) {
+        return Ok(None);
+    }
+    let mut depth = 0i32;
+    let mut k = j;
+    while k < tokens.len() {
+        match tokens[k] {
+            Tok::Punct("(" | "[" | "{") => depth += 1,
+            Tok::Punct(")" | "]" | "}") => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some(k + 1));
+                }
+                if depth < 0 {
+                    return Err(());
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Err(())
 }
 
 /// `#[ ... ]` 외부 속성(단 `#![ ... ]` 크레이트 내부 속성은 제외)의 끝 인덱스를 반환한다.
@@ -875,6 +972,9 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
     let mut angle = 0i32;
     let is_type_alias = tokens[j] == Tok::Ident("type");
     let mut in_expr = false;
+    // `else` 연속은 이 스킵 세그먼트가 최상위 `if` 를 포함할 때만 허용한다.
+    // `{ ... }` 로 시작하는 세그먼트 뒤의 `else` 는 다른 `if` 의 분기일 수 있다(#1168 re-review, cfg_if!).
+    let mut saw_top_if = false;
     let mut k = j;
     while k < tokens.len() {
         match tokens[k] {
@@ -927,48 +1027,62 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                         return Ok(k + 2);
                     }
                     if !is_item_kw {
-                        if matches!(
-                            tokens.get(k + 1),
-                            Some(
-                                Tok::Ident("else" | "as")
-                                    | Tok::Punct(
-                                        "." | "?"
-                                            | "=>"
-                                            | "+"
-                                            | "/"
-                                            | "%"
-                                            | "^"
-                                            | "=="
-                                            | "!="
-                                            | "<="
-                                            | ">="
-                                            | ">"
-                                            | ">>"
-                                            | "+="
-                                            | "-="
-                                            | "*="
-                                            | "/="
-                                            | "%="
-                                            | "&="
-                                            | "|="
-                                            | "^="
-                                            | "<<="
-                                            | ">>="
-                                    )
+                        let next = tokens.get(k + 1);
+                        let else_continuation_ok =
+                            !matches!(next, Some(Tok::Ident("else"))) || saw_top_if;
+                        if else_continuation_ok
+                            && matches!(
+                                next,
+                                Some(
+                                    Tok::Ident("else" | "as")
+                                        | Tok::Punct(
+                                            "." | "?"
+                                                | "=>"
+                                                | "+"
+                                                | "/"
+                                                | "%"
+                                                | "^"
+                                                | "=="
+                                                | "!="
+                                                | "<="
+                                                | ">="
+                                                | ">"
+                                                | ">>"
+                                                | "+="
+                                                | "-="
+                                                | "*="
+                                                | "/="
+                                                | "%="
+                                                | "&="
+                                                | "|="
+                                                | "^="
+                                                | "<<="
+                                                | ">>="
+                                        )
+                                )
                             )
-                        ) {
+                        {
                             in_expr = true;
                             k += 1;
                             continue;
                         }
-                        if tokens.get(k + 1) == Some(&Tok::Punct(",")) {
+                        // 쉼표로 끝나는 필드·변형과 세미콜론으로 끝나는 문장(예: `#[cfg(test)] if c {1} else {2};`,
+                        // `#[cfg(test)] S { a: 1 };`)의 종료 토큰을 함께 소비해 테스트 전용 종료 기호 유무로
+                        // 서명이 갈리지 않게 한다.
+                        if next == Some(&Tok::Punct(",")) || next == Some(&Tok::Punct(";")) {
                             return Ok(k + 2);
                         }
                     }
                     return Ok(k + 1);
                 }
             }
-            Tok::Ident("if" | "while" | "match" | "loop" | "return" | "break")
+            Tok::Ident("if")
+                if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
+                saw_top_if = true;
+                in_expr = true;
+            }
+            Tok::Ident("while" | "match" | "loop" | "return" | "break")
                 if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
             {
                 in_expr = true;

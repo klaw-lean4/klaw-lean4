@@ -813,6 +813,276 @@ pub enum Mode {
     }
 
     #[test]
+    fn inv10_cfg_if_macro_token_streams_and_cfg_test_statement_semicolon_1157() {
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_emit_1157_macro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = init_valid_workspace_fixture(&tmp);
+        let runner = compile_emit_build_runner(&tmp, "emit_build_1157_macro");
+
+        // 1) cfg_if! 매크로 토큰열: `#[cfg(test)]` 뒤 프로덕션 `else` 분기가 서명에서 사라지면 안 된다(#1168 blk-1).
+        let cfg_if_v1 = r#"cfg_if! {
+    if #[cfg(unix)] {
+        fn prod_unix() {}
+    } else if #[cfg(test)] {
+        fn test_only() {}
+    } else {
+        pub fn prod_else() -> u32 { 1 }
+    }
+}
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), cfg_if_v1).unwrap();
+        let cfg_if_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+
+        // 양성(불변): 매크로 토큰열의 주석만 바꿔도 서명 불변.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            cfg_if_v1.replace("cfg_if! {", "// cfg_if macro\ncfg_if! {"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cfg_if_base,
+            "comment-only change inside cfg_if! token stream must keep signatures invariant"
+        );
+
+        // 음성(프로덕션 else 보존): `#[cfg(test)]` 뒤 프로덕션 `else` 분기 본문 변경은 반드시 서명을 바꿔야 한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            cfg_if_v1.replace("u32 { 1 }", "u32 { 2 }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cfg_if_base,
+            "production else branch after #[cfg(test)] in cfg_if! token stream must remain hashed"
+        );
+
+        // `#[cfg(test)]` 분기가 먼저 오고 `else if #[cfg(unix)]`·`else` 프로덕션 분기가 뒤따르는 형태.
+        let cfg_if_v2 = r#"cfg_if! {
+    if #[cfg(test)] {
+        fn test_only() {}
+    } else if #[cfg(unix)] {
+        pub fn prod_unix() -> u32 { 1 }
+    } else {
+        pub fn prod_else() { work(); }
+    }
+}
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), cfg_if_v2).unwrap();
+        let cfg_if_base2 = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            cfg_if_v2.replace("u32 { 1 }", "u32 { 2 }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cfg_if_base2,
+            "production else-if branch after #[cfg(test)] in cfg_if! token stream must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            cfg_if_v2.replace("fn prod_else() { work(); }", "fn prod_else() { other(); }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            cfg_if_base2,
+            "production final else branch in cfg_if! token stream must remain hashed"
+        );
+
+        // 2) macro_rules! 패턴 안 `#[cfg(test)]` 뒤 프래그먼트(`$i:item`)도 토큰열 원형 보존돼야 한다.
+        let macro_rules_v1 = r#"macro_rules! pick {
+    (#[cfg(test)] $i:item) => { $i };
+}
+pub fn prod() -> u32 { 1 }
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), macro_rules_v1).unwrap();
+        let mr_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            macro_rules_v1.replace("$i:item", "$i:expr"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            mr_base,
+            "macro_rules! pattern fragment after #[cfg(test)] must remain hashed"
+        );
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            macro_rules_v1.replace("=> { $i }", "=> { $i + 1 }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            mr_base,
+            "macro_rules! body in a stream containing #[cfg(test)] must remain hashed"
+        );
+
+        // 2b) `macro_rules!` 가 아닌 미지의 매크로 호출 인자 안의 `#[cfg(test)]` 뒤 토큰도 원형 보존된다
+        //     (매크로가 토큰을 리터럴로 해석할 수 있으므로 안쪽을 스킵하면 과소 무효화가 된다).
+        let custom_macro_v1 = r#"custom_macro! {
+    (#[cfg(test)] $i:item) => { $i };
+}
+pub fn prod() -> u32 { 1 }
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), custom_macro_v1).unwrap();
+        let custom_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            custom_macro_v1.replace("$i:item", "$i:expr"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            custom_base,
+            "tokens after #[cfg(test)] inside an unknown macro invocation must remain hashed"
+        );
+        // 매크로 토큰열 종료 직후의 프로덕션 토큰(`const` → `static`)도 스트림 경계에서 빠지지 않아야 한다.
+        let boundary_v1 = "custom_macro! { a b }\nconst P: u32 = 1;\n";
+        std::fs::write(crate_dir.join("src/lib.rs"), boundary_v1).unwrap();
+        let boundary_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            boundary_v1.replace("const P", "static P"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            boundary_base,
+            "production token right after a macro token stream must remain hashed"
+        );
+
+        // 대조: `#[cfg(test)]` 가 매크로 아이템 자체에 붙으면 여전히 스킵돼야 한다(과잉 무효화 방지).
+        let test_macro_v1 = r#"#[cfg(test)]
+macro_rules! t {
+    ($x:expr) => { $x + 1 };
+}
+pub fn prod() -> u32 { 1 }
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), test_macro_v1).unwrap();
+        let test_macro_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            test_macro_v1.replace("$x + 1", "$x + 2"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            test_macro_base,
+            "#[cfg(test)]-annotated macro_rules! item content must be skipped"
+        );
+
+        // 3) `#[cfg(test)] if c { 1 } else { 2 };` 문장: 테스트 전용 분기·조건·세미콜론 유무는 서명 불변.
+        let stmt_v1 = r#"fn f() {
+    #[cfg(test)]
+    if c { 1 } else { 2 };
+    prod();
+}
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), stmt_v1).unwrap();
+        let stmt_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            stmt_v1.replace("if c { 1 } else { 2 }", "if d { 3 } else { 4 }"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            stmt_base,
+            "#[cfg(test)] if/else test-only statement must be skipped entirely (else continuation)"
+        );
+        // validNB-1: 테스트 전용 문장의 끝 `;` 유무로 서명이 갈리지 않아야 한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            stmt_v1.replace("if c { 1 } else { 2 };", "if c { 1 } else { 2 }"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            stmt_base,
+            "trailing semicolon of a skipped #[cfg(test)] block-expression statement must not change signature"
+        );
+        // `else if` 사슬도 끝까지 스킵돼야 한다.
+        let stmt_chain = r#"fn f() {
+    #[cfg(test)]
+    if c { 1 } else if d { 2 } else { 3 };
+    prod();
+}
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), stmt_chain).unwrap();
+        let chain_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            stmt_chain.replace(
+                "if c { 1 } else if d { 2 } else { 3 }",
+                "if c { 1 } else if d { 9 } else { 8 }",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            chain_base,
+            "#[cfg(test)] if/else-if/else chain must be skipped through the final else branch"
+        );
+        // `#[cfg(test)] S { a: 1 };` 구조체 리터럴 문장도 `;` 유무·내용 변경에 불변.
+        let struct_lit = r#"fn f() {
+    #[cfg(test)]
+    S { a: 1 };
+    prod();
+}
+"#;
+        std::fs::write(crate_dir.join("src/lib.rs"), struct_lit).unwrap();
+        let struct_lit_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            struct_lit.replace("S { a: 1 };", "S { a: 2 }"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            struct_lit_base,
+            "skipped #[cfg(test)] struct-literal statement and its trailing semicolon must not change signature"
+        );
+        // 음성(프로덕션 보존): 스킵된 문장 뒤 프로덕션 코드 변경은 반드시 서명을 바꿔야 한다.
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            stmt_v1.replace("prod();", "prod2();"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            stmt_base,
+            "production statement after skipped #[cfg(test)] if/else statement must remain hashed"
+        );
+
+        // 4) 방어 가드(토큰 수준): 매크로 밖에서 `#[cfg(test)] { ... } else { ... }` 토큰열이 와도
+        //    `if` 를 포함하지 않는 스킵 세그먼트 뒤의 `else` 분기를 잃지 않는다.
+        let guard_v1 = "#[cfg(test)] { aa() } else { bb() }\nprod();\n";
+        std::fs::write(crate_dir.join("src/lib.rs"), guard_v1).unwrap();
+        let guard_base = run_emit_build_sigs(&runner, &crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            guard_v1.replace("{ bb() }", "{ cc() }"),
+        )
+        .unwrap();
+        assert_ne!(
+            run_emit_build_sigs(&runner, &crate_dir).unwrap(),
+            guard_base,
+            "else branch after a brace-only skipped segment must not be swallowed"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn inv10_workspace_manifest_and_lock_fail_closed_and_propagated_1157() {
         let tmp = std::env::temp_dir().join(format!(
             "klaw_emit_1157_ws_{}_{}",
