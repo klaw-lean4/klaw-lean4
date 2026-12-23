@@ -398,6 +398,11 @@ fn main() {
                 &format!("klaw-sem|sub={sub}|gpu={gpu_env}|be={be_env}|remote={rem_env}"),
             );
             let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            if sub == "ord-deleg" {
+                fs::create_dir_all(&out_d).unwrap();
+                fs::write(out_d.join("ordinance_delegations.jsonl"), b"").unwrap();
+                return;
+            }
             fs::create_dir_all(out_d.join("shards")).unwrap();
             fs::write(arg_val(&args, "--chains-out").unwrap(), b"[]").unwrap();
             fs::write(arg_val(&args, "--typing").unwrap(), b"").unwrap();
@@ -412,7 +417,17 @@ fn main() {
                 br#"{"units":10,"parsed":10,"coverage":1.0,"ambiguous":0,"np_layer":false,"by_unit":{},"fail_reason":{}}"#,
             )
             .unwrap();
-            if !stop_url_file.is_empty() {
+            if mode == "ordin_only_flip" {
+                let is_ordin_child = out_d.file_name().and_then(|s| s.to_str()) == Some("ordin");
+                if is_ordin_child && !stop_url_file.is_empty() {
+                    if let Ok(marker_p) = fs::read_to_string(stop_url_file) {
+                        let mp = marker_p.trim();
+                        if !mp.is_empty() {
+                            let _ = fs::write(mp, b"down");
+                        }
+                    }
+                }
+            } else if !stop_url_file.is_empty() {
                 if let Ok(marker_p) = fs::read_to_string(stop_url_file) {
                     let mp = marker_p.trim();
                     if !mp.is_empty() {
@@ -447,6 +462,17 @@ fn main() {
                 env_log,
                 &format!("klaw-norm|sub={sub}|gpu={gpu_env}|be={be_env}|remote={rem_env}"),
             );
+            if !stop_url_file.is_empty() {
+                if let Ok(marker_p) = fs::read_to_string(stop_url_file) {
+                    let mp = marker_p.trim();
+                    if !mp.is_empty() {
+                        let _ = fs::write(mp, b"down");
+                    }
+                }
+            }
+            if mode == "fallback" {
+                eprintln!("klaw-gpu remote: connect timeout during norm; local fallback for 60s");
+            }
             let nd = PathBuf::from(arg_val(&args, "--out").unwrap());
             fs::create_dir_all(&nd).unwrap();
             for f in [
@@ -1473,4 +1499,250 @@ fn issue_1146_midrun_remote_queue_drop_reprobes_and_bounds_slow_drip_and_multi_a
             );
         }
     }
+
+    // 4) Round 3 validNB-1 (a): Remote queue stays ONLINE through `sem` (`remote_state=online(cuda)`),
+    //    then drops AFTER `sem` completes (during `klaw-norm` / post-sem stages) with no remote fallback stderr.
+    //    `build_stages.json` (and `full/build_status.json`) MUST keep `online(cuda)` matching `[5 sem][gpu]`
+    //    rather than falsely flipping to `local-fallback` at build completion.
+    let post_sem_marker = h.dir.join("post_sem_queue_down.marker");
+    let post_sem_ptr = h.dir.join("post_sem_ptr.txt");
+    fs::write(&post_sem_ptr, post_sem_marker.to_string_lossy().as_bytes()).unwrap();
+    h.set_mode("klaw-sem", "ok");
+    h.set_mode_with_extra("klaw-norm", "ok", &post_sem_ptr.to_string_lossy());
+    let srv_post_sem = MockRemoteWorkersServer::start_flip_on_marker(post_sem_marker.clone());
+
+    let out_post_sem_all = h.dir.join("out_post_sem_drop_all");
+    let o_psa = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_post_sem_all.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_post_sem.base_url,
+        ])
+        .output()
+        .unwrap();
+    let psa_log = combined_out(&o_psa);
+    assert!(
+        o_psa.status.success(),
+        "post-sem remote drop all build failed:\n{psa_log}"
+    );
+    assert!(
+        post_sem_marker.is_file(),
+        "precondition: klaw-norm should have tripped post_sem_marker"
+    );
+    assert!(
+        psa_log.contains("remote_state=online(cuda)")
+            && !psa_log.contains("[5 sem][gpu] 경고:"),
+        "sem ran online so [5 sem][gpu] must report online(cuda):\n{psa_log}"
+    );
+    let psa_stages: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_post_sem_all.join("build_stages.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        psa_stages["gpu_remote_status"], "online(cuda)",
+        "post-sem queue drop must NOT flip build_stages.json away from sem's online(cuda): {psa_stages}"
+    );
+    assert!(
+        psa_stages["gpu_remote_error"].is_null(),
+        "post-sem queue drop without runtime fallback stderr must keep gpu_remote_error null: {psa_stages}"
+    );
+
+    // Same post-sem drop under `full`: top-level `build_status.json` must also stay `online(cuda)`.
+    let _ = fs::remove_file(&post_sem_marker);
+    let out_post_sem_full = h.dir.join("out_post_sem_drop_full");
+    let o_psf = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "full",
+            "--snap",
+            &h.snap.to_string_lossy(),
+            "--out",
+            &out_post_sem_full.to_string_lossy(),
+            "--law-only",
+            "--no-docs",
+            "--no-trty",
+            "--no-lean",
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_post_sem.base_url,
+        ])
+        .output()
+        .unwrap();
+    let psf_log = combined_out(&o_psf);
+    assert!(
+        o_psf.status.success(),
+        "post-sem remote drop full build failed:\n{psf_log}"
+    );
+    let psf_status: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_post_sem_full.join("build_status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        psf_status["gpu_remote_status"], "online(cuda)",
+        "post-sem queue drop must NOT flip full/build_status.json away from online(cuda): {psf_status}"
+    );
+
+    // Negative control for post-sem stage: if `klaw-norm` actually emits a remote fallback stderr line,
+    // `build_stages.json` MUST fold that real runtime fallback into `local-fallback`.
+    let _ = fs::remove_file(&post_sem_marker);
+    h.set_mode("klaw-norm", "fallback");
+    let out_norm_fb = h.dir.join("out_post_sem_norm_stderr_fb");
+    let o_nfb = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_norm_fb.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_post_sem.base_url,
+        ])
+        .output()
+        .unwrap();
+    assert!(o_nfb.status.success(), "norm fallback build failed:\n{}", combined_out(&o_nfb));
+    let nfb_stages: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_norm_fb.join("build_stages.json")).unwrap())
+            .unwrap();
+    assert_eq!(nfb_stages["gpu_remote_status"], "local-fallback");
+    assert!(
+        nfb_stages["gpu_remote_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("connect timeout during norm"),
+        "expected norm runtime fallback error in build_stages.json: {nfb_stages}"
+    );
+    h.set_mode("klaw-norm", "ok");
+
+    // 5) Round 3 validNB-1 (b): `full` with `law` completing `online(cuda)` while `ordin` falls back to
+    //    `local-fallback` and the remote queue recovers right after `ordin` before `full` finishes.
+    //    Top-level `full/build_status.json` MUST aggregate `ordin/build_stages.json` (not only `law`)
+    //    and report `local-fallback` + `ordin`'s `gpu_remote_error`.
+    let raw_ordin = h.snap.join("ordin").join("body");
+    fs::create_dir_all(&raw_ordin).unwrap();
+    fs::write(raw_ordin.join("0002.xml"), SAMPLE_LAW_XML).unwrap();
+    let ordin_marker = h.dir.join("ordin_only_down.marker");
+    let ordin_ptr = h.dir.join("ordin_ptr.txt");
+    fs::write(&ordin_ptr, ordin_marker.to_string_lossy().as_bytes()).unwrap();
+    let recover_norm_rs = MOCK_GPU_PIPELINE_RS.replace(
+        "        \"klaw-norm\" => {\n            append_log(\n                env_log,\n                &format!(\"klaw-norm|sub={sub}|gpu={gpu_env}|be={be_env}|remote={rem_env}\"),\n            );\n            if !stop_url_file.is_empty() {\n                if let Ok(marker_p) = fs::read_to_string(stop_url_file) {\n                    let mp = marker_p.trim();\n                    if !mp.is_empty() {\n                        let _ = fs::write(mp, b\"down\");\n                    }\n                }\n            }",
+        "        \"klaw-norm\" => {\n            append_log(\n                env_log,\n                &format!(\"klaw-norm|sub={sub}|gpu={gpu_env}|be={be_env}|remote={rem_env}\"),\n            );\n            if !stop_url_file.is_empty() {\n                if let Ok(marker_p) = fs::read_to_string(stop_url_file) {\n                    let mp = marker_p.trim();\n                    if !mp.is_empty() {\n                        let _ = fs::remove_file(mp);\n                    }\n                }\n            }",
+    );
+    assert_ne!(recover_norm_rs, MOCK_GPU_PIPELINE_RS, "recover_norm_rs replacement must match");
+    let rec_src = h.dir.join("mock_gpu_recover.rs");
+    fs::write(&rec_src, recover_norm_rs).unwrap();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let rec_bin = h.dir.join(format!("mock_gpu_rec{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        Command::new(&rustc)
+            .args(["--edition=2021"])
+            .arg(&rec_src)
+            .arg("-o")
+            .arg(&rec_bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rel_bin_dir = h.rust_root.join("target").join("release");
+    for bname in ["klaw-sem", "klaw-norm"] {
+        let dst = rel_bin_dir.join(format!("{bname}{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(&rec_bin, &dst).unwrap();
+    }
+    h.set_mode_with_extra("klaw-sem", "ordin_only_flip", &ordin_ptr.to_string_lossy());
+    h.set_mode_with_extra("klaw-norm", "ok", &ordin_ptr.to_string_lossy());
+    let srv_ordin = MockRemoteWorkersServer::start_flip_on_marker(ordin_marker.clone());
+
+    let path_with_mock = format!(
+        "{}:{}",
+        rel_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out_full_ordin = h.dir.join("out_full_ordin_fallback_recovered");
+    let o_fo = Command::new(kb)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env("PATH", &path_with_mock)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "full",
+            "--snap",
+            &h.snap.to_string_lossy(),
+            "--out",
+            &out_full_ordin.to_string_lossy(),
+            "--no-docs",
+            "--no-trty",
+            "--no-lean",
+            "--max-parallel",
+            "1",
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_ordin.base_url,
+        ])
+        .output()
+        .unwrap();
+    let fo_log = combined_out(&o_fo);
+    assert!(
+        o_fo.status.success(),
+        "full with ordin fallback + recovery failed:\n{fo_log}"
+    );
+    let law_st: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_full_ordin.join("law").join("build_stages.json")).unwrap(),
+    )
+    .unwrap();
+    let ord_st: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_full_ordin.join("ordin").join("build_stages.json")).unwrap(),
+    )
+    .unwrap();
+    let full_st: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_full_ordin.join("build_status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(law_st["gpu_remote_status"], "online(cuda)", "law child should have stayed online: {law_st}");
+    assert_eq!(ord_st["gpu_remote_status"], "local-fallback", "ordin child should have fallen back: {ord_st}");
+    assert!(
+        !ordin_marker.exists(),
+        "precondition: queue should have recovered before full finished"
+    );
+    assert_eq!(
+        full_st["gpu_remote_status"], "local-fallback",
+        "full/build_status.json must propagate ordin local-fallback even when law was online and queue recovered: {full_st}"
+    );
+    assert!(
+        full_st["gpu_remote_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no online GPU worker"),
+        "full/build_status.json must preserve ordin gpu_remote_error: {full_st}"
+    );
 }
