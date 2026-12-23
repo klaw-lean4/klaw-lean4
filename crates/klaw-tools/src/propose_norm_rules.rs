@@ -372,10 +372,12 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
             .map_err(|e| format!("sem 파일을 읽지 못함 ({}): {e}", p.display()))?;
         // 부분 문자열 검색은 중첩 객체의 "ok":true 를 실패 행으로 넣고 `"ok" : true` 를 놓친다.
         // 행을 해석해 실제 ok 값을 본다.
+        let mut header_pending = true;
         for ln in txt.lines() {
             if ln.trim().is_empty() {
                 continue;
             }
+            let is_header_line = std::mem::take(&mut header_pending);
             let r = match serde_json::from_str::<Value>(ln) {
                 Ok(v @ Value::Object(_)) => v,
                 _ => {
@@ -383,6 +385,15 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
                     continue;
                 }
             };
+            if r.get("_meta") == Some(&Value::Bool(true)) {
+                if is_header_line {
+                    continue;
+                }
+                // 헤더는 첫 비어 있지 않은 줄로 제한한다. 그 밖의 `_meta: true` 행을
+                // 어휘표에 침묵 수록하지 않도록 malformed 로 거부한다 (INV-05, #1167 BLK-1).
+                malformed += 1;
+                continue;
+            }
             let ok = match r.get("ok") {
                 Some(Value::Bool(b)) => *b,
                 _ => {
@@ -774,16 +785,27 @@ fn validate_proposal_shape(p: &Value) -> (Result<(&str, &str, Option<&str>), Str
 fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
     let files = sem_files(build)?;
     let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut malformed = 0usize;
     for f in &files {
         let txt = fs::read_to_string(f)
             .map_err(|e| format!("sem 파일을 읽지 못함 ({}): {e}", f.display()))?;
+        let mut header_pending = true;
         for ln in txt.lines() {
             if ln.trim().is_empty() {
                 continue;
             }
+            let is_header_line = std::mem::take(&mut header_pending);
             let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(ln) else {
                 continue;
             };
+            if v.get("_meta") == Some(&Value::Bool(true)) {
+                // 첫 비어 있지 않은 줄의 헤더만 건너뛴다. 그 밖의 `_meta: true` 행은
+                // 정상 문장이 아니므로 침묵 수용하지 않는다 (INV-05, #1167 BLK-1).
+                if !is_header_line {
+                    malformed += 1;
+                }
+                continue;
+            }
             if v.get("ok") != Some(&Value::Bool(true)) {
                 continue;
             }
@@ -796,6 +818,11 @@ fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
                 seen.insert((t.to_string(), unit));
             }
         }
+    }
+    if malformed > 0 {
+        return Err(format!(
+            "해석하지 못하거나 스키마가 틀린 sem 행 {malformed}개가 있습니다"
+        ));
     }
     Ok(seen.into_iter().collect())
 }
@@ -2203,6 +2230,174 @@ mod tests {
         let fails = collect_failures(&build, &work).unwrap();
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].text, "실패 문장입니다.");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 첫 비어 있지 않은 줄의 `_meta: true` 헤더는 propose CLI 전체 경로에서 허용된다 (INV-10, #1167 BLK-1).
+    #[test]
+    fn inv10_run_propose_accepts_meta_header_as_first_nonempty_line() {
+        let root = tmp("propose_meta_ok_1167");
+        let build = write_build(
+            &root,
+            &[(
+                "0001.jsonl",
+                concat!(
+                    "\n",
+                    "{\"_meta\":true,\"version\":\"v1\",\"rows\":2}\n",
+                    "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n",
+                    "{\"law\":\"0001\",\"art\":1001,\"unit\":\"text\",\"text\":\"실패 문장입니다.\",\"ok\":false,\"reason\":\"noPred\"}\n"
+                ),
+            )],
+        );
+        let work = root.join("work");
+        let code = run(&[
+            "propose".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            code, 0,
+            "첫 줄 `_meta: true` 헤더를 malformed 로 세면 propose CLI 가 실패한다"
+        );
+        let vocab_txt = fs::read_to_string(work.join("vocab.json")).unwrap();
+        let vocab: HashMap<String, usize> = serde_json::from_str(
+            vocab_txt
+                .lines()
+                .nth(1)
+                .expect("vocab.json 은 build 지문 줄 뒤에 어휘표 줄이 온다"),
+        )
+        .unwrap();
+        assert_eq!(vocab.get("좋은"), Some(&1), "{vocab:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 비첫줄 `_meta: true` 행은 vocab 에 침묵 수록되지 않고 propose 가 종료 코드 1 로 닫는다 (INV-05, #1167 BLK-1).
+    /// failures 캐시가 적중해 collect_vocab 단독 경로를 타는 경우에도 동일해야 한다.
+    #[test]
+    fn inv05_run_propose_rejects_meta_true_after_first_line_even_with_cached_failures() {
+        let root = tmp("propose_meta_mid_1167");
+        let build = write_build(
+            &root,
+            &[(
+                "0001.jsonl",
+                concat!(
+                    "{\"_meta\":true,\"version\":\"v1\"}\n",
+                    "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n",
+                    "{\"_meta\":true,\"ok\":true,\"text\":\"오염메타어절을\"}\n"
+                ),
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let files = sem_files(&build).unwrap();
+        cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+        let code = run(&[
+            "propose".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            code, 1,
+            "비첫줄 `_meta: true` 행이 있으면 propose 는 실패해야 한다"
+        );
+        assert!(
+            !work.join("vocab.json").exists(),
+            "오염된 어휘표를 캐시에 쓰면 안 된다"
+        );
+
+        // 양성 대조: 비첫줄 `_meta: true` 행만 빼면 같은 입력이 성공하고 오염 어절은 없다.
+        fs::write(
+            build.join("sem/0001.jsonl"),
+            concat!(
+                "{\"_meta\":true,\"version\":\"v1\"}\n",
+                "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n"
+            ),
+        )
+        .unwrap();
+        let files = sem_files(&build).unwrap();
+        cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+        let code2 = run(&[
+            "propose".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code2, 0, "비첫줄 메타 행이 없는 같은 입력은 성공해야 한다");
+        let vocab_txt = fs::read_to_string(work.join("vocab.json")).unwrap();
+        assert!(vocab_txt.contains("좋은"), "{vocab_txt}");
+        assert!(!vocab_txt.contains("오염메타어절을"), "{vocab_txt}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// gate 경로의 collect_ok_sentences 도 비첫줄 `_meta: true` 행을 침묵 수용하지 않는다 (INV-05, #1167 BLK-1).
+    #[test]
+    fn inv05_run_gate_rejects_meta_true_after_first_line_even_with_cached_failures() {
+        let root = tmp("gate_meta_mid_1167");
+        let build = write_build(
+            &root,
+            &[(
+                "0001.jsonl",
+                concat!(
+                    "{\"_meta\":true,\"version\":\"v1\"}\n",
+                    "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n",
+                    "{\"_meta\":true,\"ok\":true,\"text\":\"오염메타어절을\"}\n"
+                ),
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"좋은\",\"to\":\"좋 은\",\"by\":\"rule\"}\n",
+        )
+        .unwrap();
+        let files = sem_files(&build).unwrap();
+        cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+        let code = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            code, 1,
+            "비첫줄 `_meta: true` 행이 정상 문장으로 게이트에 들어가면 안 된다"
+        );
+
+        // 양성 대조: 비첫줄 `_meta: true` 행만 빼면 같은 제안이 정상 판정된다.
+        fs::write(
+            build.join("sem/0001.jsonl"),
+            concat!(
+                "{\"_meta\":true,\"version\":\"v1\"}\n",
+                "{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"좋은 문장입니다.\",\"ok\":true}\n"
+            ),
+        )
+        .unwrap();
+        let files = sem_files(&build).unwrap();
+        cache_write(&work.join("failures.jsonl"), &build_fingerprint(&files), "").unwrap();
+        let code2 = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            code2, 0,
+            "비첫줄 메타 행이 없는 같은 입력은 gate 가 성공해야 한다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

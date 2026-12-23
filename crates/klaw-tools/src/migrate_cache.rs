@@ -293,6 +293,39 @@ fn restore_manifest_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
     sync_dir(dir).map_err(|e| format!("{}: 디렉터리 fsync 실패: {e}", dir.display()))
 }
 
+/// rename 대상 매니페스트 자리의 종류를 링크 자체 기준(`symlink_metadata`)으로 판정한다 (INV-07, #1167 BLK-2).
+/// - `Ok(true)`: 일반 파일이 이미 있어 원자적 rename 교체가 안전함
+/// - `Ok(false)`: 아직 없음
+/// - `Err`: 심볼릭 링크·디렉터리 등 일반 파일이 아니거나 메타데이터를 읽지 못함 → 사전 오류로 닫는다
+fn inspect_manifest_dest(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_file() => Ok(true),
+        Ok(md) => Err(format!(
+            "{}: 일반 파일이 아닙니다 ({:?})",
+            path.display(),
+            md.file_type()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: 메타데이터 확인 실패: {e}", path.display())),
+    }
+}
+
+/// sem rename 뒤 shards rename 이 실패했을 때 sem 매니페스트를 승격 전 상태로 되돌린다 (INV-07).
+fn rollback_sem_manifest(sem_dst: &Path, old_sem_backup: Option<&[u8]>) -> Result<(), String> {
+    let dir = sem_dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match old_sem_backup {
+        Some(prev) => restore_manifest_bytes(sem_dst, prev),
+        None => match fs::remove_file(sem_dst) {
+            Ok(()) => sync_dir(dir),
+            Err(re) if re.kind() == std::io::ErrorKind::NotFound => sync_dir(dir),
+            Err(re) => Err(format!("{}: 삭제 실패: {re}", sem_dst.display())),
+        },
+    }
+}
+
 /// 문맥 `.pkl` → `parse_ctx_v2` Pack 스트리밍 청크 상한(`klaw-build` `PACK_PENDING_MAX_*` 와 동일 예산, #1064 NB-3).
 const CTX_MIGRATE_CHUNK_MAX_ENTRIES: usize = 2048;
 const CTX_MIGRATE_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -1064,17 +1097,38 @@ pub fn run(args: &[String]) -> i32 {
 
     let sem_dst = sem_dir.join("_manifest.jsonl");
     let shard_dst = shards_dir.join("_manifest.jsonl");
-    // 백업 읽기에서 NotFound 만 "기존 매니페스트 없음"이고, 권한·루프 등의 읽기 실패는
-    // rename 전 사전 오류로 닫아 기존 매니페스트를 잃지 않는다 (INV-07).
-    let old_sem_backup = match fs::read(&sem_dst) {
-        Ok(prev) => Some(prev),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    // 기존 매니페스트 존재·종류 판정은 링크 자체 기준(`symlink_metadata`)으로 한다.
+    // `fs::read` 는 심볼릭 링크를 따라가 깨진 링크를 "없음"으로 오분류해 롤백이 링크를
+    // 지우거나 유효 링크를 일반 파일로 치환하게 된다 (INV-07, #1167 BLK-2).
+    let sem_exists = match inspect_manifest_dest(&sem_dst) {
+        Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_file(&sem_tmp);
             let _ = fs::remove_file(&shard_tmp);
-            eprintln!("migrate-cache sem 백업 읽기 FAIL: {}: {e}", sem_dst.display());
+            eprintln!("migrate-cache sem 백업 FAIL: {e}");
             return 1;
         }
+    };
+    if let Err(e) = inspect_manifest_dest(&shard_dst) {
+        let _ = fs::remove_file(&sem_tmp);
+        let _ = fs::remove_file(&shard_tmp);
+        eprintln!("migrate-cache shards 대상 FAIL: {e}");
+        return 1;
+    }
+    let old_sem_backup = if sem_exists {
+        // 일반 파일임을 확인한 뒤에만 읽는다. 여기서의 읽기 실패(권한·I/O 오류)는
+        // rename 전 사전 오류로 닫아 기존 매니페스트를 잃지 않는다 (INV-07).
+        match fs::read(&sem_dst) {
+            Ok(prev) => Some(prev),
+            Err(e) => {
+                let _ = fs::remove_file(&sem_tmp);
+                let _ = fs::remove_file(&shard_tmp);
+                eprintln!("migrate-cache sem 백업 읽기 FAIL: {}: {e}", sem_dst.display());
+                return 1;
+            }
+        }
+    } else {
+        None
     };
 
     if let Err(e) = fs::rename(&sem_tmp, &sem_dst) {
@@ -1085,14 +1139,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Err(e) = fs::rename(&shard_tmp, &shard_dst) {
         let _ = fs::remove_file(&shard_tmp);
-        let rollback = match &old_sem_backup {
-            Some(prev) => restore_manifest_bytes(&sem_dst, prev),
-            None => match fs::remove_file(&sem_dst) {
-                Ok(()) => sync_dir(&sem_dir),
-                Err(re) if re.kind() == std::io::ErrorKind::NotFound => sync_dir(&sem_dir),
-                Err(re) => Err(format!("{}: 삭제 실패: {re}", sem_dst.display())),
-            },
-        };
+        let rollback = rollback_sem_manifest(&sem_dst, old_sem_backup.as_deref());
         if let Err(re) = rollback {
             eprintln!(
                 "migrate-cache 오류: sem 매니페스트 롤백 실패 ({}): {re}",
@@ -2020,7 +2067,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inv07_migrate_cache_restores_previous_sem_manifest_atomically_on_shards_rename_fail() {
+    fn inv07_migrate_cache_nonfile_shards_manifest_dest_closes_before_rename() {
         let root = std::env::temp_dir().join(format!("klaw_migrate_rb1158_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sem")).unwrap();
@@ -2028,7 +2075,7 @@ mod tests {
         fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
         fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
         fs::write(root.join("sem/_manifest.jsonl"), "OLD_SEM_MANIFEST\n").unwrap();
-        // shards rename 이 실패하도록 대상을 비어 있지 않은 디렉터리로 둔다.
+        // shards 매니페스트 자리가 일반 파일이 아니면(비어 있지 않은 디렉터리) rename 전 사전 오류로 닫는다.
         fs::create_dir(root.join("shards/_manifest.jsonl")).unwrap();
         fs::write(root.join("shards/_manifest.jsonl/keep"), "x").unwrap();
 
@@ -2037,11 +2084,167 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(),
             "OLD_SEM_MANIFEST\n",
-            "shards rename 실패 시 기존 sem 매니페스트를 원자적으로 복원해야 한다"
+            "shards 대상 사전 오류 시 sem rename 전에 닫아 기존 매니페스트가 그대로 남아야 한다"
         );
+        assert!(
+            fs::symlink_metadata(root.join("sem/_manifest.jsonl"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(root.join("shards/_manifest.jsonl").is_dir());
         assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
         assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_rollback_helper_restores_previous_sem_manifest_atomically() {
+        let root =
+            std::env::temp_dir().join(format!("klaw_migrate_rbhelper1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sem_dir = root.join("sem");
+        fs::create_dir_all(&sem_dir).unwrap();
+        let sem_dst = sem_dir.join("_manifest.jsonl");
+        // sem rename 이 끝난 직후 상태를 만든 뒤 롤백 헬퍼를 직접 호출한다.
+        fs::write(&sem_dst, "NEW_SEM_MANIFEST\n").unwrap();
+        assert!(rollback_sem_manifest(&sem_dst, Some(b"OLD_SEM_MANIFEST\n")).is_ok());
+        assert_eq!(fs::read_to_string(&sem_dst).unwrap(), "OLD_SEM_MANIFEST\n");
+        assert!(fs::symlink_metadata(&sem_dst)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert!(leftover_manifest_temps(&sem_dir).is_empty());
+
+        // 이전 매니페스트가 없던 경우엔 새로 쓴 매니페스트를 지운다(삭제 후 NotFound 도 성공).
+        assert!(rollback_sem_manifest(&sem_dst, None).is_ok());
+        assert!(!sem_dst.exists());
+        assert!(rollback_sem_manifest(&sem_dst, None).is_ok());
+        assert!(leftover_manifest_temps(&sem_dir).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_broken_sem_manifest_symlink_closes_before_rename() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "klaw_migrate_brokenlink1158_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        // 깨진 심볼릭 링크를 "기존 매니페스트 없음"으로 오분류하면 rename 이 링크를 지운다 (BLK-2 반례 1).
+        symlink("nonexistent_target", root.join("sem/_manifest.jsonl")).unwrap();
+
+        let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
+        assert_eq!(
+            code, 1,
+            "깨진 심볼릭 링크 매니페스트는 사전 오류로 닫아야 한다"
+        );
+        let md = fs::symlink_metadata(root.join("sem/_manifest.jsonl")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "롤백/rename 이 기존 심볼릭 링크를 지우면 안 된다"
+        );
+        assert_eq!(
+            fs::read_link(root.join("sem/_manifest.jsonl")).unwrap(),
+            PathBuf::from("nonexistent_target")
+        );
+        assert!(!root.join("shards/_manifest.jsonl").exists());
+        assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+        assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
+
+        // 양성 대조: 링크를 치우면 같은 입력이 정상 완료된다.
+        fs::remove_file(root.join("sem/_manifest.jsonl")).unwrap();
+        assert_eq!(
+            run(&["--build".into(), root.to_string_lossy().into_owned()]),
+            0
+        );
+        assert!(root.join("sem/_manifest.jsonl").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_valid_sem_manifest_symlink_closes_before_rename() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("klaw_migrate_validlink1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        fs::write(root.join("outside.txt"), "OUTSIDE\n").unwrap();
+        // 유효 심볼릭 링크를 일반 파일로 치환하면 링크 구조가 소실된다 (BLK-2 반례 2).
+        symlink("../outside.txt", root.join("sem/_manifest.jsonl")).unwrap();
+
+        let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
+        assert_eq!(code, 1, "심볼릭 링크 매니페스트는 사전 오류로 닫아야 한다");
+        let md = fs::symlink_metadata(root.join("sem/_manifest.jsonl")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "유효 링크를 일반 파일로 바꾸면 안 된다"
+        );
+        assert_eq!(
+            fs::read_link(root.join("sem/_manifest.jsonl")).unwrap(),
+            PathBuf::from("../outside.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("outside.txt")).unwrap(),
+            "OUTSIDE\n"
+        );
+        assert!(!root.join("shards/_manifest.jsonl").exists());
+        assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+        assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv07_migrate_cache_symlink_shards_manifest_closes_before_rename() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("klaw_migrate_shlink1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+        fs::write(root.join("sem/_manifest.jsonl"), "OLD_SEM_MANIFEST\n").unwrap();
+        fs::write(root.join("outside.txt"), "OUTSIDE\n").unwrap();
+        symlink("../outside.txt", root.join("shards/_manifest.jsonl")).unwrap();
+
+        let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
+        assert_eq!(
+            code, 1,
+            "shards 매니페스트 자리가 심볼릭 링크면 사전 오류로 닫아야 한다"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(),
+            "OLD_SEM_MANIFEST\n",
+            "사전 오류 시 sem 매니페스트는 그대로여야 한다"
+        );
+        let md = fs::symlink_metadata(root.join("shards/_manifest.jsonl")).unwrap();
+        assert!(
+            md.file_type().is_symlink(),
+            "shards 의 기존 심볼릭 링크를 덮어쓰면 안 된다"
+        );
+        assert_eq!(
+            fs::read_link(root.join("shards/_manifest.jsonl")).unwrap(),
+            PathBuf::from("../outside.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("outside.txt")).unwrap(),
+            "OUTSIDE\n"
+        );
+        assert!(leftover_manifest_temps(&root.join("sem")).is_empty());
+        assert!(leftover_manifest_temps(&root.join("shards")).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

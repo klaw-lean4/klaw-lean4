@@ -219,17 +219,18 @@ fn same_bytes(p: &Path, q: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn same_mode(p: &Path, q: &Path) -> bool {
+fn same_mode(p: &Path, q: &Path) -> Result<bool, std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
-    match (fs::metadata(p), fs::metadata(q)) {
-        (Ok(a), Ok(b)) => a.permissions().mode() & 0o7777 == b.permissions().mode() & 0o7777,
-        _ => false,
-    }
+    // 링크 자체 기준으로 모드를 본다. `fs::metadata` 는 심볼릭 링크 치환을 따라가고
+    // 오류를 MODE_DIFF 와 구분하지 못한다(#1167 validNB-1).
+    let a = fs::symlink_metadata(p)?;
+    let b = fs::symlink_metadata(q)?;
+    Ok(a.permissions().mode() & 0o7777 == b.permissions().mode() & 0o7777)
 }
 
 #[cfg(not(unix))]
-fn same_mode(_p: &Path, _q: &Path) -> bool {
-    true
+fn same_mode(_p: &Path, _q: &Path) -> Result<bool, std::io::Error> {
+    Ok(true)
 }
 
 fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
@@ -237,13 +238,13 @@ fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
     let q = new.join(rel);
     match kind {
         // 디렉터리 권한도 비교한다 (#870).
-        Kind::Dir => same_mode(&p, &q),
+        Kind::Dir => same_mode(&p, &q).unwrap_or(false),
         Kind::Symlink => match (fs::read_link(&p), fs::read_link(&q)) {
             (Ok(tp), Ok(tq)) => tp == tq,
             _ => false,
         },
         // 종류가 같은 특수 파일(FIFO·소켓 등)도 권한까지 비교한다 (INV-05).
-        Kind::Other(_) => same_mode(&p, &q),
+        Kind::Other(_) => same_mode(&p, &q).unwrap_or(false),
         Kind::File => {
             let name = rel
                 .file_name()
@@ -254,7 +255,7 @@ fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case("jsonl"))
                 .unwrap_or(false);
             // state.json·.jsonl 도 권한 비교를 건너뛰지 않는다 (#870).
-            if !same_mode(&p, &q) {
+            if !same_mode(&p, &q).unwrap_or(false) {
                 return false;
             }
             if name == "state.json" {
@@ -385,9 +386,17 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
                 compared += 1;
                 let pa = old.join(k);
                 let pb = new.join(k);
-                if !same_mode(&pa, &pb) {
-                    diffs.push(format!("MODE_DIFF {}", k.display()));
-                    continue;
+                match same_mode(&pa, &pb) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        diffs.push(format!("MODE_DIFF {}", k.display()));
+                        continue;
+                    }
+                    // 동시 삭제·권한 제거로 메타데이터를 읽지 못한 경우는 차이가 아니라 읽기 오류다.
+                    Err(_) => {
+                        diffs.push(format!("READ_ERR {}", k.display()));
+                        continue;
+                    }
                 }
                 let (Ok(ma), Ok(mb)) = (fs::metadata(&pa), fs::metadata(&pb)) else {
                     diffs.push(format!("READ_ERR {}", k.display()));
@@ -418,8 +427,12 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
                 }
             }
             (Some(Kind::Dir), Some(Kind::Dir)) => {
-                if !a.opaque.contains(k) && !b.opaque.contains(k) && !same_mode(&old.join(k), &new.join(k)) {
-                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                if !a.opaque.contains(k) && !b.opaque.contains(k) {
+                    match same_mode(&old.join(k), &new.join(k)) {
+                        Ok(true) => {}
+                        Ok(false) => diffs.push(format!("MODE_DIFF {}", k.display())),
+                        Err(_) => diffs.push(format!("READ_ERR {}", k.display())),
+                    }
                 }
             }
             (Some(Kind::Symlink), Some(Kind::Symlink)) => {
@@ -434,8 +447,12 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
             }
             (Some(ka), Some(kb)) if ka == kb => {
                 // 동일 종류 특수 파일(FIFO·소켓 등)도 모드를 비교한다 (INV-05).
-                if matches!(ka, Kind::Other(_)) && !same_mode(&old.join(k), &new.join(k)) {
-                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                if matches!(ka, Kind::Other(_)) {
+                    match same_mode(&old.join(k), &new.join(k)) {
+                        Ok(true) => {}
+                        Ok(false) => diffs.push(format!("MODE_DIFF {}", k.display())),
+                        Err(_) => diffs.push(format!("READ_ERR {}", k.display())),
+                    }
                 }
             }
             _ => diffs.push(format!("TYPE_DIFF {}", k.display())),
@@ -1100,6 +1117,33 @@ mod issue1158_tests {
         ]);
         assert_eq!(rc, 2, "canonicalize 실패는 fail-closed 종료 2 여야 한다");
         drop(fd);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// same_mode 는 링크 자체 기준(symlink_metadata)으로 보고, 읽기 실패를 오류로 돌려준다 (#1167 validNB-1).
+    #[cfg(unix)]
+    #[test]
+    fn inv10_same_mode_uses_symlink_metadata_and_reports_io_error() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root =
+            std::env::temp_dir().join(format!("klaw_cb_samemode1158_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let f = root.join("f.txt");
+        let g = root.join("g.txt");
+        fs::write(&f, "x").unwrap();
+        fs::write(&g, "y").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&g, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("link.txt");
+        symlink(&f, &link).unwrap();
+
+        // 양성: 같은 모드의 일반 파일 촍은 같다.
+        assert_eq!(same_mode(&f, &g).unwrap(), true);
+        // 음성: 링크 촍은 대상(0o644)을 따라가지 않고 링크 자체 모드(0o777)를 본다.
+        assert_eq!(same_mode(&link, &f).unwrap(), false);
+        // 음성: 없는 경로는 MODE_DIFF 가 아닌 오류로 드러난다.
+        assert!(same_mode(&f, &root.join("missing.txt")).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
