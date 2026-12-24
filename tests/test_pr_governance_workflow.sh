@@ -271,6 +271,45 @@ assert_forced_pinned_install 'unqueryable binary'
 PATH="$tmp/missing:/usr/bin:/bin" bash "$installer"
 assert_forced_pinned_install 'missing binary'
 
+# Cross-pin consistency (INV-03, non-vacuous): the four governance pin sites
+# must agree with one another, not just with an isolated assertion.
+#  - repos.lock.json klaw-spec.tag == install_klaw_gov.sh GOV_TAG ==
+#    governance.yml install step label (klaw-spec@<tag>) == the v0.1.2 literal
+#    asserted by assert_forced_pinned_install above.
+#  - repos.lock.json klaw-spec.rev == the reviewed immutable v0.1.2 commit SHA.
+# Offline CI cannot resolve a tag to a commit SHA, so the expected rev is a
+# fixed literal. A drift in any pin site fails closed.
+lock="$root/repos.lock.json"
+klaw_spec_pin=$(awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inside = 1; next }
+  inside && /^[[:space:]]*\},?[[:space:]]*$/ { inside = 0 }
+  inside && match($0, /"tag"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+    v = substr($0, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); tag = v
+  }
+  inside && match($0, /"rev"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+    v = substr($0, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); rev = v
+  }
+  END { print tag; print rev }
+' "$lock")
+lock_tag=$(printf '%s\n' "$klaw_spec_pin" | sed -n '1p')
+lock_rev=$(printf '%s\n' "$klaw_spec_pin" | sed -n '2p')
+[ -n "$lock_tag" ] || fail 'repos.lock.json is missing the klaw-spec tag pin'
+[ -n "$lock_rev" ] || fail 'repos.lock.json is missing the klaw-spec rev pin'
+
+gov_tag=$(sed -n "s/^readonly GOV_TAG='\([^']*\)'\$/\1/p" "$installer")
+[ -n "$gov_tag" ] || fail 'scripts/install_klaw_gov.sh is missing the GOV_TAG pin'
+[ "$(printf '%s\n' "$gov_tag" | grep -c .)" -eq 1 ] || fail 'scripts/install_klaw_gov.sh declares more than one GOV_TAG pin'
+
+label_tags=$(gov_code "$gov" | sed -n 's/^[[:space:]]*- name: Install klaw-gov from klaw-spec@\([^[:space:]]*\).*$/\1/p')
+[ -n "$label_tags" ] || fail 'governance.yml is missing the klaw-spec@<tag> install step label'
+[ "$(printf '%s\n' "$label_tags" | grep -c .)" -eq 1 ] || fail 'governance.yml has more than one klaw-spec@<tag> install step label'
+label_tag=$(printf '%s\n' "$label_tags" | sed -n '1p')
+
+[ "$lock_tag" = "$gov_tag" ] || fail "pin drift: repos.lock.json klaw-spec tag '$lock_tag' != GOV_TAG '$gov_tag'"
+[ "$label_tag" = "$gov_tag" ] || fail "pin drift: governance.yml install step label 'klaw-spec@$label_tag' != GOV_TAG '$gov_tag'"
+[ "$gov_tag" = 'v0.1.2' ] || fail "pin drift: GOV_TAG '$gov_tag' != reviewed v0.1.2"
+[ "$lock_rev" = 'b82ff1edfcaba23eefd9629c0c438e42a83b6963' ] || fail "pin drift: repos.lock.json klaw-spec rev '$lock_rev' != reviewed v0.1.2 rev b82ff1edfcaba23eefd9629c0c438e42a83b6963"
+
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
 # mktemp first in PATH; a child-only argument stops the child from recursing.
