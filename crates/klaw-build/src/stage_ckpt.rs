@@ -1078,12 +1078,13 @@ pub struct StageCkptRuntime {
     skipped_set: BTreeSet<String>,
     invalidated_state_once: bool,
     new_stages: BTreeMap<String, StageRecord>,
+    record_failed_stages: BTreeSet<String>,
 }
 
 impl StageCkptRuntime {
-    /// 이번 실행에서 기록(실행 완료·검증 스킵 복원 포함)된 단계 레코드가 있는지(BLK-8 단계별 flush 게이트).
-    pub fn has_recorded_stages(&self) -> bool {
-        !self.new_stages.is_empty()
+    /// 이번 실행에서 매니페스트에 반영할 변경(신규/복원 단계 레코드 또는 기록 실패로 인한 단계 제외)이 있는지.
+    pub fn has_manifest_updates(&self) -> bool {
+        !self.new_stages.is_empty() || !self.record_failed_stages.is_empty()
     }
 }
 
@@ -1101,6 +1102,7 @@ impl Default for StageCkptRuntime {
             skipped_set: BTreeSet::new(),
             invalidated_state_once: false,
             new_stages: BTreeMap::new(),
+            record_failed_stages: BTreeSet::new(),
         }
     }
 }
@@ -1427,6 +1429,14 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         eprintln!("[주의] stage_ckpt 슬라이스 레코드 부재 ({sk}) — 빠른 스킵을 건너뜁니다");
         return false;
     };
+    // 빈 슬라이스 해시는 별도 분기가 필요 없다: 현재 해시가 비면 첫 조건이, 비어 있지 않으면
+    // 빈 맵과의 불일치가 거부한다 (Mut-C 생존 분기 제거, 레거시 빈 해시 거부는 테스트로 고정).
+    if b.ckpt.cur_input_sha.is_empty() || sl.input_files_sha256 != b.ckpt.cur_input_sha {
+        eprintln!(
+            "[주의] 빠른 스킵 무결성 검증 실패 (stage_ckpt 입력 파일 해시 부재 또는 불일치) — 단계별 체크포인트 게이트로 전환합니다"
+        );
+        return false;
+    }
     let blobs_dir = cd.join("stage_ckpt").join("blobs").join(&sk);
     for req_stage in required_active_stages() {
         let Some(rec) = sl.stages.get(req_stage) else {
@@ -1627,6 +1637,7 @@ pub fn try_skip_stage(b: &mut Build, stage: &str) -> R<bool> {
     println!("[ckpt] {stage} 단계 0초 스킵 (서명·산출물 해시 일치)");
     b.ckpt.skipped_stages.push(stage.to_string());
     b.ckpt.skipped_set.insert(stage.to_string());
+    b.ckpt.record_failed_stages.remove(stage);
     b.ckpt.new_stages.insert(stage.to_string(), rec);
     Ok(true)
 }
@@ -2644,10 +2655,57 @@ fn record_stage_after_exec_inner(
     Ok(Some(rec))
 }
 
-/// 단계가 성공적으로 실행된 직후 산출물 해시와 중간 블롭을 기록한다 (`#1017` B2 / N5).
+/// `KLAW_STRICT_STAGE_CKPT` 값 해석 (#1159, #1170 validNB-1).
+/// 표준 참·거짓 토큰(#903)은 그대로 따르고, 비어 있지 않은 해석 불가 값은 경고 후
+/// 엄격(true)으로 간주한다(fail-closed) — 운영자가 엄격 모드를 의도했을 수 있는데
+/// 비엄격(false)으로 내려가 체크포인트 기록 실패를 경고만 남기고 넘기지 않게 한다.
+/// 미설정·빈 값은 기본 비엄격(false).
+pub(crate) fn parse_strict_stage_ckpt(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(t) => match crate::parse_bool_token(t) {
+            Some(v) => v,
+            None => {
+                eprintln!(
+                    "klaw-build: KLAW_STRICT_STAGE_CKPT={t:?} 를 참·거짓으로 해석할 수 없어 엄격 모드(true)로 간주합니다"
+                );
+                true
+            }
+        },
+    }
+}
+
+pub(crate) fn strict_stage_ckpt_enabled() -> bool {
+    match std::env::var("KLAW_STRICT_STAGE_CKPT") {
+        Ok(raw) => parse_strict_stage_ckpt(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => parse_strict_stage_ckpt(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!(
+                "klaw-build: KLAW_STRICT_STAGE_CKPT 값이 UTF-8 이 아니어서 엄격 모드(true)로 간주합니다"
+            );
+            true
+        }
+    }
+}
+
+/// 단계가 성공적으로 실행된 직후 산출물 해시와 중간 블롭을 기록한다 (`#1017` B2 / N5, `#1159`).
 /// 기본적으로 체크포인트 기록 실패는 경고 후 해당 단계 레코드를 생략(스킵 비활성화)하여 본 빌드를 중단시키지 않으며,
 /// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류로 실패시킨다.
 pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[Value]) -> R<()> {
+    record_stage_after_exec_with_strict(
+        b,
+        stage,
+        stage_added_mods,
+        strict_stage_ckpt_enabled(),
+    )
+}
+
+pub(crate) fn record_stage_after_exec_with_strict(
+    b: &mut Build,
+    stage: &str,
+    stage_added_mods: &[Value],
+    strict: bool,
+) -> R<()> {
     if !b.ckpt.enabled {
         return Ok(());
     }
@@ -2664,13 +2722,15 @@ pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[V
                     leftovers.join(", ")
                 );
             }
+            b.ckpt.record_failed_stages.remove(stage);
             b.ckpt.new_stages.insert(stage.to_string(), rec);
             Ok(())
         }
         Ok(None) => Ok(()),
         Err(err) => {
             b.ckpt.new_stages.remove(stage);
-            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
+            b.ckpt.record_failed_stages.insert(stage.to_string());
+            if strict {
                 Err(err)
             } else {
                 eprintln!(
@@ -2748,7 +2808,39 @@ pub fn flush_manifest(b: &mut Build) -> R<()> {
         input_files_meta: input_meta,
         stages: b.ckpt.new_stages.clone(),
     };
-    flush_slice_to_manifest_locked(cd, &b.ckpt.slice_key, slice_ckpt)
+    flush_slice_to_manifest_locked_with_exclusions(
+        cd,
+        &b.ckpt.slice_key,
+        slice_ckpt,
+        &b.ckpt.record_failed_stages,
+    )
+}
+
+/// `record_stage_after_exec` 와 동일한 실패 정책으로 `stage_ckpt/manifest.json` 을 기록한다 (`#1159`).
+/// 기본 모드(`KLAW_STRICT_STAGE_CKPT=0`/미설정)에서는 매니페스트 잠금·쓰기 실패 시 경고를 남기고
+/// 본 빌드를 계속 진행하며(미기록 단계는 다음 실행 스킵 비활성화),
+/// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류(`[ckpt:manifest] ...`)로 빌드를 실패시킨다.
+pub fn flush_manifest_with_policy(b: &mut Build, context: &str) -> R<()> {
+    flush_manifest_with_strict(b, context, strict_stage_ckpt_enabled())
+}
+
+pub(crate) fn flush_manifest_with_strict(b: &mut Build, context: &str, strict: bool) -> R<()> {
+    match flush_manifest(b) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if strict {
+                Err(format!("[ckpt:manifest] {err}"))
+            } else {
+                // 공유 `--cache-dir` 의 다른 슬라이스 빌드가 기록한 `manifest.json` 을 잠금 없이 지우지 않는다.
+                // 이전 매니페스트 레코드가 남아 있어도 다음 실행에서 `cur_input_sha`·`want_sig`·산출물/블롭 SHA-256
+                // 전수 대조가 불일치 레코드를 거부하므로 과소무효화 없이 해당 슬라이스의 신규 스킵 영속화만 생략된다.
+                eprintln!(
+                    "[주의] {context} stage_ckpt/manifest.json 기록 생략 ({err}) — 빌드는 계속하며 다음 실행 스킵 영속화를 생략합니다"
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 슬라이스 키 형식(64-hex SHA-256)인지. GC 가 지울 디렉터리 이름을 이 형식으로 제한해
@@ -2824,10 +2916,25 @@ fn gc_orphan_blob_dirs(
     removed
 }
 
+#[cfg(test)]
 fn flush_slice_to_manifest_locked(
     cache_dir: &Path,
     slice_key: &str,
     slice_ckpt: SliceCkpt,
+) -> R<()> {
+    flush_slice_to_manifest_locked_with_exclusions(
+        cache_dir,
+        slice_key,
+        slice_ckpt,
+        &BTreeSet::new(),
+    )
+}
+
+fn flush_slice_to_manifest_locked_with_exclusions(
+    cache_dir: &Path,
+    slice_key: &str,
+    slice_ckpt: SliceCkpt,
+    failed_stages: &BTreeSet<String>,
 ) -> R<()> {
     let ckpt_root = cache_dir.join("stage_ckpt");
     fs::create_dir_all(&ckpt_root).map_err(e("mkdir stage_ckpt"))?;
@@ -2839,15 +2946,31 @@ fn flush_slice_to_manifest_locked(
     });
     manifest.schema = CKPT_SCHEMA;
     let mut slice_ckpt = slice_ckpt;
-    // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합한다.
-    // 낡은 레코드가 남아도 try_skip_stage 가 서명·부모·산출물 해시를 전수 검증한다.
+    // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합하되,
+    // 병합은 양쪽 입력 해시가 비어 있지 않고 일치할 때만 허용한다. 입력이 바뀌었거나
+    // 어느 한쪽 해시가 비어 있으면 이전 단계 레코드는 낡은 입력의 산출물을 가리킬 수
+    // 있으므로 병합하지 않고 과잉무효화한다 (BLK-1, #1170). 이번 실행에서 기록에 실패한
+    // 단계(`failed_stages`)도 이전 레코드를 되살리지 않고 제거해 다음 실행 스킵을
+    // 확실히 비활성화한다 (#1159). 빈 해시 flush 가 이전 해시를 상속하던 폴백(Mut-D)은
+    // 낡은 해시 아래 단계 레코드를 되살리는 경로라 제거했다.
     if let Some(prev) = manifest.slices.get(slice_key) {
-        for (stage, rec) in &prev.stages {
-            slice_ckpt.stages.entry(stage.clone()).or_insert_with(|| rec.clone());
-        }
-        if slice_ckpt.input_files_sha256.is_empty() {
-            slice_ckpt.input_files_sha256 = prev.input_files_sha256.clone();
-            slice_ckpt.input_files_meta = prev.input_files_meta.clone();
+        let same_inputs = !slice_ckpt.input_files_sha256.is_empty()
+            && slice_ckpt.input_files_sha256 == prev.input_files_sha256;
+        if same_inputs {
+            for (stage, rec) in &prev.stages {
+                if failed_stages.contains(stage) {
+                    continue;
+                }
+                slice_ckpt
+                    .stages
+                    .entry(stage.clone())
+                    .or_insert_with(|| rec.clone());
+            }
+            // 해시가 같음이 확인된 경우에만, 이번 flush 에 메타가 없을 때 이전 메타를
+            // 이어받아 다음 실행의 mtime 가드 재해싱을 피한다.
+            if slice_ckpt.input_files_meta.is_empty() {
+                slice_ckpt.input_files_meta = prev.input_files_meta.clone();
+            }
         }
     }
     slice_ckpt.last_flush_unix_ms = SystemTime::now()
@@ -2876,11 +2999,17 @@ fn flush_slice_to_manifest_locked(
 
     let body = serde_json::to_vec_pretty(&manifest).map_err(e("serialize stage_ckpt manifest"))?;
     let tmp = unique_tmp_path(&mp);
-    {
+    let tmp_write = (|| -> R<()> {
         let mut f = create_new_file(&tmp)?;
         f.write_all(&body)
             .map_err(e("write stage_ckpt manifest tmp"))?;
         f.sync_all().map_err(e("sync stage_ckpt manifest tmp"))?;
+        Ok(())
+    })();
+    if let Err(err) = tmp_write {
+        // write_all/sync_all 부분 실패(예: ENOSPC)로 남은 부분 tmp 파일도 정리한다 (#1170).
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     fs::rename(&tmp, &mp).map_err(|x| {
         let _ = fs::remove_file(&tmp);
@@ -4303,5 +4432,779 @@ mod tests {
         assert_eq!(n_chk, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1159_ckpt_write_failure_policy_unifies_stage_and_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1159_policy_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+
+        let laws_file = dir.join("laws_tmp.jsonl");
+        fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
+
+        // 1) 기준선 양성: 정상 기록 및 매니페스트 flush 후 다음 실행에서 parse 0초 스킵 적중.
+        let mut b1 = mk_build();
+        b1.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b1, "parse", &[], false)
+            .expect("baseline stage ckpt record must succeed");
+        assert!(b1.ckpt.has_manifest_updates());
+        flush_manifest_with_strict(&mut b1, "parse", false)
+            .expect("baseline manifest flush must succeed");
+
+        let mut b_warm = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_warm, "parse").unwrap(),
+            true,
+            "cleanly recorded parse stage must skip on warm rerun"
+        );
+
+        // 2) 단계 블롭 경로 쓰기 실패 주입(결정론적: blobs_dir 자리를 일반 파일로 치환 -> 어떤 uid/OS 에서도
+        //    record_stage_after_exec_inner 의 `fs::create_dir_all(&blobs_dir)` 가 실패한다):
+        //    - 기존 매니페스트의 parse 레코드는 prev.stages 에 남아 있으므로, 기록 실패한 단계를 매니페스트 병합 시
+        //      제거하지 않으면(M3) 낡은 레코드가 되살아난다.
+        //    - 기본 모드(strict=false): 경고 후 Ok(()) 로 본 빌드 계속 진행 + 기존 매니페스트의 parse 레코드 제거로 다음 실행 스킵 비활성화.
+        //    - 엄격 모드(strict=true): 즉시 Err 반환.
+        let blobs_dir = b1.ckpt.blobs_dir.clone().unwrap();
+        let _ = fs::remove_dir_all(&blobs_dir);
+        fs::write(&blobs_dir, b"not a directory\n").unwrap();
+        assert!(
+            fs::create_dir_all(&blobs_dir).is_err(),
+            "regular file at blobs_dir must deterministically fail create_dir_all on any uid/OS"
+        );
+
+        let mut b_blob_strict = mk_build();
+        b_blob_strict.laws_path = Some(laws_file.clone());
+        assert!(
+            record_stage_after_exec_with_strict(&mut b_blob_strict, "parse", &[], true).is_err(),
+            "strict mode must fail immediately on stage ckpt blob write error"
+        );
+
+        let mut b_blob_warn = mk_build();
+        b_blob_warn.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b_blob_warn, "parse", &[], false)
+            .expect("default non-strict mode must warn and continue when stage ckpt blob write fails");
+        assert!(
+            b_blob_warn.ckpt.has_manifest_updates(),
+            "failed stage record must mark manifest exclusion update"
+        );
+        flush_manifest_with_strict(&mut b_blob_warn, "parse", false)
+            .expect("manifest flush removing failed stage record must succeed");
+
+        let persisted_after_blob_fail = load_manifest_warn(&cache_dir).expect("manifest exists");
+        assert!(
+            !persisted_after_blob_fail
+                .slices
+                .get(&b1.ckpt.slice_key)
+                .unwrap()
+                .stages
+                .contains_key("parse"),
+            "failed stage record must be evicted from persisted manifest instead of resurrected from prev.stages"
+        );
+        let mut b_after_blob_fail = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_after_blob_fail, "parse").unwrap(),
+            false,
+            "stage whose ckpt record failed must be excluded from warm skip even when old blobs remain on disk"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_after_blob_fail),
+            "fast_unchanged guard must also reject slice missing failed stage record"
+        );
+
+        // 주입 제거: blobs_dir 를 다시 디렉터리로 되돌려 3) 의 정상 단계 기록이 가능하게 한다.
+        fs::remove_file(&blobs_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+
+        // 3) 매니페스트 flush 쓰기 실패 주입(manifest.json 경로를 비어 있지 않은 디렉터리로 치환 -> rename EISDIR):
+        //    - 단계 기록(record_stage_after_exec)은 성공한 상태에서 단계 직후 flush_manifest_after_stage 가 호출되더라도
+        //      기본 모드(strict=false)는 빌드를 중단시키지 않고 Ok(()) 를 반환하며 다음 실행 스킵만 비활성화.
+        //    - 엄격 모드(strict=true)는 즉시 Err("[ckpt:manifest] ...") 반환.
+        let mp = manifest_path(&cache_dir);
+        let _ = fs::remove_file(&mp);
+        fs::create_dir_all(mp.join("blocker")).unwrap();
+
+        let mut b_mf_strict = mk_build();
+        b_mf_strict.laws_path = Some(laws_file.clone());
+        record_stage_after_exec_with_strict(&mut b_mf_strict, "parse", &[], true).unwrap();
+        let strict_err = flush_manifest_with_strict(&mut b_mf_strict, "parse", true)
+            .expect_err("strict mode must fail when manifest.json flush fails");
+        assert!(strict_err.starts_with("[ckpt:manifest]"), "{strict_err}");
+
+        let mut b_mf_warn = mk_build();
+        b_mf_warn.laws_path = Some(laws_file);
+        record_stage_after_exec_with_strict(&mut b_mf_warn, "parse", &[], false).unwrap();
+        crate::flush_manifest_after_stage(&mut b_mf_warn, "parse")
+            .expect("default flush_manifest_after_stage must warn and keep build running on manifest write failure");
+
+        let mut b_after_mf_fail = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_after_mf_fail, "parse").unwrap(),
+            false,
+            "unflushed manifest must keep warm skip disabled on next run"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_after_mf_fail),
+            "unflushed manifest must keep fast_unchanged disabled on next run"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1159_fast_unchanged_guard_rejects_stale_input_sha() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1159_guard_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let raw_xml = raw_dir.join("001.xml");
+        fs::write(
+            &raw_xml,
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+
+        let b_base = mk_build();
+        assert!(
+            !b_base.ckpt.cur_input_sha.is_empty(),
+            "baseline input file sha must be computed"
+        );
+        let slice_key = b_base.ckpt.slice_key.clone();
+
+        // 가드를 통과할 수 있는 합성 슬라이스: required_active_stages() 10개 레코드가 현재 빌드의
+        // 단계 서명과 일치하고, 산출물 검증은 존재하지 않는 absent_outputs 로 비공허(vacuous 아님)를 만족한다.
+        let mut stages = BTreeMap::new();
+        for st in required_active_stages() {
+            stages.insert(
+                st.to_string(),
+                StageRecord {
+                    sig: b_base.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                    blobs: BTreeMap::new(),
+                    outputs: BTreeMap::new(),
+                    store_outputs: BTreeMap::new(),
+                    store_file_count: None,
+                    absent_outputs: vec![format!("__absent_probe_{st}__.out")],
+                    dir_counts: BTreeMap::new(),
+                    meta: Value::Null,
+                },
+            );
+        }
+        let write_slice = |input_sha: BTreeMap<String, String>| {
+            let mut m = CkptManifest {
+                schema: CKPT_SCHEMA,
+                slices: BTreeMap::new(),
+            };
+            m.slices.insert(
+                slice_key.clone(),
+                SliceCkpt {
+                    last_flush_unix_ms: 0,
+                    input_files_sha256: input_sha,
+                    input_files_meta: BTreeMap::new(),
+                    stages: stages.clone(),
+                },
+            );
+            let mp = manifest_path(&cache_dir);
+            fs::create_dir_all(mp.parent().unwrap()).unwrap();
+            fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+
+        // 1) 양성 대조: 슬라이스의 input_files_sha256 이 현재 입력과 같으면 가드가 통과한다.
+        write_slice(b_base.ckpt.cur_input_sha.clone());
+        let b_pos = mk_build();
+        assert!(
+            verify_fast_unchanged_guard(&b_pos),
+            "matching input sha slice must pass fast_unchanged guard (positive control)"
+        );
+
+        // 2) 음성 대조(BLK-1 / 변이 M6): 원문 내용이 바뀌어 현재 입력 해시가 슬라이스와 달라지면
+        //    단계 서명·산출물 검증은 모두 통과하더라도 가드는 반드시 false 를 반환해야 한다.
+        fs::write(
+            &raw_xml,
+            "<법령><기본정보><법령ID>001</법령ID><조문내용>개정</조문내용></기본정보></법령>\n",
+        )
+        .unwrap();
+        let b_neg = mk_build();
+        assert_ne!(
+            b_neg.ckpt.cur_input_sha, b_base.ckpt.cur_input_sha,
+            "changed raw input must change cur_input_sha"
+        );
+        assert!(
+            !verify_fast_unchanged_guard(&b_neg),
+            "stale slice input_files_sha256 must be rejected by fast_unchanged guard after input change"
+        );
+        let mut b_neg_skip = mk_build();
+        assert_eq!(
+            try_skip_stage(&mut b_neg_skip, "parse").unwrap(),
+            false,
+            "stale slice must not 0s-skip parse after input content change"
+        );
+
+        // 3) 레거시 슬라이스(input_files_sha256 이 빈 맵)도 보수적으로 거부한다.
+        write_slice(BTreeMap::new());
+        let b_legacy = mk_build();
+        assert!(
+            !verify_fast_unchanged_guard(&b_legacy),
+            "legacy slice without input_files_sha256 must be rejected conservatively"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1170_empty_cur_input_sha_and_readable_old_manifest_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_empty_sha_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        for f in [
+            "summary.json", "faults.jsonl", "brackets.jsonl", "equiv.jsonl",
+            "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl",
+            "deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl",
+        ] {
+            let init = if f == "summary.json" { r#"{"laws":0}"# } else { "" };
+            fs::write(out_dir.join(f), init).unwrap();
+        }
+        assert!(crate::outputs_ready(&out_dir, true, true, false));
+
+        let raw_xml = raw_dir.join("001.xml");
+        let v1_bytes = "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n";
+        let v2_bytes = "<법령><기본정보><법령ID>001</법령ID><조문내용>개정</조문내용></기본정보></법령>\n";
+        fs::write(&raw_xml, v1_bytes).unwrap();
+
+        let mk_raw_build = || -> Build {
+            let args = crate::parse_args(&[
+                "all".into(), "--raw".into(), raw_dir.to_string_lossy().into(),
+                "--out".into(), out_dir.to_string_lossy().into(),
+                "--cache-dir".into(), cache_dir.to_string_lossy().into(),
+                "--date".into(), "20261223".into(), "--incremental".into(),
+                "--no-lean".into(), "--no-sem".into(), "--jobs".into(), "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            Build::new(args, env).unwrap()
+        };
+
+        let mut b_v1 = mk_raw_build();
+        init_runtime(&mut b_v1);
+        let v1_sha = b_v1.ckpt.cur_input_sha.clone();
+        assert!(!v1_sha.is_empty());
+        let slice_key = b_v1.ckpt.slice_key.clone();
+
+        for st in required_active_stages() {
+            b_v1.ckpt.new_stages.insert(
+                st.to_string(),
+                StageRecord {
+                    sig: b_v1.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                    blobs: BTreeMap::new(),
+                    outputs: BTreeMap::new(),
+                    store_outputs: BTreeMap::new(),
+                    store_file_count: None,
+                    absent_outputs: vec![format!("__absent_probe_{st}__.out")],
+                    dir_counts: BTreeMap::new(),
+                    meta: Value::Null,
+                },
+            );
+        }
+        flush_manifest(&mut b_v1).expect("V1 manifest flush must succeed");
+
+        let write_state_json = |b_ref: &Build, sha_map: &BTreeMap<String, String>| {
+            let st_val = serde_json::json!({
+                "sha256": { "001": "law_sha" },
+                "files_sha256": sha_map,
+                "args_sig": b_ref.args_sig,
+                "edges": []
+            });
+            fs::write(b_ref.state_path(), serde_json::to_vec(&st_val).unwrap()).unwrap();
+        };
+
+        // 1) 양성 대조: 정상 cur_input_sha + 일치하는 매니페스트·state.json 에서는 실제 stage_fast_unchanged 가 true 반환.
+        write_state_json(&b_v1, &v1_sha);
+        let mut b_pos = mk_raw_build();
+        init_runtime(&mut b_pos);
+        crate::stage_prepare(&mut b_pos).unwrap();
+        assert!(b_pos.outputs_ok && verify_fast_unchanged_guard(&b_pos));
+        assert!(crate::stage_fast_unchanged(&mut b_pos).unwrap());
+
+        // 2) 읽기 가능한 구 매니페스트 케이스: .manifest.lock 잠금 실패 시 기존 V1 manifest.json 은 읽기 가능하게 남고,
+        //    비엄격 모드는 계속 진행해 state.json 만 V2 해시로 갱신될 수 있다.
+        fs::write(&raw_xml, v2_bytes).unwrap();
+        let lock_p = cache_dir.join("stage_ckpt").join(".manifest.lock");
+        let _ = fs::remove_file(&lock_p);
+        fs::create_dir_all(lock_p.join("blocker")).unwrap();
+
+        let mut b_v2_flush = mk_raw_build();
+        init_runtime(&mut b_v2_flush);
+        let v2_sha = b_v2_flush.ckpt.cur_input_sha.clone();
+        assert!(!v2_sha.is_empty() && v2_sha != v1_sha);
+        b_v2_flush.ckpt.new_stages = b_v1.ckpt.new_stages.clone();
+
+        let strict_err = flush_manifest_with_strict(&mut b_v2_flush, "final", true).unwrap_err();
+        assert!(strict_err.starts_with("[ckpt:manifest]"), "{strict_err}");
+        crate::flush_manifest_after_stage(&mut b_v2_flush, "final").unwrap();
+
+        let readable_old_mf = load_manifest_warn(&cache_dir)
+            .expect("old V1 manifest.json must remain intact and readable");
+        assert_eq!(readable_old_mf.slices[&slice_key].input_files_sha256, v1_sha);
+        write_state_json(&b_v2_flush, &v2_sha);
+
+        let mut b_v2_norm = mk_raw_build();
+        init_runtime(&mut b_v2_norm);
+        crate::stage_prepare(&mut b_v2_norm).unwrap();
+        assert!(!verify_fast_unchanged_guard(&b_v2_norm));
+        assert!(!crate::stage_fast_unchanged(&mut b_v2_norm).unwrap());
+        assert!(!try_skip_stage(&mut b_v2_norm, "parse").unwrap());
+
+        // 3) BLK-1 회귀: init_runtime 시점에 일시적 원문 부재로 cur_input_sha 가 비어 있고,
+        //    stage_fast_unchanged 직전 V2 원문이 복구되어 state.json(V2)과 일치하더라도 fail-closed(false) 여야 한다.
+        let mut b_transient = mk_raw_build();
+        fs::remove_file(&raw_xml).unwrap();
+        init_runtime(&mut b_transient);
+        assert!(b_transient.ckpt.cur_input_sha.is_empty());
+        fs::write(&raw_xml, v2_bytes).unwrap();
+        crate::stage_prepare(&mut b_transient).unwrap();
+        assert!(b_transient.outputs_ok);
+        assert!(!verify_fast_unchanged_guard(&b_transient));
+        assert!(!crate::stage_fast_unchanged(&mut b_transient).unwrap());
+        assert!(!try_skip_stage(&mut b_transient, "parse").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1170_flush_merges_prev_stages_only_on_matching_input_sha() {
+        // BLK-1 (#1170): 입력 해시가 바뀐 부분 flush 가 이전 입력의 단계 레코드를 새 해시
+        // 아래 병합하면 다음 실행이 낡은 블롭을 스킵할 수 있다(과소무효화). 양쪽 해시가
+        // 비어 있지 않고 일치할 때만 병합하고, 불일치·빈값은 과잉무효화해야 한다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_merge_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sk = "slice_merge_probe";
+
+        let sha = |v: &str| -> BTreeMap<String, String> {
+            BTreeMap::from([("001.xml".to_string(), v.to_string())])
+        };
+        let meta = |size: u64| -> BTreeMap<String, FileMetaGuardSerial> {
+            BTreeMap::from([(
+                "001.xml".to_string(),
+                FileMetaGuardSerial {
+                    size,
+                    mtime_ns: 7,
+                    ctime_ns: 0,
+                    ino: 0,
+                    dev: 0,
+                },
+            )])
+        };
+        let rec = |sig: &str| StageRecord {
+            sig: sig.to_string(),
+            ..Default::default()
+        };
+        let slice = |input: BTreeMap<String, String>,
+                     input_meta: BTreeMap<String, FileMetaGuardSerial>,
+                     stages: &[(&str, &str)]|
+         -> SliceCkpt {
+            SliceCkpt {
+                last_flush_unix_ms: 0,
+                input_files_sha256: input,
+                input_files_meta: input_meta,
+                stages: stages
+                    .iter()
+                    .map(|(st, sig)| (st.to_string(), rec(sig)))
+                    .collect(),
+            }
+        };
+        let seed_prev = |prev: SliceCkpt| {
+            let mp = manifest_path(&dir);
+            fs::create_dir_all(mp.parent().unwrap()).unwrap();
+            let m = CkptManifest {
+                schema: CKPT_SCHEMA,
+                slices: BTreeMap::from([(sk.to_string(), prev)]),
+            };
+            fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+        let persisted = || load_manifest_warn(&dir).unwrap().slices.remove(sk).unwrap();
+
+        // 1) 양성 대조: 같은 입력 해시의 부분 flush 는 이전 후단 레코드를 병합하고,
+        //    이번 flush 에 메타가 없으면 이전 메타를 이어받는다. 기록 실패 단계는 제외한다.
+        seed_prev(slice(
+            sha("V1SHA"),
+            meta(11),
+            &[("parse", "V1SIG"), ("check", "V1CHK")],
+        ));
+        let failed = BTreeSet::from(["check".to_string()]);
+        flush_slice_to_manifest_locked_with_exclusions(
+            &dir,
+            sk,
+            slice(sha("V1SHA"), BTreeMap::new(), &[("resolve", "V1RES")]),
+            &failed,
+        )
+        .unwrap();
+        let p = persisted();
+        assert_eq!(
+            p.stages["parse"].sig, "V1SIG",
+            "same-input prev stage must merge"
+        );
+        assert_eq!(p.stages["resolve"].sig, "V1RES");
+        assert!(
+            !p.stages.contains_key("check"),
+            "failed stage must stay evicted even on same-input merge"
+        );
+        assert_eq!(
+            p.input_files_meta["001.xml"].size, 11,
+            "same-input flush without meta must inherit prev meta"
+        );
+
+        // 2) 음성 대조(BLK-1 실측 프로브 재현): V1 parse 뒤 V2 해시로 resolve 만 flush 하면
+        //    V1 parse 레코드가 V2 해시 아래 남으면 안 된다.
+        seed_prev(slice(sha("V1SHA"), meta(11), &[("parse", "V1SIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(sha("V2SHA"), BTreeMap::new(), &[("resolve", "V2RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert_eq!(p.input_files_sha256, sha("V2SHA"));
+        assert!(
+            !p.stages.contains_key("parse"),
+            "stale V1 stage record must not survive under V2 input hash"
+        );
+        assert_eq!(p.stages.len(), 1);
+        assert!(
+            p.input_files_meta.is_empty(),
+            "meta from a different input must not be inherited"
+        );
+
+        // 3) 음성 대조: 빈 해시 flush 는 이전 해시·단계·메타를 상속하지 않는다(Mut-D 폴백 제거).
+        seed_prev(slice(sha("V1SHA"), meta(11), &[("parse", "V1SIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(BTreeMap::new(), BTreeMap::new(), &[("resolve", "RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert!(
+            p.input_files_sha256.is_empty(),
+            "empty-hash flush must not inherit prev input hash"
+        );
+        assert!(!p.stages.contains_key("parse"));
+        assert!(p.input_files_meta.is_empty());
+
+        // 4) 음성 대조: 이전 해시가 빈 레거시 슬라이스의 단계도 병합하지 않는다.
+        seed_prev(slice(BTreeMap::new(), meta(11), &[("parse", "OLDSIG")]));
+        flush_slice_to_manifest_locked(
+            &dir,
+            sk,
+            slice(sha("V1SHA"), BTreeMap::new(), &[("resolve", "V1RES")]),
+        )
+        .unwrap();
+        let p = persisted();
+        assert!(
+            !p.stages.contains_key("parse"),
+            "legacy prev slice without input hash must not merge stages"
+        );
+        assert!(p.input_files_meta.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 해석 (#1170 validNB-1, INV-10 양성·음성 대조):
+    /// 표준 참·거짓 토큰(#903)은 그대로 따르고, 해석할 수 없는 비어 있지 않은 값은
+    /// 경고 후 엄격(true)으로 간주한다(fail-closed). 미설정·빈 값은 기본 비엄격(false).
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_invalid_value_fails_closed() {
+        // 양성 대조: 켜는 표준 토큰(대소문자·앞뒤 공백 무시)은 엄격 모드.
+        for on in ["1", "true", "TRUE", "yes", "on", " y ", "\tt\n"] {
+            assert!(
+                parse_strict_stage_ckpt(Some(on)),
+                "strict token {on:?} must enable strict mode"
+            );
+        }
+        // 양성 대조: 끄는 표준 토큰은 비엄격.
+        for off in ["0", "false", "FALSE", "no", "off", "disabled", "disable", " N "] {
+            assert!(
+                !parse_strict_stage_ckpt(Some(off)),
+                "off token {off:?} must keep non-strict mode"
+            );
+        }
+        // 기본값: 미설정·빈 값·공백만 있는 값은 비엄격(기본 모드 그대로).
+        assert!(!parse_strict_stage_ckpt(None));
+        assert!(!parse_strict_stage_ckpt(Some("")));
+        assert!(!parse_strict_stage_ckpt(Some("   ")));
+        // 음성 대조(회귀 고정): 해석 불가 값은 이전 env_flag 기본값(false)으로 내려갔지만
+        // 이제는 fail-closed로 엄격 모드다. #903 공통 토큰 해석 자체는 바꾸지 않았다.
+        for bad in ["2", "01", "strict", "flase", "엄격"] {
+            assert!(
+                parse_strict_stage_ckpt(Some(bad)),
+                "unparseable KLAW_STRICT_STAGE_CKPT={bad:?} must fail closed to strict mode"
+            );
+            assert_eq!(
+                crate::parse_bool_token(bad),
+                None,
+                "token {bad:?} must stay unparseable for the #903 env_flag convention"
+            );
+        }
+        assert_eq!(crate::parse_bool_token("1"), Some(true));
+        assert_eq!(crate::parse_bool_token("off"), Some(false));
+    }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 해석 불가 값이 공개 호출부 두 곳(`record_stage_after_exec`,
+    /// `flush_manifest_with_policy`) 모두에 엄격 모드로 전파되는지 자식 프로세스로 고정한다
+    /// (#1170 validNB-1, INV-10 양성·음성 대조 — 블롭 기록 실패·매니페스트 flush 실패 각 1회).
+    /// 환경변수는 프로세스 전역이라 다른 테스트와 경합하지 않게 `--exact` 단일 테스트
+    /// 자식 프로세스에서 `KLAW_STRICT_STAGE_CKPT=2` 를 넣고 실행한다.
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_invalid_token_fails_closed_end_to_end() {
+        let me = "stage_ckpt::tests::inv10_issue1170_strict_stage_ckpt_invalid_token_fails_closed_end_to_end";
+        if std::env::var("KLAW_TEST_1170_CHILD").ok().as_deref() != Some("1") {
+            let exe = std::env::current_exe().expect("current_exe for strict-env child test");
+            let out = std::process::Command::new(&exe)
+                .arg(me)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("KLAW_STRICT_STAGE_CKPT", "2")
+                .env("KLAW_TEST_1170_CHILD", "1")
+                .output()
+                .expect("spawn child test process with invalid KLAW_STRICT_STAGE_CKPT=2");
+            assert!(
+                out.status.success(),
+                "child strict-env test failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        assert_eq!(
+            std::env::var("KLAW_STRICT_STAGE_CKPT").ok().as_deref(),
+            Some("2"),
+            "parent must pass the invalid token to the child"
+        );
+        assert!(
+            strict_stage_ckpt_enabled(),
+            "invalid KLAW_STRICT_STAGE_CKPT token must enable strict mode"
+        );
+
+        // 두 공개 호출부가 모두 해석 불가 토큰을 엄격(true)으로 전파하는지 대조한다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_strict_env_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mk_case = |tag: &str| -> (std::path::PathBuf, Build, std::path::PathBuf) {
+            let case_dir = dir.join(tag);
+            let raw_dir = case_dir.join("raw");
+            let out_dir = case_dir.join("out");
+            let cache_dir = case_dir.join("cache");
+            fs::create_dir_all(&raw_dir).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(
+                raw_dir.join("001.xml"),
+                "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+            )
+            .unwrap();
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: case_dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let laws_file = case_dir.join("laws_tmp.jsonl");
+            fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
+            let mut b = Build::new(args, env).unwrap();
+            b.laws_path = Some(laws_file);
+            init_runtime(&mut b);
+            (case_dir, b, cache_dir)
+        };
+
+        // 1) 매니페스트 flush 실패 주입: manifest.json 자리를 비어 있지 않은 디렉터리로
+        //    치환하면 rename 이 EISDIR 로 실패한다. record_stage_after_exec 는 성공하고,
+        //    이어지는 flush_manifest_with_policy 가 엄격(true)으로 Err 를 내야 한다.
+        let (_c_flush, mut b_flush, cache_dir_flush) = mk_case("flush");
+        let mp = manifest_path(&cache_dir_flush);
+        fs::create_dir_all(mp.join("blocker")).unwrap();
+        record_stage_after_exec(&mut b_flush, "parse", &[])
+            .expect("stage ckpt record itself must succeed before the manifest blocker");
+        let err = crate::stage_ckpt::flush_manifest_with_policy(&mut b_flush, "parse").expect_err(
+            "invalid KLAW_STRICT_STAGE_CKPT token must act as strict and fail manifest flush",
+        );
+        assert!(err.starts_with("[ckpt:manifest]"), "{err}");
+
+        // 2) 블롭 기록 실패 주입(결정론적): blobs_dir 자리를 일반 파일로 치환하면
+        //    record_stage_after_exec_inner 의 create_dir_all 이 어떤 uid/OS 에서도 실패한다.
+        //    해석 불가 토큰이 엄격(true)으로 전파되어 record_stage_after_exec 자체가 Err 를
+        //    내야 한다(record_stage_after_exec 호출부 env_flag 복귀 뮤턴트 V3 검출, #1170).
+        let (_c_blob, mut b_blob, _cache_dir_blob) = mk_case("blob");
+        let blobs_dir = b_blob.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(blobs_dir.parent().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&blobs_dir);
+        fs::write(&blobs_dir, b"not a directory\n").unwrap();
+        assert!(
+            fs::create_dir_all(&blobs_dir).is_err(),
+            "regular file at blobs_dir must deterministically fail create_dir_all on any uid/OS"
+        );
+        let blob_err = record_stage_after_exec(&mut b_blob, "parse", &[]).expect_err(
+            "invalid KLAW_STRICT_STAGE_CKPT token must make record_stage_after_exec fail on blob write error",
+        );
+        assert!(!blob_err.is_empty(), "strict record error must not be empty");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 값이 UTF-8 이 아니면 `env::var` 가 `NotUnicode` 로
+    /// 실패하지만, 엄격 모드는 fail-closed 로 `true` 여야 한다 (#1170 validNB-1, INV-10).
+    /// 환경변수는 프로세스 전역이라 `--exact` 단일 테스트 자식 프로세스에서
+    /// `KLAW_STRICT_STAGE_CKPT=OsStr::from_bytes(b"\xff")` 를 넣고 실행한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_non_utf8_value_fails_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let me = "stage_ckpt::tests::inv10_issue1170_strict_stage_ckpt_non_utf8_value_fails_closed";
+        if std::env::var("KLAW_TEST_1170_NONUTF8_CHILD").ok().as_deref() != Some("1") {
+            let exe = std::env::current_exe()
+                .expect("current_exe for non-UTF-8 strict-env child test");
+            let out = std::process::Command::new(&exe)
+                .arg(me)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("KLAW_STRICT_STAGE_CKPT", std::ffi::OsStr::from_bytes(b"\xff"))
+                .env("KLAW_TEST_1170_NONUTF8_CHILD", "1")
+                .output()
+                .expect("spawn child test process with non-UTF-8 KLAW_STRICT_STAGE_CKPT");
+            assert!(
+                out.status.success(),
+                "child non-UTF-8 strict-env test failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        match std::env::var("KLAW_STRICT_STAGE_CKPT") {
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                assert_eq!(
+                    raw.as_bytes(),
+                    b"\xff",
+                    "parent must pass the raw non-UTF-8 bytes"
+                );
+            }
+            other => panic!(
+                "child must observe NotUnicode for non-UTF-8 KLAW_STRICT_STAGE_CKPT, got {other:?}"
+            ),
+        }
+        assert!(
+            strict_stage_ckpt_enabled(),
+            "non-UTF-8 KLAW_STRICT_STAGE_CKPT value must fail closed to strict mode"
+        );
     }
 }

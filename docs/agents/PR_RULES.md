@@ -70,6 +70,11 @@
 4. Human Review & Merge (100% 인간 독점 APPROVE 및 병합)
 ```
 
+### 거버넌스 게이트(`pr-check`) 정본 대조 및 게이트 도입 이전 병합본 수용 원칙
+
+- **규범 정본과 기계 게이트 검증 범위**: PR 본문 필수 6개 영문 섹션 헤더(`## 1. Issue & Mission` ~ `## 6. Security / Mention Clean`)와 정준 순서, 각 섹션의 실질 내용(미체크 템플릿 체크박스·HTML 주석·코드펜스 우회 차단), 평문 이슈 연결(`Fixes`/`Closes`/`Refs #<번호>`), 미션 트랙 라벨 허용 5종(`mission:M0-spec`, `mission:M1-statute`, `mission:M2-judgment`, `mission:M3-enacted`, `mission:M4-bill`) 규격은 본 문서 §2가 규범 정본이며, `.github/workflows/governance.yml`이 실행하는 `crates/klaw-tools/src/pr_check.rs`(`klaw-tools pr-check --event`)가 이 중 기계 검증 가능한 계약을 강제합니다. PR 본문의 `Mission Track:` 줄 존재·값과 라벨-본문 대응은 현재 `pr-check`가 검사하지 않으므로 리뷰에서 대조합니다.
+- **게이트 도입 이전 병합본 수용 근거**: `pr-check` 기계 게이트 도입(`#1073`) 이전에 구 템플릿(`## Summary` / `## Changes` / `## Verification` 등)으로 병합된 초기 PR(예: `#1032`, 2026-12-19 병합 — 당시 본문에 `Human Review Brief`·`Spec Impact` 절 미포함)은 이미 병합된 기록의 히스토리를 재작성하지 않는 원칙(`AGENTS.md` §3 절대 금지 사항 3 "히스토리 재작성 금지" — `git push --force`/`git rebase`/`git commit --amend` 금지, 충돌 해결은 `git merge origin/develop`만 허용; `COMMIT_RULES.md` §7 "충돌 해결 규칙")에 따라 소급 수정하지 않고 당시 검증 결과 및 후속 추적 이슈(`#1159` 등)로 수용합니다. `#1073` 이후 개설·갱신되는 모든 PR(`develop`, `main`, `dev/**` 대상)은 예외 없이 §2 6개 섹션과 `pr-check` 게이트를 통과해야 합니다.
+
 ---
 
 ## 4. 릴리스 병합 (`develop` → `main`)

@@ -1476,4 +1476,59 @@ mod tests {
             "quoted substantive content must pass"
         );
     }
+
+    #[test]
+    fn inv10_issue1159_pr_rules_doc_and_pr_check_required_sections_stay_in_sync() {
+        let pr_rules_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/agents/PR_RULES.md");
+        let doc = std::fs::read_to_string(&pr_rules_path)
+            .expect("docs/agents/PR_RULES.md must be readable");
+        let mut in_markdown_fence = false;
+        let mut doc_sections: Vec<String> = Vec::new();
+        for line in doc.lines() {
+            let trimmed = line.trim();
+            if !in_markdown_fence {
+                if trimmed == "```markdown" {
+                    in_markdown_fence = true;
+                }
+                continue;
+            }
+            if trimmed == "```" {
+                break;
+            }
+            if trimmed.starts_with("## ") {
+                doc_sections.push(trimmed.to_string());
+            }
+        }
+        let expected: Vec<String> = REQUIRED_SECTIONS.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            doc_sections, expected,
+            "PR_RULES.md §2 canonical 6-section template must match pr_check::REQUIRED_SECTIONS 1:1"
+        );
+
+        // 음성 대조: 게이트 도입 이전 구 템플릿(Human Review Brief / Spec Impact 누락)은 현재 게이트에서 거부된다.
+        let labels = vec!["mission:M0-spec".to_string()];
+        let legacy_1032_shape = "\
+## Summary
+- Refs #1159
+
+## Changes
+- Stage checkpoint probing & manifest persistence
+
+## Verification
+- cargo test --workspace
+
+## Checklist
+- [x] verified
+";
+        let errs = validate_pr(legacy_1032_shape, &labels);
+        assert!(
+            errs.iter().any(|e| e.contains("## 2. 30s Human Review Brief")),
+            "missing Human Review Brief must be rejected: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("## 3. Spec Impact")),
+            "missing Spec Impact must be rejected: {errs:?}"
+        );
+    }
 }
