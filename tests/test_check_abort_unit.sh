@@ -212,6 +212,64 @@ for f in "$log2" "$st2" "$to2"; do
   fi
 done
 
+# 3b. 음성·양성 격리 대조(M12a/M12b 마스킹 해소): _check_failure_recorded=0 상태에서
+#     abort_pending_checks 단독 비영 반환(abort_rc=1) 시 cleanup_check(scripts/check.sh:261)가
+#     (3b-1) exit 0→1 승격(후손 정리 실패 메시지만 출력)과 (3b-2) 기존 비영 종료 코드(exit 4→4) 보존을 수행해야 한다.
+tmp_log_3b1="$TMP_DIR/sec3b1.log"
+tmp_log_3b2="$TMP_DIR/sec3b2.log"
+printf 'ok\n' > "$tmp_log_3b1"
+printf 'ok\n' > "$tmp_log_3b2"
+set +e
+err_3b1="$(
+  (
+    set -euo pipefail
+    # shellcheck disable=SC1090
+    source "$SNIPPET"
+    abort_pending_checks() { return 1; }
+    _check_failure_recorded=0
+    tmp_log="$tmp_log_3b1"
+    trap cleanup_check EXIT
+    exit 0
+  ) 2>&1
+)"
+rc_3b1=$?
+err_3b2="$(
+  (
+    set -euo pipefail
+    # shellcheck disable=SC1090
+    source "$SNIPPET"
+    abort_pending_checks() { return 1; }
+    _check_failure_recorded=0
+    tmp_log="$tmp_log_3b2"
+    trap cleanup_check EXIT
+    exit 4
+  ) 2>&1
+)"
+rc_3b2=$?
+set -e
+if [ "$rc_3b1" -ne 1 ]; then
+  echo "FAIL: 3b-1 abort_rc!=0 단독 경로에서 st=0→1 승격 실패 (got $rc_3b1, want 1): $err_3b1" >&2
+  exit 1
+fi
+case "$err_3b1" in
+  *"ERROR: 백그라운드 검사 후손 정리 실패"* ) ;;
+  * ) echo "FAIL: 3b-1 후손 정리 실패 오류 메시지 누락: $err_3b1" >&2; exit 1 ;;
+esac
+case "$err_3b1" in
+  *"ERROR: 백그라운드 검사가 중단되어 실패로 기록되었습니다"* )
+    echo "FAIL: 3b-1 _check_failure_recorded=0 인데 실패 기록 메시지가 출력됨: $err_3b1" >&2
+    exit 1
+    ;;
+esac
+if [ -e "$tmp_log_3b1" ] || [ -e "$tmp_log_3b2" ]; then
+  echo "FAIL: 3b tmp_log 미삭제" >&2
+  exit 1
+fi
+if [ "$rc_3b2" -ne 4 ]; then
+  echo "FAIL: 3b-2 abort_rc!=0 단독 경로에서 기존 비영 종료 코드 4 보존 실패 (got $rc_3b2, want 4): $err_3b2" >&2
+  exit 1
+fi
+
 # 4. 양성 대조: 종료 코드 보존(EXIT rc=7, TERM rc=143)과 정리 오류 승격
 # 4a. EXIT 트랩 경로: exit 7 보존 + tmp_log 삭제
 tmp_log7="$TMP_DIR/exit7.log"
@@ -428,6 +486,79 @@ if [ -s "$TMP_DIR/sec5b.err" ]; then
   exit 1
 fi
 rm -f "$log5b" "$st5b"
+
+# 5b-2. 혼합 큐(done={A}, pending={A, B!=A}) 대조(M6 마스킹 방지): B의 실패 기록(rc=1)이 A의 doneskip 누락을 가리지 못하게
+#       A에는 kill·실패 기록이 전혀 없고 B만 회수·기록되는지 검증한다.
+log5b2_a="$TMP_DIR/job5b2_a.log"
+st5b2_a="$TMP_DIR/job5b2_a.status"
+log5b2_b="$TMP_DIR/job5b2_b.log"
+st5b2_b="$TMP_DIR/job5b2_b.status"
+printf 'ok\n' > "$log5b2_a"
+printf '0 1\n' > "$st5b2_a"
+printf 'pending\n' > "$log5b2_b"
+printf '0 0\n' > "$st5b2_b"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  _check_kill_job() { echo "KILL_CALLED:$1:$2" >&2; }
+  _check_wait_group_gone() { return 0; }
+  pending_names=("already_done_a" "live_pending_b")
+  pending_logs=("$log5b2_a" "$log5b2_b")
+  pending_statuses=("$st5b2_a" "$st5b2_b")
+  pending_pids=("999993" "999994")
+  pending_count=2
+  _check_runner_done_pids=" 999993 "
+  ( exit 0 )
+  cleanup_check
+) 2>"$TMP_DIR/sec5b2.err"
+rc5b2=$?
+set -e
+if [ "$rc5b2" -ne 1 ]; then
+  echo "FAIL: 5b-2 혼합 큐에서 미완료 B 작업이 exit 1 로 기록되지 않음 (got $rc5b2): $(cat "$TMP_DIR/sec5b2.err")" >&2
+  exit 1
+fi
+if grep -qE 'KILL_CALLED:999993:|already_done_a' "$TMP_DIR/sec5b2.err"; then
+  echo "FAIL: 5b-2 혼합 큐에서 완료된 A 작업(doneskip)이 중복 kill/실패 기록됨: $(cat "$TMP_DIR/sec5b2.err")" >&2
+  exit 1
+fi
+if ! grep -q 'KILL_CALLED:999994:TERM' "$TMP_DIR/sec5b2.err" || ! grep -q 'ERROR: live_pending_b (aborted, exit 125)' "$TMP_DIR/sec5b2.err"; then
+  echo "FAIL: 5b-2 혼합 큐에서 미완료 B 작업 회수/실패 기록 누락: $(cat "$TMP_DIR/sec5b2.err")" >&2
+  exit 1
+fi
+rm -f "$log5b2_a" "$st5b2_a" "$log5b2_b" "$st5b2_b"
+
+# 5b-3. inflight 경계 doneskip 대조(scripts/check.sh:208 해시 핀 마스킹 방지): _check_runner_inflight_pid 가
+#       이미 _check_runner_done_pids 에 등록된 경우 6a/6c 해시 대조 없이 동작만으로도 kill/실패 오판을 차단해야 한다.
+log5b3="$TMP_DIR/job5b3.log"
+st5b3="$TMP_DIR/job5b3.status"
+printf 'ok\n' > "$log5b3"
+printf '0 1\n' > "$st5b3"
+set +e
+(
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$SNIPPET"
+  _check_kill_job() { echo "UNEXPECTED_INFLIGHT_KILL:$1" >&2; }
+  _check_wait_group_gone() { return 0; }
+  pending_names=()
+  pending_logs=()
+  pending_statuses=()
+  pending_pids=()
+  pending_count=0
+  _check_runner_done_pids=" 999995 "
+  _check_runner_inflight_pid="999995|${log5b3}|${st5b3}|already_done_inflight"
+  ( exit 0 )
+  cleanup_check
+) 2>"$TMP_DIR/sec5b3.err"
+rc5b3=$?
+set -e
+if [ "$rc5b3" -ne 0 ] || [ -s "$TMP_DIR/sec5b3.err" ]; then
+  echo "FAIL: 5b-3 이미 완료된 inflight 작업(_check_runner_done_pids)이 실패로 오판됨 (rc=$rc5b3): $(cat "$TMP_DIR/sec5b3.err")" >&2
+  exit 1
+fi
+rm -f "$log5b3" "$st5b3"
 
 # 5c. _check_runner_inflight_pid 만 설정되고 pending_pids 미커밋인 신호 경계 고아 회수 실측
 log5c="$TMP_DIR/job5c.log"
