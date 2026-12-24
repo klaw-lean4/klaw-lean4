@@ -5041,8 +5041,9 @@ mod tests {
         assert_eq!(crate::parse_bool_token("off"), Some(false));
     }
 
-    /// `KLAW_STRICT_STAGE_CKPT` 해석 불가 값이 실제 공개 진입점까지 엄격 모드로
-    /// 전파되는지 자식 프로세스로 고정한다(#1170 validNB-1, INV-10 양성·음성 대조).
+    /// `KLAW_STRICT_STAGE_CKPT` 해석 불가 값이 공개 호출부 두 곳(`record_stage_after_exec`,
+    /// `flush_manifest_with_policy`) 모두에 엄격 모드로 전파되는지 자식 프로세스로 고정한다
+    /// (#1170 validNB-1, INV-10 양성·음성 대조 — 블롭 기록 실패·매니페스트 flush 실패 각 1회).
     /// 환경변수는 프로세스 전역이라 다른 테스트와 경합하지 않게 `--exact` 단일 테스트
     /// 자식 프로세스에서 `KLAW_STRICT_STAGE_CKPT=2` 를 넣고 실행한다.
     #[test]
@@ -5077,62 +5078,85 @@ mod tests {
             "invalid KLAW_STRICT_STAGE_CKPT token must enable strict mode"
         );
 
-        // 매니페스트 flush 실패를 결정론적으로 주입: manifest.json 자리를 비어 있지 않은
-        // 디렉터리로 치환하면 rename 이 EISDIR 로 실패한다.
+        // 두 공개 호출부가 모두 해석 불가 토큰을 엄격(true)으로 전파하는지 대조한다.
         let dir = std::env::temp_dir().join(format!(
             "klaw_ckpt_1170_strict_env_{}_{}",
             std::process::id(),
             NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        let raw_dir = dir.join("raw");
-        let out_dir = dir.join("out");
-        let cache_dir = dir.join("cache");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&out_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            raw_dir.join("001.xml"),
-            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
-        )
-        .unwrap();
-        let args = crate::parse_args(&[
-            "all".into(),
-            "--raw".into(),
-            raw_dir.to_string_lossy().into(),
-            "--out".into(),
-            out_dir.to_string_lossy().into(),
-            "--cache-dir".into(),
-            cache_dir.to_string_lossy().into(),
-            "--date".into(),
-            "20261223".into(),
-            "--incremental".into(),
-            "--no-lean".into(),
-            "--no-sem".into(),
-            "--jobs".into(),
-            "1".into(),
-        ]);
-        let env = crate::Env {
-            rust_root: dir.clone(),
-            bins: HashMap::new(),
-            probe: serde_json::json!({}),
+        let mk_case = |tag: &str| -> (std::path::PathBuf, Build, std::path::PathBuf) {
+            let case_dir = dir.join(tag);
+            let raw_dir = case_dir.join("raw");
+            let out_dir = case_dir.join("out");
+            let cache_dir = case_dir.join("cache");
+            fs::create_dir_all(&raw_dir).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(
+                raw_dir.join("001.xml"),
+                "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+            )
+            .unwrap();
+            let args = crate::parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = crate::Env {
+                rust_root: case_dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let laws_file = case_dir.join("laws_tmp.jsonl");
+            fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
+            let mut b = Build::new(args, env).unwrap();
+            b.laws_path = Some(laws_file);
+            init_runtime(&mut b);
+            (case_dir, b, cache_dir)
         };
-        let laws_file = dir.join("laws_tmp.jsonl");
-        fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
-        let mp = manifest_path(&cache_dir);
-        fs::create_dir_all(mp.join("blocker")).unwrap();
 
-        // 공개 진입점: record_stage_after_exec 는 성공하고, 이어지는
-        // flush_manifest_with_policy 가 환경변수 토큰을 엄격(true)으로 해석해 Err 를 내야 한다.
-        let mut b = Build::new(args, env).unwrap();
-        b.laws_path = Some(laws_file);
-        init_runtime(&mut b);
-        record_stage_after_exec(&mut b, "parse", &[])
+        // 1) 매니페스트 flush 실패 주입: manifest.json 자리를 비어 있지 않은 디렉터리로
+        //    치환하면 rename 이 EISDIR 로 실패한다. record_stage_after_exec 는 성공하고,
+        //    이어지는 flush_manifest_with_policy 가 엄격(true)으로 Err 를 내야 한다.
+        let (_c_flush, mut b_flush, cache_dir_flush) = mk_case("flush");
+        let mp = manifest_path(&cache_dir_flush);
+        fs::create_dir_all(mp.join("blocker")).unwrap();
+        record_stage_after_exec(&mut b_flush, "parse", &[])
             .expect("stage ckpt record itself must succeed before the manifest blocker");
-        let err = crate::stage_ckpt::flush_manifest_with_policy(&mut b, "parse").expect_err(
+        let err = crate::stage_ckpt::flush_manifest_with_policy(&mut b_flush, "parse").expect_err(
             "invalid KLAW_STRICT_STAGE_CKPT token must act as strict and fail manifest flush",
         );
         assert!(err.starts_with("[ckpt:manifest]"), "{err}");
+
+        // 2) 블롭 기록 실패 주입(결정론적): blobs_dir 자리를 일반 파일로 치환하면
+        //    record_stage_after_exec_inner 의 create_dir_all 이 어떤 uid/OS 에서도 실패한다.
+        //    해석 불가 토큰이 엄격(true)으로 전파되어 record_stage_after_exec 자체가 Err 를
+        //    내야 한다(record_stage_after_exec 호출부 env_flag 복귀 뮤턴트 V3 검출, #1170).
+        let (_c_blob, mut b_blob, _cache_dir_blob) = mk_case("blob");
+        let blobs_dir = b_blob.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(blobs_dir.parent().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&blobs_dir);
+        fs::write(&blobs_dir, b"not a directory\n").unwrap();
+        assert!(
+            fs::create_dir_all(&blobs_dir).is_err(),
+            "regular file at blobs_dir must deterministically fail create_dir_all on any uid/OS"
+        );
+        let blob_err = record_stage_after_exec(&mut b_blob, "parse", &[]).expect_err(
+            "invalid KLAW_STRICT_STAGE_CKPT token must make record_stage_after_exec fail on blob write error",
+        );
+        assert!(!blob_err.is_empty(), "strict record error must not be empty");
 
         let _ = fs::remove_dir_all(&dir);
     }
