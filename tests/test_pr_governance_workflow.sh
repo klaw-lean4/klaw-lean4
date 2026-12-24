@@ -280,21 +280,71 @@ assert_forced_pinned_install 'missing binary'
 # Offline CI cannot resolve a tag to a commit SHA, so the expected rev is a
 # fixed literal. A drift in any pin site fails closed.
 lock="$root/repos.lock.json"
-klaw_spec_pin=$(awk '
-  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inside = 1; next }
-  inside && /^[[:space:]]*\},?[[:space:]]*$/ { inside = 0 }
-  inside && match($0, /"tag"[[:space:]]*:[[:space:]]*"[^"]*"/) {
-    v = substr($0, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); tag = v
-  }
-  inside && match($0, /"rev"[[:space:]]*:[[:space:]]*"[^"]*"/) {
-    v = substr($0, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); rev = v
-  }
-  END { print tag; print rev }
-' "$lock")
-lock_tag=$(printf '%s\n' "$klaw_spec_pin" | sed -n '1p')
-lock_rev=$(printf '%s\n' "$klaw_spec_pin" | sed -n '2p')
-[ -n "$lock_tag" ] || fail 'repos.lock.json is missing the klaw-spec tag pin'
-[ -n "$lock_rev" ] || fail 'repos.lock.json is missing the klaw-spec rev pin'
+# Parse the klaw-spec pin and fail closed unless the klaw-spec block and both
+# the tag and rev keys each occur exactly once. A last-wins read would accept
+# duplicate tag/rev keys or a duplicate klaw-spec block whenever the unpinned
+# value comes first and the pinned value last (validNB-1).
+check_lock_pins() {
+  local lock_file=$1 report blocks key_hits tag_hits rev_hits closed unclosed
+  report=$(awk '
+    {
+      rest = $0
+      while (match(rest, /"klaw-spec"[[:space:]]*:[[:space:]]*\{/)) {
+        blocks++; rest = substr(rest, RSTART + RLENGTH)
+      }
+      rest = $0
+      while (match(rest, /"klaw-spec"[[:space:]]*:/)) {
+        key_hits++; rest = substr(rest, RSTART + RLENGTH)
+      }
+      line = $0
+      if (!inside && match(line, /"klaw-spec"[[:space:]]*:[[:space:]]*\{/)) {
+        line = substr(line, RSTART + RLENGTH)
+        inside = 1
+      }
+      if (inside) {
+        rest = line
+        while (match(rest, /"tag"[[:space:]]*:/)) { tag_hits++; rest = substr(rest, RSTART + RLENGTH) }
+        rest = line
+        while (match(rest, /"rev"[[:space:]]*:/)) { rev_hits++; rest = substr(rest, RSTART + RLENGTH) }
+        if (match(line, /"tag"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          v = substr(line, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); tag = v
+        }
+        if (match(line, /"rev"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          v = substr(line, RSTART, RLENGTH); sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); rev = v
+        }
+        if (line ~ /^[[:space:]]*\},?[[:space:]]*$/) { inside = 0; closed++ }
+      }
+    }
+    END {
+      print blocks + 0
+      print key_hits + 0
+      print tag_hits + 0
+      print rev_hits + 0
+      print closed + 0
+      print (inside ? 1 : 0)
+      print tag
+      print rev
+    }
+  ' "$lock_file")
+  blocks=$(printf '%s\n' "$report" | sed -n '1p')
+  key_hits=$(printf '%s\n' "$report" | sed -n '2p')
+  tag_hits=$(printf '%s\n' "$report" | sed -n '3p')
+  rev_hits=$(printf '%s\n' "$report" | sed -n '4p')
+  closed=$(printf '%s\n' "$report" | sed -n '5p')
+  unclosed=$(printf '%s\n' "$report" | sed -n '6p')
+  [ "$blocks" -eq 1 ] || fail "repos.lock.json must contain exactly one klaw-spec block (found $blocks)"
+  [ "$key_hits" -eq 1 ] || fail "repos.lock.json must contain exactly one klaw-spec key (found $key_hits)"
+  if [ "$closed" -ne 1 ] || [ "$unclosed" -ne 0 ]; then
+    fail "repos.lock.json klaw-spec block is malformed or unterminated (closed=$closed unclosed=$unclosed)"
+  fi
+  [ "$tag_hits" -eq 1 ] || fail "repos.lock.json klaw-spec block must contain exactly one tag key (found $tag_hits)"
+  [ "$rev_hits" -eq 1 ] || fail "repos.lock.json klaw-spec block must contain exactly one rev key (found $rev_hits)"
+  lock_tag=$(printf '%s\n' "$report" | sed -n '7p')
+  lock_rev=$(printf '%s\n' "$report" | sed -n '8p')
+  [ -n "$lock_tag" ] || fail 'repos.lock.json is missing the klaw-spec tag pin'
+  [ -n "$lock_rev" ] || fail 'repos.lock.json is missing the klaw-spec rev pin'
+}
+check_lock_pins "$lock"
 
 gov_tag=$(sed -n "s/^readonly GOV_TAG='\([^']*\)'\$/\1/p" "$installer")
 [ -n "$gov_tag" ] || fail 'scripts/install_klaw_gov.sh is missing the GOV_TAG pin'
@@ -309,6 +359,88 @@ label_tag=$(printf '%s\n' "$label_tags" | sed -n '1p')
 [ "$label_tag" = "$gov_tag" ] || fail "pin drift: governance.yml install step label 'klaw-spec@$label_tag' != GOV_TAG '$gov_tag'"
 [ "$gov_tag" = 'v0.1.2' ] || fail "pin drift: GOV_TAG '$gov_tag' != reviewed v0.1.2"
 [ "$lock_rev" = 'b82ff1edfcaba23eefd9629c0c438e42a83b6963' ] || fail "pin drift: repos.lock.json klaw-spec rev '$lock_rev' != reviewed v0.1.2 rev b82ff1edfcaba23eefd9629c0c438e42a83b6963"
+
+# INV-10 negative controls for the unique-key gate (validNB-1): each mutant
+# copy of repos.lock.json must be rejected by check_lock_pins, including the
+# evil-first duplicates that a last-wins reader accepted.
+dup_tag_evil="$tmp/lock-dup-tag-evil-first.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+    print "      \"tag\": \"v0.1.1\","
+    print
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$dup_tag_evil"
+cmp -s "$lock" "$dup_tag_evil" && fail 'INV-10 dup_tag_evil fixture was not mutated'
+if dup_tag_evil_out=$(check_lock_pins "$dup_tag_evil" 2>&1); then
+  fail 'INV-10 negative: evil-first duplicate tag key satisfied the pin check'
+fi
+printf '%s\n' "$dup_tag_evil_out" | grep -Fq 'must contain exactly one tag key' || fail "INV-10 dup_tag_evil failed for the wrong reason: $dup_tag_evil_out"
+
+dup_tag_good="$tmp/lock-dup-tag-good-first.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+    print
+    print "      \"tag\": \"v0.1.1\","
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$dup_tag_good"
+cmp -s "$lock" "$dup_tag_good" && fail 'INV-10 dup_tag_good fixture was not mutated'
+if dup_tag_good_out=$(check_lock_pins "$dup_tag_good" 2>&1); then
+  fail 'INV-10 negative: good-first duplicate tag key satisfied the pin check'
+fi
+printf '%s\n' "$dup_tag_good_out" | grep -Fq 'must contain exactly one tag key' || fail "INV-10 dup_tag_good failed for the wrong reason: $dup_tag_good_out"
+
+dup_rev="$tmp/lock-dup-rev.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"rev"[[:space:]]*:[[:space:]]*"[^"]*",?[[:space:]]*$/ && !done {
+    print "      \"rev\": \"0000000000000000000000000000000000000000\","
+    print
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$dup_rev"
+cmp -s "$lock" "$dup_rev" && fail 'INV-10 dup_rev fixture was not mutated'
+if dup_rev_out=$(check_lock_pins "$dup_rev" 2>&1); then
+  fail 'INV-10 negative: duplicate rev key satisfied the pin check'
+fi
+printf '%s\n' "$dup_rev_out" | grep -Fq 'must contain exactly one rev key' || fail "INV-10 dup_rev failed for the wrong reason: $dup_rev_out"
+
+dup_block="$tmp/lock-dup-block.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*\},?[[:space:]]*$/ && !done {
+    print
+    print "    \"klaw-spec\": {"
+    print "      \"url\": \"https://github.com/klaw-lean4/klaw-spec.git\","
+    print "      \"tag\": \"v0.1.1\","
+    print "      \"rev\": \"a7d80a264507d6d41f9cc3a501ed2f58f3a134d3\","
+    print "      \"bins\": ["
+    print "        \"klaw-gov\""
+    print "      ]"
+    print "    },"
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$dup_block"
+cmp -s "$lock" "$dup_block" && fail 'INV-10 dup_block fixture was not mutated'
+if dup_block_out=$(check_lock_pins "$dup_block" 2>&1); then
+  fail 'INV-10 negative: duplicate klaw-spec block satisfied the pin check'
+fi
+printf '%s\n' "$dup_block_out" | grep -Fq 'must contain exactly one klaw-spec block' || fail "INV-10 dup_block failed for the wrong reason: $dup_block_out"
 
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
