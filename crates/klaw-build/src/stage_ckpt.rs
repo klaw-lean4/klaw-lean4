@@ -5160,4 +5160,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 값이 UTF-8 이 아니면 `env::var` 가 `NotUnicode` 로
+    /// 실패하지만, 엄격 모드는 fail-closed 로 `true` 여야 한다 (#1170 validNB-1, INV-10).
+    /// 환경변수는 프로세스 전역이라 `--exact` 단일 테스트 자식 프로세스에서
+    /// `KLAW_STRICT_STAGE_CKPT=OsStr::from_bytes(b"\xff")` 를 넣고 실행한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_non_utf8_value_fails_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let me = "stage_ckpt::tests::inv10_issue1170_strict_stage_ckpt_non_utf8_value_fails_closed";
+        if std::env::var("KLAW_TEST_1170_NONUTF8_CHILD").ok().as_deref() != Some("1") {
+            let exe = std::env::current_exe()
+                .expect("current_exe for non-UTF-8 strict-env child test");
+            let out = std::process::Command::new(&exe)
+                .arg(me)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("KLAW_STRICT_STAGE_CKPT", std::ffi::OsStr::from_bytes(b"\xff"))
+                .env("KLAW_TEST_1170_NONUTF8_CHILD", "1")
+                .output()
+                .expect("spawn child test process with non-UTF-8 KLAW_STRICT_STAGE_CKPT");
+            assert!(
+                out.status.success(),
+                "child non-UTF-8 strict-env test failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        match std::env::var("KLAW_STRICT_STAGE_CKPT") {
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                assert_eq!(
+                    raw.as_bytes(),
+                    b"\xff",
+                    "parent must pass the raw non-UTF-8 bytes"
+                );
+            }
+            other => panic!(
+                "child must observe NotUnicode for non-UTF-8 KLAW_STRICT_STAGE_CKPT, got {other:?}"
+            ),
+        }
+        assert!(
+            strict_stage_ckpt_enabled(),
+            "non-UTF-8 KLAW_STRICT_STAGE_CKPT value must fail closed to strict mode"
+        );
+    }
 }
