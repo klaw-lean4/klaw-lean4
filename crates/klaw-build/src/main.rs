@@ -128,6 +128,162 @@ impl GpuMode {
     }
 }
 
+fn is_valid_gpu_remote_reg_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // 숫자와 점으로만 이루어진 문자열이 유효한 IPv4 가 아니면(예: 999.1.1.1, 127..1) 거부한다.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// 원격 GPU 큐 URL(`http://<host>[:port][/...]`)을 정규화하고 검증한다 (#1146).
+/// `klaw-gpu` 원격 클라이언트(`remote.rs`)가 `http://` 만 수용하고 나머지를 조용히 버리므로,
+/// 스킴 누락·비지원 스킴(`https://` 등)·빈 호스트·유효하지 않은 대괄호 IPv6 리터럴(`[not-an-ip]` 등)·
+/// 잘못된 호스트/포트 형식·공백/제어 문자 및 자격증명/쿼리/프래그먼트(`@`, `?`, `#`)는 즉시 오류로 거부하며,
+/// 비밀값이 오류 문자열·로그·상태 JSON 에 노출되지 않도록 어떤 분기에서도 원문을 에코하지 않는다 (INV-03).
+pub(crate) fn parse_gpu_remote_url(raw: &str) -> Result<Option<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.contains('@') || t.contains('?') || t.contains('#') {
+        return Err(
+            "잘못된 GPU 원격 큐 URL: 자격증명(userinfo '@'), 쿼리('?'), 프래그먼트('#')는 허용되지 않습니다 ('http://<host>[:port][/prefix]' 형식만 지원)"
+                .into(),
+        );
+    }
+    if t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("잘못된 GPU 원격 큐 URL: 공백이나 제어 문자는 허용되지 않습니다".into());
+    }
+    let Some(rest) = t.strip_prefix("http://") else {
+        return Err("잘못된 GPU 원격 큐 URL: 'http://<host>[:port]' 형식만 지원합니다".into());
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err("잘못된 GPU 원격 큐 URL: 호스트 이름이 비어 있습니다".into());
+    }
+    let port_opt = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err("잘못된 GPU 원격 큐 URL: 닫히지 않은 IPv6 대괄호 호스트입니다".into());
+        };
+        if ipv6_host.is_empty() {
+            return Err("잘못된 GPU 원격 큐 URL: 호스트 이름이 비어 있습니다".into());
+        }
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(
+                "잘못된 GPU 원격 큐 URL: 대괄호 호스트는 유효한 IPv6 주소 리터럴이어야 합니다".into(),
+            );
+        }
+        if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("잘못된 GPU 원격 큐 URL: 잘못된 호스트/포트 구분입니다".into());
+        }
+    } else {
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
+        }
+        match host_port.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err(
+                        "잘못된 GPU 원격 큐 URL: IPv6 호스트는 대괄호('[::1]')로 감싸야 합니다"
+                            .into(),
+                    );
+                }
+                if !is_valid_gpu_remote_reg_host(h) {
+                    return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
+                }
+                Some(p)
+            }
+            None => {
+                if !is_valid_gpu_remote_reg_host(host_port) {
+                    return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
+                }
+                None
+            }
+        }
+    };
+    if let Some(port_s) = port_opt {
+        if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                "잘못된 GPU 원격 큐 URL: 포트 번호가 올바르지 않습니다 (1..=65535 범위의 정수만 허용)"
+                    .into(),
+            );
+        }
+        match port_s.parse::<u16>() {
+            Ok(p) if p > 0 => {}
+            _ => {
+                return Err(
+                    "잘못된 GPU 원격 큐 URL: 포트 번호가 올바르지 않습니다 (1..=65535 범위의 정수만 허용)"
+                        .into(),
+                );
+            }
+        }
+    }
+    let normalized = t.trim_end_matches('/').to_string();
+    Ok(Some(normalized))
+}
+
+pub(crate) fn gpu_remote_url_from_env() -> Result<Option<String>, String> {
+    match std::env::var("KLAW_GPU_REMOTE_URL") {
+        Ok(v) => parse_gpu_remote_url(&v).map_err(|m| format!("argument KLAW_GPU_REMOTE_URL: {m}")),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn validate_gpu_config(mode: GpuMode, remote_url: Option<&str>) -> Result<(), String> {
+    if mode == GpuMode::Remote && remote_url.is_none() {
+        return Err(
+            "--gpu remote 모드는 --gpu-remote-url <http://host:port> 또는 KLAW_GPU_REMOTE_URL 설정이 필요합니다 (원격 큐 URL 없이 로컬로 침묵 폴백하지 않음)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// `--gpu off` 및 `--gpu local` 은 주변 환경의 `KLAW_GPU_REMOTE_URL` 을 자식에게 넘기지 않는다 (#1146).
+pub(crate) fn effective_gpu_remote_url<'a>(
+    mode: GpuMode,
+    configured: Option<&'a str>,
+) -> Option<&'a str> {
+    match mode {
+        GpuMode::Off | GpuMode::Local => None,
+        GpuMode::Cuda | GpuMode::Rocm | GpuMode::Wgpu | GpuMode::Remote | GpuMode::Auto => {
+            configured
+        }
+    }
+}
+
+pub(crate) fn describe_gpu_remote(mode: GpuMode, configured: Option<&str>) -> String {
+    match (mode, effective_gpu_remote_url(mode, configured)) {
+        (GpuMode::Off, _) => "off (--gpu off)".into(),
+        (GpuMode::Local, _) => "off (--gpu local)".into(),
+        (_, Some(u)) => u.to_string(),
+        (_, None) => "off (KLAW_GPU_REMOTE_URL 미설정)".into(),
+    }
+}
+
 /// `[5 sem]` / `[7 check]` 종료 직후 및 `lake_*` 진입 전에 호스트 GPU 스테이징 임시 버퍼를 정리하고 회수 상태를 확인한다.
 pub(crate) fn reclaim_gpu_before_lake(tmp_root: Option<&Path>) -> bool {
     if let Some(root) = tmp_root {
@@ -201,6 +357,7 @@ struct Args {
     ordin_shard: Option<String>,
     doc: String,
     gpu: GpuMode,
+    gpu_remote_url: Option<String>,
 }
 
 fn removed_flag_error(flag: &str) -> Option<&'static str> {
@@ -288,7 +445,13 @@ fn check_part(v: &str) -> Option<(i64, i64)> {
 
 fn parse_args(argv: &[String]) -> Args {
     let env_gpu = GpuMode::from_env().unwrap_or_else(|msg| usage_exit(&msg));
-    let mut a = Args { python: "python3".into(), gpu: env_gpu, ..Default::default() };
+    let env_gpu_remote = gpu_remote_url_from_env().unwrap_or_else(|msg| usage_exit(&msg));
+    let mut a = Args {
+        python: "python3".into(),
+        gpu: env_gpu,
+        gpu_remote_url: env_gpu_remote,
+        ..Default::default()
+    };
     let mut cmd = None;
     let mut raw = None;
     let mut out = None;
@@ -409,6 +572,13 @@ fn parse_args(argv: &[String]) -> Args {
                         "argument --gpu: invalid choice: '{v}' (choose from off, local, cuda, rocm, wgpu, remote, auto)"
                     ))
                 });
+            }
+            "--gpu-remote-url" => {
+                let v = val(&mut i);
+                let parsed = parse_gpu_remote_url(&v)
+                    .unwrap_or_else(|msg| usage_exit(&format!("argument --gpu-remote-url: {msg}")))
+                    .unwrap_or_else(|| usage_exit("argument --gpu-remote-url: 빈 값은 허용되지 않습니다"));
+                a.gpu_remote_url = Some(parsed);
             }
             "--doc" => {
                 let v = val(&mut i);
@@ -1474,12 +1644,154 @@ fn run(args: &[&str]) -> R<String> {
     run_cmd(c, None)
 }
 
-fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
-    if let Ok(ov) = std::env::var("KLAW_GPU_BIN") {
-        let p = PathBuf::from(ov.trim());
-        if is_exec(&p) {
-            return Some(p);
+const ENV_GPU_REAL_BIN: &str = "KLAW_GPU_REAL_BIN";
+const ENV_GPU_WORKER_STDERR_LOG: &str = "KLAW_GPU_WORKER_STDERR_LOG";
+const ENV_GPU_WORKER_STDERR_ID: &str = "KLAW_GPU_WORKER_STDERR_ID";
+
+fn is_same_executable(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn resolve_env_klaw_gpu_override() -> Option<PathBuf> {
+    let cur_exe = std::env::current_exe().ok();
+    for var_name in [ENV_GPU_REAL_BIN, "KLAW_GPU_BIN"] {
+        if let Ok(ov) = std::env::var(var_name) {
+            let p = PathBuf::from(ov.trim());
+            if !p.as_os_str().is_empty()
+                && is_exec(&p)
+                && cur_exe
+                    .as_deref()
+                    .map(|ce| !is_same_executable(ce, &p))
+                    .unwrap_or(true)
+            {
+                return Some(p);
+            }
         }
+    }
+    None
+}
+
+/// worker shim 이 `KLAW_GPU_WORKER_STDERR_LOG` 를 열 때 새 파일을 만들거나(`create(false)`) 절단하지 않고,
+/// 심볼릭 링크·비정규 파일(FIFO·소켓·디바이스·디렉터리)·하드링크(`nlink != 1`) 추종 및
+/// `lstat`↔`fstat` TOCTOU 교체를 차단한다 (#1146 Muse validNB-1).
+fn open_verified_worker_stderr_log(lp: &Path, expected_id: Option<&str>) -> Option<File> {
+    let lmeta = fs::symlink_metadata(lp).ok()?;
+    if !lmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.nlink() != 1 {
+            return None;
+        }
+    }
+    let f = fs::OpenOptions::new().append(true).open(lp).ok()?;
+    let fmeta = f.metadata().ok()?;
+    if !fmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
+            return None;
+        }
+        if let Some(exp) = expected_id {
+            if !exp.is_empty() {
+                let actual = format!("{}:{}", fmeta.dev(), fmeta.ino());
+                if actual != exp || (fmeta.mode() & 0o077) != 0 {
+                    return None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_id;
+    }
+    Some(f)
+}
+
+/// 고정 `ksem-front` (`gpu_client.rs`)가 `$KLAW_GPU_BIN worker` 의 `stderr` 를 `Stdio::null()` 로 버리고
+/// 고정 `klaw-gpu` (`remote.rs`)는 원격 전송 실패·검증 불일치를 worker `stderr` 로만 기록하므로,
+/// `run_with_gpu` 가 `KLAW_GPU_BIN` 을 `klaw-build` 자신으로 감싸고 `worker` 호출 시 fd 2 를
+/// 임시 sidecar 로그 파일에 연결한 채 실제 `klaw-gpu` 바이너리로 즉시 `exec` 한다 (#1146 Cue BLK-1).
+fn maybe_exec_gpu_worker_shim() {
+    let mut args_os = std::env::args_os();
+    let _prog = args_os.next();
+    let Some(first) = args_os.next() else {
+        return;
+    };
+    if first != "worker" {
+        return;
+    }
+    let Some(real_os) = std::env::var_os(ENV_GPU_REAL_BIN).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let real_bin = PathBuf::from(&real_os);
+    if let Ok(cur) = std::env::current_exe() {
+        if is_same_executable(&cur, &real_bin) {
+            eprintln!("klaw-build worker shim: KLAW_GPU_REAL_BIN points to klaw-build itself");
+            std::process::exit(127);
+        }
+    }
+    let log_path_opt = std::env::var_os(ENV_GPU_WORKER_STDERR_LOG)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let expected_id_opt = std::env::var(ENV_GPU_WORKER_STDERR_ID)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let mut c = Command::new(&real_bin);
+    c.arg("worker").args(args_os);
+    c.env("KLAW_GPU_BIN", &real_bin);
+    c.env_remove(ENV_GPU_REAL_BIN);
+    c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    c.env_remove(ENV_GPU_WORKER_STDERR_ID);
+    c.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    if let Some(lp) = log_path_opt {
+        if let Some(f) = open_verified_worker_stderr_log(&lp, expected_id_opt.as_deref()) {
+            c.stderr(Stdio::from(f));
+        } else {
+            c.stderr(Stdio::inherit());
+        }
+    } else {
+        c.stderr(Stdio::inherit());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = c.exec();
+        eprintln!(
+            "klaw-build worker shim exec failed ({}): {err}",
+            real_bin.display()
+        );
+        std::process::exit(127);
+    }
+    #[cfg(not(unix))]
+    {
+        match c.status() {
+            Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!(
+                    "klaw-build worker shim spawn failed ({}): {err}",
+                    real_bin.display()
+                );
+                std::process::exit(127);
+            }
+        }
+    }
+}
+
+fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
+    if let Some(p) = resolve_env_klaw_gpu_override() {
+        return Some(p);
     }
     let exe_name = format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX);
     for cand in [
@@ -1498,12 +1810,6 @@ fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
 fn ensure_klaw_gpu_bin(rust_root: &Path, gpu: GpuMode) -> Option<PathBuf> {
     if !gpu.is_active() {
         return None;
-    }
-    if let Ok(env_bin) = std::env::var("KLAW_GPU_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if !p.as_os_str().is_empty() && is_exec(&p) {
-            return Some(p);
-        }
     }
     if let Some(p) = find_existing_klaw_gpu_bin(rust_root) {
         return Some(p);
@@ -1524,7 +1830,891 @@ fn ensure_klaw_gpu_bin(rust_root: &Path, gpu: GpuMode) -> Option<PathBuf> {
     None
 }
 
-fn run_with_gpu(args: &[&str], gpu: GpuMode, rust_root: Option<&Path>) -> R<String> {
+fn is_gpu_diagnostic_stderr_line(ln: &str) -> bool {
+    let t = ln.trim();
+    if t.is_empty() || t.starts_with("klaw-sem: {") {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    low.contains("klaw-gpu")
+        || low.contains("remote:")
+        || low.contains("local fallback")
+        || low.contains("gpu fallback")
+        || low.contains("verification mismatch")
+        || low.contains("cuda")
+        || low.contains("rocm")
+        || low.contains("wgpu")
+}
+
+fn is_remote_fallback_stderr_line(ln: &str) -> bool {
+    let low = ln.trim().to_ascii_lowercase();
+    low.contains("klaw-gpu remote")
+        || (low.contains("remote")
+            && (low.contains("fallback")
+                || low.contains("disabled")
+                || low.contains("timeout")
+                || low.contains("timed out")
+                || low.contains("mismatch")
+                || low.contains("failed")
+                || low.contains("error")))
+}
+
+fn remote_runtime_fallbacks_store() -> &'static Mutex<Vec<String>> {
+    static STORE: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn note_remote_runtime_fallback(ln: &str) {
+    let mut g = remote_runtime_fallbacks_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let s = ln.trim().to_string();
+    if !s.is_empty() && !g.contains(&s) {
+        g.push(s);
+    }
+}
+
+fn latest_remote_runtime_fallback() -> Option<String> {
+    let g = remote_runtime_fallbacks_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if g.is_empty() {
+        None
+    } else {
+        Some(g.join(" | "))
+    }
+}
+
+fn forward_gpu_stderr_warnings_once(stderr_bytes: &[u8]) {
+    if stderr_bytes.is_empty() {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let txt = String::from_utf8_lossy(stderr_bytes);
+    for raw_ln in txt.lines() {
+        let ln = raw_ln.trim();
+        if !is_gpu_diagnostic_stderr_line(ln) {
+            continue;
+        }
+        if is_remote_fallback_stderr_line(ln) {
+            note_remote_runtime_fallback(ln);
+        }
+        let mut g = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if g.insert(ln.to_string()) {
+            drop(g);
+            eprintln!("[gpu][stderr] {ln}");
+        }
+    }
+}
+
+type WorkerPreflightKey = (PathBuf, String, Option<String>);
+
+fn worker_preflight_cache() -> &'static Mutex<HashMap<WorkerPreflightKey, Result<(), String>>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<WorkerPreflightKey, Result<(), String>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `ksem-front` 가 `klaw-gpu worker` 의 stderr 를 버리므로, 빌드 시작 시 9바이트 `KGW1` `OP_RELEASE`
+/// 왕복 점검으로 스폰·프로토콜·초기화 실패 원인을 프로세스당 1회 빌드 로그에 드러낸다 (#1146).
+fn preflight_klaw_gpu_worker_once(
+    gbin: &Path,
+    gpu: GpuMode,
+    eff_remote: Option<&str>,
+) -> Result<(), String> {
+    let cache = worker_preflight_cache();
+    let key: WorkerPreflightKey = (
+        gbin.to_path_buf(),
+        gpu.as_str().to_string(),
+        eff_remote.map(str::to_string),
+    );
+    if let Some(prev) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return prev;
+    }
+
+    let probe = (|| -> Result<(), String> {
+        let mut c = Command::new(gbin);
+        c.arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.env("KLAW_GPU", gpu.as_str());
+        c.env("KLAW_GPU_BACKEND", gpu.backend_env().unwrap_or("off"));
+        c.env(
+            "KLAW_GPU_STAGING_CAP_BYTES",
+            kmem::GPU_STAGING_MEM.to_string(),
+        );
+        if let Some(u) = eff_remote {
+            c.env("KLAW_GPU_REMOTE_URL", u);
+        } else {
+            c.env_remove("KLAW_GPU_REMOTE_URL");
+        }
+        let child = c
+            .spawn()
+            .map_err(|x| format!("worker 스폰 실패 ({}): {x}", gbin.display()))?;
+        let mut guard = ChildGuard::new(child);
+        if let Some(mut sin) = guard.child_mut().stdin.take() {
+            // KGW1 magic (4B) + OP_RELEASE (4u8, 1B) + payload_len=0u32 LE (4B)
+            let _ = sin.write_all(b"KGW1\x04\x00\x00\x00\x00");
+            let _ = sin.flush();
+        }
+        let mut out_pipe = guard.child_mut().stdout.take();
+        let mut err_pipe = guard.child_mut().stderr.take();
+        let h_out = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = out_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let h_err = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = err_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            match guard.child_mut().try_wait() {
+                Ok(Some(st)) => {
+                    let _ = guard.wait();
+                    break st;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        drop(guard);
+                        let _ = h_out.join();
+                        let err_b = h_err.join().unwrap_or_default();
+                        let err_s = String::from_utf8_lossy(&err_b).trim().to_string();
+                        return Err(if err_s.is_empty() {
+                            "worker 응답 시간 초과 (5s)".into()
+                        } else {
+                            format!("worker 응답 시간 초과 (5s): {err_s}")
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(x) => return Err(format!("worker 대기 실패: {x}")),
+            }
+        };
+        let out_b = h_out.join().unwrap_or_default();
+        let err_b = h_err.join().unwrap_or_default();
+        let err_s = String::from_utf8_lossy(&err_b).trim().to_string();
+        if !status.success() {
+            return Err(if err_s.is_empty() {
+                format!("worker 비정상 종료 ({status})")
+            } else {
+                format!("worker 비정상 종료 ({status}): {err_s}")
+            });
+        }
+        let frame_ok = out_b.len() >= 10
+            && &out_b[0..4] == b"KGR1"
+            && out_b[4] == 0
+            && u32::from_le_bytes([out_b[5], out_b[6], out_b[7], out_b[8]]) == 1;
+        if !frame_ok {
+            return Err(if err_s.is_empty() {
+                format!("worker KGR1 응답 프레임 불일치 ({} bytes)", out_b.len())
+            } else {
+                format!(
+                    "worker KGR1 응답 프레임 불일치 ({} bytes): {err_s}",
+                    out_b.len()
+                )
+            });
+        }
+        forward_gpu_stderr_warnings_once(&err_b);
+        Ok(())
+    })();
+
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g.entry(key).or_insert_with(|| {
+        if let Err(ref msg) = probe {
+            eprintln!(
+                "[gpu] 경고: klaw-gpu worker 기동/왕복 점검 실패 (bin={}, mode={}, remote={}): {msg}",
+                gbin.display(),
+                gpu.as_str(),
+                eff_remote.unwrap_or("off")
+            );
+        }
+        probe.clone()
+    });
+    entry.clone()
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("bad chunked header".into());
+        };
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "bad chunked size utf8".to_string())?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex, 16).map_err(|_| format!("bad chunk size '{hex}'"))?;
+        pos += rel_end + 2;
+        if sz == 0 {
+            break;
+        }
+        if pos + sz > raw.len() {
+            return Err("truncated chunked body".into());
+        }
+        out.extend_from_slice(&raw[pos..pos + sz]);
+        pos += sz;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+const REMOTE_QUEUE_PROBE_BUDGET_MS: u64 = 3000;
+const REMOTE_QUEUE_CONNECT_MAX_MS: u64 = 1500;
+const REMOTE_QUEUE_DNS_MIN_MS: u64 = 50;
+const REMOTE_QUEUE_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn gpu_remote_dns_budget(
+    total_budget: std::time::Duration,
+    rem: std::time::Duration,
+) -> std::time::Duration {
+    (total_budget / 2)
+        .max(std::time::Duration::from_millis(REMOTE_QUEUE_DNS_MIN_MS))
+        .min(std::time::Duration::from_millis(REMOTE_QUEUE_CONNECT_MAX_MS))
+        .min(rem)
+}
+
+fn gpu_remote_probe_budget() -> std::time::Duration {
+    let ms = std::env::var("KLAW_GPU_REMOTE_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| (100..=30_000).contains(&n))
+        .unwrap_or(REMOTE_QUEUE_PROBE_BUDGET_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+fn gpu_remote_probe_cache() -> &'static Mutex<HashMap<String, Result<String, String>>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Result<String, String>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_socket_addrs_bounded(
+    addr_spec: &str,
+    hostport: &str,
+    budget: std::time::Duration,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    if let Ok(sa) = addr_spec.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
+    }
+    let spec_owned = addr_spec.to_string();
+    let hp_owned = hostport.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = spec_owned
+            .to_socket_addrs()
+            .map(|it| it.collect::<Vec<_>>())
+            .map_err(|e| format!("resolve {hp_owned}: {e}"));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(budget) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err(format!("no address for {hostport}")),
+        Ok(Err(e)) => Err(e),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("resolve {hostport}: timed out after {}ms", budget.as_millis()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("resolve {hostport}: resolver disconnected"))
+        }
+    }
+}
+
+fn probe_gpu_remote_queue_live(base_url: &str) -> Result<String, String> {
+    let total_budget = gpu_remote_probe_budget();
+    let deadline = Instant::now() + total_budget;
+    let rem_before_dns = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            format!(
+                "/v1/workers probe timed out after {}ms",
+                total_budget.as_millis()
+            )
+        })?;
+    let dns_budget = gpu_remote_dns_budget(total_budget, rem_before_dns);
+
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only http:// is supported".to_string())?;
+    let (hostport, prefix) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    let has_port = if hostport.starts_with('[') {
+        hostport.contains("]:")
+    } else {
+        hostport.contains(':')
+    };
+    let addr_spec = if has_port {
+        hostport.to_string()
+    } else {
+        format!("{hostport}:80")
+    };
+
+    let addrs = resolve_socket_addrs_bounded(&addr_spec, hostport, dns_budget)?;
+    probe_gpu_remote_queue_addrs(&addrs, hostport, &prefix, deadline, total_budget)
+}
+
+/// 고정 `klaw-gpu` 런타임(`klaw-verify` `crates/klaw-gpu/src/remote.rs:69-75`)은
+/// `to_socket_addrs()?.next()` 로 첫 번째 해석 주소(`addrs[0]`)에만 연결한다.
+/// 따라서 preflight/재점검 프로브도 정확히 `addrs[0]` 만 점검해 듀얼스택 DNS(`[::1], 127.0.0.1` + IPv4-only 리스너 등)에서
+/// `try-all` 폴오버로 거짓 `online(...)` 을 보고하는 불일치를 원천 차단한다 (#1146 Cue validNB-2).
+fn probe_gpu_remote_queue_addrs(
+    addrs: &[std::net::SocketAddr],
+    hostport: &str,
+    prefix: &str,
+    deadline: Instant,
+    total_budget: std::time::Duration,
+) -> Result<String, String> {
+    use std::net::TcpStream;
+    let Some(addr) = addrs.first() else {
+        return Err(format!("no reachable address for {hostport}"));
+    };
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(format!(
+            "skipped {} resolved address(es): probe budget ({}ms) exhausted",
+            addrs.len(),
+            total_budget.as_millis()
+        ));
+    };
+    let req = format!(
+        "GET {prefix}/v1/workers HTTP/1.1\r\nHost: {hostport}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let attempt_budget = rem;
+    let attempt_deadline = (Instant::now() + attempt_budget).min(deadline);
+    let per_connect_cap = std::time::Duration::from_millis(REMOTE_QUEUE_CONNECT_MAX_MS);
+    let connect_budget = attempt_budget.min(per_connect_cap);
+    let attempt_ms = attempt_budget.as_millis();
+    let attempt_remaining = |op: &str| -> Result<std::time::Duration, String> {
+        attempt_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("{op} {addr}: timed out after {attempt_ms}ms"))
+    };
+
+    let attempt = (|| -> Result<String, String> {
+        let mut s = TcpStream::connect_timeout(addr, connect_budget)
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let w_rem = attempt_remaining("write")?;
+        let _ = s.set_write_timeout(Some(w_rem));
+        s.write_all(req.as_bytes())
+            .and_then(|_| s.flush())
+            .map_err(|e| format!("write {addr}: {e}"))?;
+
+        let mut resp: Vec<u8> = Vec::with_capacity(1024);
+        let mut hdr_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        let mut buf = [0u8; 8192];
+        loop {
+            let r_rem = attempt_remaining("read")?;
+            let _ = s.set_read_timeout(Some(r_rem));
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if resp.len().saturating_add(n) > REMOTE_QUEUE_MAX_BODY_BYTES {
+                        return Err("/v1/workers response exceeded 4MiB cap".into());
+                    }
+                    resp.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos);
+                            let head_str = String::from_utf8_lossy(&resp[..pos]);
+                            content_len = head_str.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(cl) = content_len {
+                                if cl > REMOTE_QUEUE_MAX_BODY_BYTES {
+                                    return Err("/v1/workers Content-Length exceeded 4MiB cap".into());
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (hdr_end, content_len) {
+                        if resp.len() >= he + 4 + cl {
+                            resp.truncate(he + 4 + cl);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(format!("read {addr}: timed out after {attempt_ms}ms"));
+                }
+                Err(e) => return Err(format!("read {addr}: {e}")),
+            }
+        }
+
+        let end = hdr_end
+            .or_else(|| resp.windows(4).position(|w| w == b"\r\n\r\n"))
+            .ok_or_else(|| "bad http response from /v1/workers".to_string())?;
+        if let Some(cl) = content_len {
+            if resp.len() < end + 4 + cl {
+                return Err("truncated /v1/workers response body".into());
+            }
+        }
+        let head = String::from_utf8_lossy(&resp[..end]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| "bad http status from /v1/workers".to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("/v1/workers HTTP {status}"));
+        }
+        let is_chunked = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let raw_body = &resp[end + 4..];
+        let body = if is_chunked {
+            decode_http_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        let w: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("/v1/workers invalid JSON: {e}"))?;
+        let node = w["nodes"].as_array().and_then(|ns| {
+            ns.iter().find(|n| {
+                n["online"].as_bool() == Some(true) && n["gpu"].as_bool() == Some(true)
+            })
+        });
+        let Some(node) = node else {
+            return Err("no online GPU worker (/v1/workers)".into());
+        };
+        let be = node["gpu_backend"]
+            .as_str()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .unwrap_or("gpu")
+            .to_string();
+        Ok(be)
+    })();
+
+    match attempt {
+        Ok(be) => Ok(be),
+        Err(e) if addrs.len() > 1 => Err(format!(
+            "{e} (ignored {} secondary resolved address(es) to match klaw-gpu first-address runtime)",
+            addrs.len() - 1
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// `ksem-front` 가 `klaw-gpu worker` 의 stderr 를 버리고 `klaw-gpu` 는 원격 실패 시 로컬 CUDA 로
+/// 침묵 폴백할 수 있으므로(`backend=cuda`, `earley_gpu_executed>0`), `klaw-gpu/src/remote.rs` 와 동일한
+/// `GET /v1/workers` 온라인 GPU 노드 점검을 수행해 원격 가용성/폴백 상태를 드러낸다 (#1146).
+/// 시작 시점에는 온라인이었으나 `klaw-sem` 실행 도중 큐가 죽어 로컬 폴백하는 경로도 포착하기 위해
+/// `force_refresh=true` 로 단계 종료 시점 재점검을 지원하며, 한번 감지된 `Err` 폴백은 덮어쓰지 않는다.
+fn query_gpu_remote_queue(
+    base_url: &str,
+    gpu: GpuMode,
+    force_refresh: bool,
+    emit_startup_warn: bool,
+) -> Result<String, String> {
+    let cache = gpu_remote_probe_cache();
+    if !force_refresh {
+        if let Some(prev) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(base_url)
+            .cloned()
+        {
+            return prev;
+        }
+    } else {
+        // 시작 시점이나 이전 단계에서 이미 실패(Err)가 기록되었다면 로컬 폴백이 발생했으므로 보존한다.
+        if let Some(Err(prev_err)) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(base_url)
+            .cloned()
+        {
+            return Err(prev_err);
+        }
+    }
+
+    let probe = probe_gpu_remote_queue_live(base_url);
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get(base_url).cloned() {
+        Some(Err(prev_err)) => Err(prev_err),
+        prev_opt => {
+            if emit_startup_warn && prev_opt.is_none() {
+                if let Err(ref msg) = probe {
+                    eprintln!(
+                        "[gpu] 경고: 원격 GPU 큐 점검 실패 (mode={}, remote={base_url}): {msg} — 로컬 폴백으로 실행됩니다",
+                        gpu.as_str()
+                    );
+                }
+            }
+            g.insert(base_url.to_string(), probe.clone());
+            probe
+        }
+    }
+}
+
+fn evaluate_gpu_remote_status_inner(
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+    force_refresh: bool,
+    emit_startup_warn: bool,
+) -> (String, Option<String>) {
+    let Some(eff_u) = effective_gpu_remote_url(gpu, configured_remote) else {
+        return ("off".into(), None);
+    };
+    let probe_res = query_gpu_remote_queue(eff_u, gpu, force_refresh, emit_startup_warn);
+    let rt_fb = latest_remote_runtime_fallback();
+    match (probe_res, rt_fb) {
+        (Err(pe), Some(re)) => ("local-fallback".into(), Some(format!("{pe}; {re}"))),
+        (Err(pe), None) => ("local-fallback".into(), Some(pe)),
+        (Ok(_), Some(re)) => ("local-fallback".into(), Some(re)),
+        (Ok(rem_be), None) => (format!("online({rem_be})"), None),
+    }
+}
+
+fn evaluate_gpu_remote_status(
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+) -> (String, Option<String>) {
+    evaluate_gpu_remote_status_inner(gpu, configured_remote, false, true)
+}
+
+fn refresh_gpu_remote_status(
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+) -> (String, Option<String>) {
+    evaluate_gpu_remote_status_inner(gpu, configured_remote, true, false)
+}
+
+fn cached_gpu_worker_error(
+    rust_root: &Path,
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+) -> Option<String> {
+    if !gpu.is_active() {
+        return None;
+    }
+    let eff_remote = effective_gpu_remote_url(gpu, configured_remote).map(str::to_string);
+    let gbin = find_existing_klaw_gpu_bin(rust_root).or_else(resolve_env_klaw_gpu_override)?;
+    let key: WorkerPreflightKey = (gbin, gpu.as_str().to_string(), eff_remote);
+    worker_preflight_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .and_then(|r| r.as_ref().err().cloned())
+}
+
+#[derive(Debug, Clone, Default)]
+struct GpuStartupSummary {
+    worker_error: Option<String>,
+    remote_status: Option<String>,
+    remote_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FullChildGpuSummary {
+    saw_fallback: bool,
+    online_status: Option<String>,
+    remote_error: Option<String>,
+    worker_error: Option<String>,
+}
+
+fn aggregate_full_child_gpu_statuses(child_outs: &[PathBuf]) -> FullChildGpuSummary {
+    let mut out = FullChildGpuSummary::default();
+    for co in child_outs {
+        let Ok(s) = fs::read_to_string(co.join("build_stages.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&s) else {
+            continue;
+        };
+        if out.worker_error.is_none() {
+            out.worker_error = v
+                .get("gpu_worker_error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+        }
+        match v.get("gpu_remote_status").and_then(Value::as_str) {
+            Some("local-fallback") => {
+                out.saw_fallback = true;
+                if out.remote_error.is_none() {
+                    out.remote_error = v
+                        .get("gpu_remote_error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string);
+                }
+            }
+            Some(st) if st.starts_with("online(") => {
+                if out.online_status.is_none() {
+                    out.online_status = Some(st.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn log_gpu_startup_summary(
+    scope: &str,
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+    rust_root: &Path,
+) -> GpuStartupSummary {
+    if !gpu.is_active() {
+        return GpuStartupSummary::default();
+    }
+    let eff_remote = effective_gpu_remote_url(gpu, configured_remote);
+    let remote_desc = describe_gpu_remote(gpu, configured_remote);
+    let worker_error = match ensure_klaw_gpu_bin(rust_root, gpu) {
+        Some(gbin) => {
+            println!(
+                "[gpu] 설정({scope}): mode={}, backend_env={}, bin={}, remote={remote_desc}",
+                gpu.as_str(),
+                gpu.backend_env().unwrap_or("off"),
+                gbin.display()
+            );
+            preflight_klaw_gpu_worker_once(&gbin, gpu, eff_remote).err()
+        }
+        None => {
+            let msg = format!(
+                "klaw-gpu 바이너리를 찾지 못해 CPU 폴백으로 실행됩니다 (rust_root={})",
+                rust_root.display()
+            );
+            println!(
+                "[gpu] 설정({scope}): mode={}, backend_env={}, bin=없음, remote={remote_desc}",
+                gpu.as_str(),
+                gpu.backend_env().unwrap_or("off")
+            );
+            eprintln!("[gpu] 경고: {msg}");
+            Some(msg)
+        }
+    };
+    let (remote_status, remote_error) = if eff_remote.is_some() {
+        let (st, err) = evaluate_gpu_remote_status(gpu, configured_remote);
+        (Some(st), err)
+    } else {
+        (None, None)
+    };
+    GpuStartupSummary {
+        worker_error,
+        remote_status,
+        remote_error,
+    }
+}
+
+fn worker_sidecar_random_hex_128() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut rand_bytes = [0u8; 16];
+    let urandom_ok = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rand_bytes))
+        .is_ok();
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stack_addr = (&rand_bytes as *const _ as usize) as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(if urandom_ok { &[1u8][..] } else { &[0u8][..] });
+    hasher.update(rand_bytes);
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(stack_addr.to_le_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn create_private_sidecar_dir(dir: &Path) -> std::io::Result<()> {
+    let mut db = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_exclusive_sidecar_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
+struct TempWorkerStderrLog {
+    dir: PathBuf,
+    file_path: PathBuf,
+    file: File,
+    file_id: Option<String>,
+}
+
+impl TempWorkerStderrLog {
+    const MAX_ATTEMPTS: usize = 32;
+
+    fn create() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base_dir = std::env::temp_dir();
+        let candidates = (0..Self::MAX_ATTEMPTS).map(|_| {
+            let nonce = worker_sidecar_random_hex_128();
+            base_dir.join(format!("klaw_gpu_worker_{pid}_{seq}_{nonce}"))
+        });
+        Self::create_from_candidates(candidates)
+    }
+
+    fn create_from_candidates<I>(candidates: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        for dir in candidates.into_iter().take(Self::MAX_ATTEMPTS) {
+            match create_private_sidecar_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+            let file_path = dir.join("stderr.log");
+            let file = match create_exclusive_sidecar_file(&file_path) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = fs::remove_dir(&dir);
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return None;
+                }
+            };
+            let fmeta = match file.metadata() {
+                Ok(m) if m.file_type().is_file() => m,
+                _ => {
+                    drop(file);
+                    let _ = fs::remove_file(&file_path);
+                    let _ = fs::remove_dir(&dir);
+                    return None;
+                }
+            };
+            #[cfg(unix)]
+            let file_id = {
+                use std::os::unix::fs::MetadataExt;
+                Some(format!("{}:{}", fmeta.dev(), fmeta.ino()))
+            };
+            #[cfg(not(unix))]
+            let file_id = {
+                let _ = fmeta;
+                None
+            };
+            return Some(Self {
+                dir,
+                file_path,
+                file,
+                file_id,
+            });
+        }
+        None
+    }
+
+    fn read_captured_bytes(&mut self) -> Vec<u8> {
+        if self.file.seek(SeekFrom::Start(0)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        let _ = self.file.read_to_end(&mut buf);
+        buf
+    }
+}
+
+impl Drop for TempWorkerStderrLog {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.file_path)
+            .map(|m| !m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.file_path);
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+fn klaw_build_worker_shim_exe(real_gbin: &Path) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    if is_exec(&exe) && !is_same_executable(&exe, real_gbin) {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+fn run_with_gpu(
+    args: &[&str],
+    gpu: GpuMode,
+    gpu_remote_url: Option<&str>,
+    rust_root: Option<&Path>,
+) -> R<String> {
     let mut c = Command::new(args[0]);
     c.args(&args[1..]);
     c.env("KLAW_GPU", gpu.as_str());
@@ -1533,13 +2723,83 @@ fn run_with_gpu(args: &[&str], gpu: GpuMode, rust_root: Option<&Path>) -> R<Stri
     } else {
         c.env("KLAW_GPU_BACKEND", "off");
     }
+    if let Some(u) = effective_gpu_remote_url(gpu, gpu_remote_url) {
+        c.env("KLAW_GPU_REMOTE_URL", u);
+    } else {
+        c.env_remove("KLAW_GPU_REMOTE_URL");
+    }
+    c.env_remove(ENV_GPU_REAL_BIN);
+    c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    c.env_remove(ENV_GPU_WORKER_STDERR_ID);
+    let mut worker_log_guard: Option<TempWorkerStderrLog> = None;
     if let Some(rr) = rust_root {
         if let Some(gbin) = ensure_klaw_gpu_bin(rr, gpu) {
-            c.env("KLAW_GPU_BIN", gbin);
+            let _ = preflight_klaw_gpu_worker_once(
+                &gbin,
+                gpu,
+                effective_gpu_remote_url(gpu, gpu_remote_url),
+            );
+            if let (Some(shim_exe), Some(log_guard)) =
+                (klaw_build_worker_shim_exe(&gbin), TempWorkerStderrLog::create())
+            {
+                c.env("KLAW_GPU_BIN", &shim_exe);
+                c.env(ENV_GPU_REAL_BIN, &gbin);
+                c.env(ENV_GPU_WORKER_STDERR_LOG, &log_guard.file_path);
+                if let Some(ref fid) = log_guard.file_id {
+                    c.env(ENV_GPU_WORKER_STDERR_ID, fid);
+                }
+                worker_log_guard = Some(log_guard);
+            } else {
+                c.env("KLAW_GPU_BIN", &gbin);
+            }
         }
     }
     c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
-    run_cmd(c, None)
+    let name = format!("{:?}", c.get_program());
+    let cmd_args: Vec<String> = c
+        .get_args()
+        .map(|x| x.to_string_lossy().into_owned())
+        .collect();
+    c.stdout(Stdio::piped());
+    c.stderr(Stdio::piped());
+    let o = c.output().map_err(|x| format!("{name} 실행 실패: {x}"))?;
+    let worker_stderr = worker_log_guard
+        .as_mut()
+        .map(TempWorkerStderrLog::read_captured_bytes)
+        .unwrap_or_default();
+    drop(worker_log_guard);
+    if !o.status.success() {
+        if gpu.is_active() {
+            forward_gpu_stderr_warnings_once(&o.stderr);
+            forward_gpu_stderr_warnings_once(&worker_stderr);
+        }
+        let mut combined_err = String::from_utf8_lossy(&o.stderr).into_owned();
+        if !worker_stderr.is_empty() {
+            if !combined_err.is_empty() && !combined_err.ends_with('\n') {
+                combined_err.push('\n');
+            }
+            combined_err.push_str(&String::from_utf8_lossy(&worker_stderr));
+        }
+        let tail: String = combined_err
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!(
+            "{name} 실패 ({}): {}\n{}",
+            o.status,
+            cmd_args.join(" "),
+            tail
+        ));
+    }
+    if gpu.is_active() {
+        forward_gpu_stderr_warnings_once(&o.stderr);
+        forward_gpu_stderr_warnings_once(&worker_stderr);
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 fn cpu_count() -> i64 {
@@ -2455,6 +3715,8 @@ struct Build {
     faults_n: usize,
     rep: Option<Value>,
     gpu_sem_report: Option<Value>,
+    gpu_remote_sem_snapshot: Option<(String, Option<String>)>,
+    gpu_worker_error: Option<String>,
     typing_path: Option<PathBuf>,
     penalty: Option<(PathBuf, PathBuf)>,
     mods: Vec<Value>,
@@ -2812,7 +4074,7 @@ impl Build {
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
-            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(), emit_ran: false,
+            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, gpu_remote_sem_snapshot: None, gpu_worker_error: None, typing_path: None, penalty: None, mods: Vec::new(), emit_ran: false,
             timings: Vec::new(), tmp: None, cache_dir, _cache_lease: cache_lease, a, env,
         })
     }
@@ -5792,6 +7054,7 @@ struct SemOut {
     typing_path: PathBuf,
     rep: Value,
     gpu_report: Option<Value>,
+    gpu_remote_snapshot: Option<(String, Option<String>)>,
 }
 
 /// `--no-sem` 빌드는 sem 산출물을 만들지 않는다. 이전 빌드의 sem 산출물을 그대로 두면
@@ -5883,7 +7146,12 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
               "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
-    run_with_gpu(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>(), b.a.gpu, Some(&b.env.rust_root))?;
+    run_with_gpu(
+        &c.iter().map(|x| x.as_str()).collect::<Vec<_>>(),
+        b.a.gpu,
+        b.a.gpu_remote_url.as_deref(),
+        Some(&b.env.rust_root),
+    )?;
     let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
     if old_knp.exists() {
         let _ = fs::remove_file(&old_knp);
@@ -5891,6 +7159,13 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     let rep1 = read_json(&r1)?;
     let gpu_report = rep1.get("gpu").cloned();
     logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
+    let gpu_remote_snapshot = append_sem_gpu_logs(
+        &mut logs,
+        b.a.gpu,
+        b.a.gpu_remote_url.as_deref(),
+        gpu_report.as_ref(),
+        b.gpu_worker_error.as_deref(),
+    );
     let rep2 = rep1.clone();
     let rep = read_json(&cov)?;
     logs.push(format!("[5b junyong] 치환을 갖춘 준용 {}건의 규범을 호출 지점으로 옮김", s(&rep2, "junyong_moved")));
@@ -5911,7 +7186,158 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     let fr: Vec<String> = rep["fail_reason"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", py_str(v))).collect()).unwrap_or_default();
     logs.push(format!("        실패 사유: {}", fr.join(", ")));
-    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep, gpu_report }), logs))
+    Ok((
+        Some(SemOut {
+            penalty: (pen, pen_st),
+            typing_path: typ,
+            rep,
+            gpu_report,
+            gpu_remote_snapshot,
+        }),
+        logs,
+    ))
+}
+
+fn inspect_report_remote_fallback(gpu_report: Option<&Value>) -> Option<String> {
+    let g = gpu_report?;
+    if let Some(err) = g
+        .get("remote_error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err.to_string());
+    }
+    if g.get("remote_fallback").and_then(Value::as_bool) == Some(true) {
+        return Some("report gpu.remote_fallback=true".into());
+    }
+    if g.get("remote_executed").and_then(Value::as_i64) == Some(0)
+        && get_i(g, "earley_gpu_executed") > 0
+    {
+        return Some("report gpu.remote_executed=0".into());
+    }
+    None
+}
+
+fn append_sem_gpu_logs(
+    logs: &mut Vec<String>,
+    gpu: GpuMode,
+    configured_remote: Option<&str>,
+    gpu_report: Option<&Value>,
+    worker_err: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let report_be = gpu_report
+        .and_then(|g| g.get("backend"))
+        .and_then(Value::as_str)
+        .unwrap_or("missing");
+    let earley_exec_opt = gpu_report.map(|g| get_i(g, "earley_gpu_executed")).unwrap_or(0);
+    if !gpu.is_active()
+        && (gpu_report.is_none()
+            || (matches!(report_be, "off" | "cpu" | "none" | "") && earley_exec_opt <= 0))
+    {
+        return None;
+    }
+    let remote_desc = describe_gpu_remote(gpu, configured_remote);
+    let eff_remote = effective_gpu_remote_url(gpu, configured_remote);
+    let (mut remote_state, mut remote_err) = refresh_gpu_remote_status(gpu, configured_remote);
+    if eff_remote.is_some() {
+        if let Some(rep_fb) = inspect_report_remote_fallback(gpu_report) {
+            remote_state = "local-fallback".into();
+            remote_err = Some(match remote_err {
+                Some(prev) => format!("{prev}; {rep_fb}"),
+                None => rep_fb,
+            });
+        }
+    }
+    match gpu_report {
+        Some(g) => {
+            let prewarm_batches = get_i(g, "prewarm_batches");
+            let prewarm_sentences = get_i(g, "prewarm_sentences");
+            let earley_gpu_executed = get_i(g, "earley_gpu_executed");
+            let dag_cache_hits = get_i(g, "dag_cache_hits");
+            logs.push(format!(
+                "[5 sem][gpu] mode={}, backend={report_be}, prewarm_batches={prewarm_batches}, prewarm_sentences={prewarm_sentences}, earley_gpu_executed={earley_gpu_executed}, dag_cache_hits={dag_cache_hits}, remote={remote_desc}, remote_state={remote_state}",
+                gpu.as_str()
+            ));
+            if gpu.is_active() {
+                let mut reasons = Vec::new();
+                if matches!(report_be, "cpu" | "off" | "none" | "missing" | "") {
+                    reasons.push(format!(
+                        "활성 GPU 모드({})이나 실제 backend={report_be} 로 폴백됨",
+                        gpu.as_str()
+                    ));
+                } else if matches!(gpu, GpuMode::Cuda | GpuMode::Rocm | GpuMode::Wgpu)
+                    && report_be != gpu.as_str()
+                {
+                    reasons.push(format!(
+                        "요청 백엔드({})와 실제 backend({report_be}) 불일치",
+                        gpu.as_str()
+                    ));
+                }
+                if let Some(eff_u) = eff_remote {
+                    if remote_state == "local-fallback" {
+                        reasons.push(format!(
+                            "원격 GPU 큐({eff_u}) 미사용/로컬 폴백 실행됨 (실제 backend={report_be}): {}",
+                            remote_err.as_deref().unwrap_or("원격 폴백 감지")
+                        ));
+                    }
+                }
+                if earley_gpu_executed <= 0 {
+                    reasons.push(format!(
+                        "earley_gpu_executed={earley_gpu_executed} (GPU Earley 실제 실행 0건)"
+                    ));
+                }
+                if let Some(werr) = worker_err {
+                    reasons.push(format!("worker 점검 오류: {werr}"));
+                }
+                if !reasons.is_empty() {
+                    logs.push(format!("[5 sem][gpu] 경고: {}", reasons.join("; ")));
+                }
+            } else {
+                let mut reasons = Vec::new();
+                if !matches!(report_be, "off" | "cpu" | "none" | "") {
+                    reasons.push(format!(
+                        "--gpu off 모드이나 실제 GPU backend({report_be})가 보고됨"
+                    ));
+                }
+                if earley_gpu_executed > 0 {
+                    reasons.push(format!(
+                        "--gpu off 모드이나 earley_gpu_executed={earley_gpu_executed} (> 0) 실행됨"
+                    ));
+                }
+                if !reasons.is_empty() {
+                    logs.push(format!("[5 sem][gpu] 경고: {}", reasons.join("; ")));
+                }
+            }
+        }
+        None => {
+            logs.push(format!(
+                "[5 sem][gpu] mode={}, backend=missing, prewarm_batches=0, prewarm_sentences=0, earley_gpu_executed=0, dag_cache_hits=0, remote={remote_desc}, remote_state={remote_state}",
+                gpu.as_str()
+            ));
+            let mut msg = format!(
+                "활성 GPU 모드({})이나 klaw-sem report 에 gpu 항목이 없습니다",
+                gpu.as_str()
+            );
+            if let Some(eff_u) = eff_remote {
+                if remote_state == "local-fallback" {
+                    msg.push_str(&format!(
+                        "; 원격 GPU 큐({eff_u}) 로컬 폴백: {}",
+                        remote_err.as_deref().unwrap_or("원격 폴백 감지")
+                    ));
+                }
+            }
+            if let Some(werr) = worker_err {
+                msg.push_str(&format!("; worker 점검 오류: {werr}"));
+            }
+            logs.push(format!("[5 sem][gpu] 경고: {msg}"));
+        }
+    }
+    if eff_remote.is_some() {
+        Some((remote_state, remote_err))
+    } else {
+        None
+    }
 }
 
 fn stage_sem(b: &mut Build) -> R<bool> {
@@ -5922,6 +7348,7 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         b.typing_path = Some(s.typing_path);
         b.rep = Some(s.rep);
         b.gpu_sem_report = s.gpu_report;
+        b.gpu_remote_sem_snapshot = s.gpu_remote_snapshot;
     }
     for ln in logs {
         println!("{ln}");
@@ -6377,6 +7804,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
 
     let norm_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "norm");
     let gpu_mode = b.a.gpu;
+    let gpu_remote_ref = b.a.gpu_remote_url.as_deref();
     let rust_root_ref = &b.env.rust_root;
 
     // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
@@ -6386,7 +7814,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         if let Some(nc) = norm_cache.as_deref() {
             cmd.extend(["--cache-dir", nc]);
         }
-        let rn = run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref));
+        let rn = run_with_gpu(&cmd, gpu_mode, gpu_remote_ref, Some(rust_root_ref));
         let mut fc = Command::new(&num_bin);
         fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
         let rf = run_cmd(fc, Some(&fines_raw));
@@ -6400,7 +7828,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 if let Some(nc) = nc_ref {
                     cmd.extend(["--cache-dir", nc]);
                 }
-                run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref))
+                run_with_gpu(&cmd, gpu_mode, gpu_remote_ref, Some(rust_root_ref))
             });
             let h_fines = sc.spawn(|| {
                 let mut fc = Command::new(&num_bin);
@@ -6497,7 +7925,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
             });
             let h_chk = sc.spawn(|| {
-                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode, Some(rust_root_ref))?;
+                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode, gpu_remote_ref, Some(rust_root_ref))?;
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
             });
             (
@@ -6969,6 +8397,7 @@ fn record_dag_3way_partial_completions(
                 b.typing_path = Some(so.typing_path);
                 b.rep = Some(so.rep);
                 b.gpu_sem_report = so.gpu_report;
+                b.gpu_remote_sem_snapshot = so.gpu_remote_snapshot;
             }
             for ln in slogs {
                 println!("{ln}");
@@ -6990,6 +8419,15 @@ fn record_dag_3way_partial_completions(
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
+    // `--no-sem` 이어도 `[6 norm]` / `[7 check]` 가 `run_with_gpu` 로 GPU 워커를 사용하므로
+    // `b.a.gpu.is_active()` 이면 항상 사전 점검해 `gpu_worker_error` 를 `build_stages.json` 에 기록한다 (#1146).
+    let startup_gpu = log_gpu_startup_summary(
+        "all",
+        b.a.gpu,
+        b.a.gpu_remote_url.as_deref(),
+        &b.env.rust_root,
+    );
+    b.gpu_worker_error = startup_gpu.worker_error;
     b.prev_incomplete = is_prev_build_incomplete(&b.out);
     stage_ckpt::init_runtime(b);
     let mut stopped: Option<String> = None;
@@ -7003,6 +8441,52 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
         let st: Vec<Value> = b.timings.iter()
             .map(|(n, s_)| json!({"name": n, "seconds": py_float(*s_), "mem": mem.get(n).cloned().unwrap_or(Value::Null)}))
             .collect();
+        let eff_rem = effective_gpu_remote_url(b.a.gpu, b.a.gpu_remote_url.as_deref());
+        let worker_err_now = b.gpu_worker_error.clone().or_else(|| {
+            cached_gpu_worker_error(&b.env.rust_root, b.a.gpu, b.a.gpu_remote_url.as_deref())
+        });
+        let (mut rem_status_now, mut rem_err_now) = if eff_rem.is_some() {
+            if let Some((ref st_sem, ref err_sem)) = b.gpu_remote_sem_snapshot {
+                // `sem` 완료 직후 확정된 원격 상태를 고정해, 이후 비-GPU 단계(tables/shards/docs 등) 도중
+                // 원격 큐가 내려가더라도 `[5 sem][gpu]` 의 `remote_state` 와 모순되지 않게 한다 (#1146).
+                // 단, 후속 `run_with_gpu` 자식(norm/emit 등)이 stderr 로 실제 원격 폴백을 보고한 경우는 반영한다.
+                let mut st_now = st_sem.clone();
+                let mut err_now = err_sem.clone();
+                if let Some(rt_fb) = latest_remote_runtime_fallback() {
+                    st_now = "local-fallback".into();
+                    let need_append = err_now
+                        .as_deref()
+                        .map(|prev| !prev.contains(&rt_fb))
+                        .unwrap_or(true);
+                    if need_append {
+                        err_now = Some(match err_now {
+                            Some(prev) => format!("{prev}; {rt_fb}"),
+                            None => rt_fb,
+                        });
+                    }
+                }
+                (Some(st_now), err_now)
+            } else {
+                // `--no-sem` 빌드이거나 `sem` 이 아직 돌지 않은 경우에만 현재/종료 시점 재점검을 사용한다.
+                let (st_s, err_s) = if completed {
+                    refresh_gpu_remote_status(b.a.gpu, b.a.gpu_remote_url.as_deref())
+                } else {
+                    evaluate_gpu_remote_status(b.a.gpu, b.a.gpu_remote_url.as_deref())
+                };
+                (Some(st_s), err_s)
+            }
+        } else {
+            (None, None)
+        };
+        if eff_rem.is_some() && b.gpu_remote_sem_snapshot.is_none() {
+            if let Some(rep_fb) = inspect_report_remote_fallback(b.gpu_sem_report.as_ref()) {
+                rem_status_now = Some("local-fallback".into());
+                rem_err_now = Some(match rem_err_now {
+                    Some(prev) => format!("{prev}; {rep_fb}"),
+                    None => rep_fb,
+                });
+            }
+        }
         let v = json!({
             "stages": st,
             "stopped_at": stopped,
@@ -7010,6 +8494,10 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             "running": running,
             "cgroup_limit": cg_limit,
             "gpu_mode": b.a.gpu.as_str(),
+            "gpu_remote_url": eff_rem,
+            "gpu_remote_status": rem_status_now,
+            "gpu_remote_error": rem_err_now,
+            "gpu_worker_error": worker_err_now,
             "gpu_staging_cap_bytes": if b.a.gpu.is_active() { kmem::GPU_STAGING_MEM } else { 0 },
             "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
             "gpu_sem": b.gpu_sem_report,
@@ -7085,6 +8573,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                         b.typing_path = Some(so.typing_path);
                         b.rep = Some(so.rep);
                         b.gpu_sem_report = so.gpu_report;
+                        b.gpu_remote_sem_snapshot = so.gpu_remote_snapshot;
                     }
                     // BLK-8: 단계 완료 즉시 매니페스트를 원자적으로 flush 해 중단 후 재개 시 완료 단계를 재사용한다.
                     if let Err(x) = stage_ckpt::record_stage_after_exec(b, "emit", &emods_ckpt)
@@ -10037,6 +11526,13 @@ fn run_full(argv: &[String]) -> i32 {
             return 2;
         }
     };
+    let mut gpu_remote_url = match gpu_remote_url_from_env() {
+        Ok(u) => u,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 2;
+        }
+    };
     let mut jobs_n: i64 = 0;
     let mut lake = false;
     let mut replay = false;
@@ -10176,6 +11672,20 @@ fn run_full(argv: &[String]) -> i32 {
                 };
                 gpu_mode = m;
             }
+            "--gpu-remote-url" => {
+                let v = val!();
+                match parse_gpu_remote_url(&v) {
+                    Ok(Some(u)) => gpu_remote_url = Some(u),
+                    Ok(None) => {
+                        eprintln!("klaw-build full: --gpu-remote-url 빈 값은 허용되지 않습니다");
+                        return 2;
+                    }
+                    Err(msg) => {
+                        eprintln!("klaw-build full: {msg}");
+                        return 2;
+                    }
+                }
+            }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
                 return 2;
@@ -10211,6 +11721,11 @@ fn run_full(argv: &[String]) -> i32 {
     if lake && no_lean {
         eprintln!("[주의] --no-lean 이 지정되어 --lake 검증 태스크는 생성하지 않습니다");
     }
+    if let Err(msg) = validate_gpu_config(gpu_mode, gpu_remote_url.as_deref()) {
+        eprintln!("klaw-build full: {msg}");
+        return 2;
+    }
+    let eff_gpu_remote_opt = effective_gpu_remote_url(gpu_mode, gpu_remote_url.as_deref()).map(str::to_string);
     let snap_p = PathBuf::from(&snap);
     let out_p = PathBuf::from(&out);
     if let Err(e) = fs::create_dir_all(&out_p) {
@@ -10249,15 +11764,24 @@ fn run_full(argv: &[String]) -> i32 {
     let status_shard_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let status_shard_names_c = Arc::clone(&status_shard_names);
     let gpu_str_status = gpu_mode.as_str();
+    let gpu_remote_status = eff_gpu_remote_opt.clone();
+    let status_gpu_probe: Arc<Mutex<GpuStartupSummary>> =
+        Arc::new(Mutex::new(GpuStartupSummary::default()));
+    let status_gpu_probe_c = Arc::clone(&status_gpu_probe);
     let save_status: Arc<dyn Fn(&[Value], &str) -> R<()> + Send + Sync> = Arc::new(move |steps: &[Value], result: &str| {
         let _g = status_lock.lock().unwrap();
         let shard_names_now = status_shard_names_c.lock().unwrap().clone();
+        let gp_now = status_gpu_probe_c.lock().unwrap().clone();
         let mut st = json!({
             "driver": "rust",
             "src_hash": BUILD_SRC_HASH,
             "git_head": BUILD_GIT_HEAD,
             "snap": snap_status,
             "gpu_mode": gpu_str_status,
+            "gpu_remote_url": gpu_remote_status,
+            "gpu_remote_status": gp_now.remote_status,
+            "gpu_remote_error": gp_now.remote_error,
+            "gpu_worker_error": gp_now.worker_error,
             "steps": steps,
             "result": result,
         });
@@ -10422,10 +11946,36 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
+    if gpu_mode.is_active() {
+        if let Some(ref ev) = discovered_opt {
+            let summary = log_gpu_startup_summary(
+                "full",
+                gpu_mode,
+                gpu_remote_url.as_deref(),
+                &ev.rust_root,
+            );
+            *status_gpu_probe.lock().unwrap() = summary;
+        }
+    }
+    fn run_child_build_all(exe_bin: &Path, mut args: Vec<String>, remote: Option<&str>) -> i32 {
+        let mut cmd = Command::new(exe_bin);
+        if let Some(u) = remote {
+            args.extend(["--gpu-remote-url".into(), u.to_string()]);
+            cmd.env("KLAW_GPU_REMOTE_URL", u);
+        } else {
+            cmd.env_remove("KLAW_GPU_REMOTE_URL");
+        }
+        cmd.args(&args)
+            .status()
+            .map(|s| s.code().unwrap_or(1))
+            .unwrap_or(1)
+    }
     let mut tasks: Vec<DagTask> = Vec::new();
+    let mut child_build_outs: Vec<PathBuf> = Vec::new();
 
     // 1. law + admrul (독립 루트 작업)
     let law_out = out_p.join("law");
+    child_build_outs.push(law_out.clone());
     let exe_c = exe.clone();
     let raw_joined = raw_dirs.join(",");
     let law_out_s = law_out.to_string_lossy().into_owned();
@@ -10454,6 +12004,7 @@ fn run_full(argv: &[String]) -> i32 {
     let task_uses_gpu = gpu_mode.is_active() && !no_sem;
     let gpu_arg_s = gpu_mode.as_str().to_string();
     let gpu_law = gpu_arg_s.clone();
+    let gpu_rem_law = eff_gpu_remote_opt.clone();
     let trty_dir_opt = if !no_trty {
         let p = snap_p.join("trty").join("body");
         match has_xml_files(&p) {
@@ -10500,7 +12051,7 @@ fn run_full(argv: &[String]) -> i32 {
             if let Some(t) = trty_for_law {
                 args.extend(["--trty".into(), t]);
             }
-            Command::new(&exe_c).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+            run_child_build_all(&exe_c, args, gpu_rem_law.as_deref())
         }),
     });
     if lake_task_enabled(lake, no_lean) {
@@ -10555,6 +12106,7 @@ fn run_full(argv: &[String]) -> i32 {
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();
             prune_stale_shard_dirs(&ord_out, &[]);
+            child_build_outs.push(ord_out.clone());
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
             let ord_deleg_o = ord_deleg_path.clone();
@@ -10566,6 +12118,7 @@ fn run_full(argv: &[String]) -> i32 {
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
             let gpu_ord = gpu_arg_s.clone();
+            let gpu_rem_ord = eff_gpu_remote_opt.clone();
             tasks.push(DagTask {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
@@ -10600,7 +12153,7 @@ fn run_full(argv: &[String]) -> i32 {
                     }
                     if no_sem { args.push("--no-sem".into()); }
                     if no_lean { args.push("--no-lean".into()); }
-                    Command::new(&exe_o).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                    run_child_build_all(&exe_o, args, gpu_rem_ord.as_deref())
                 }),
             });
             if lake_task_enabled(lake, no_lean) {
@@ -10652,7 +12205,9 @@ fn run_full(argv: &[String]) -> i32 {
                 let exe_s = exe.clone();
                 let sraw = sdir.to_string_lossy().into_owned();
                 let sctx = ctx_list.join(",");
-                let sout = ord_out.join(&sname).to_string_lossy().into_owned();
+                let shard_out_p = ord_out.join(&sname);
+                child_build_outs.push(shard_out_p.clone());
+                let sout = shard_out_p.to_string_lossy().into_owned();
                 let pc_c = pc_path.clone();
                 let p00_c = p00_state.clone();
                 let date_s = date.clone();
@@ -10678,6 +12233,7 @@ fn run_full(argv: &[String]) -> i32 {
                 if !is_p00 { deps.push("ordin_p00".into()); }
                 if ord_deleg_s.is_some() { deps.push("ord_deleg".into()); }
                 let gpu_shard = gpu_arg_s.clone();
+                let gpu_rem_shard = eff_gpu_remote_opt.clone();
                 tasks.push(DagTask {
                     name: tname.clone(),
                     deps,
@@ -10717,7 +12273,7 @@ fn run_full(argv: &[String]) -> i32 {
                         }
                         if no_sem { args.push("--no-sem".into()); }
                         if no_lean { args.push("--no-lean".into()); }
-                        Command::new(&exe_s).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                        run_child_build_all(&exe_s, args, gpu_rem_shard.as_deref())
                     }),
                 });
                 if lake_task_enabled(lake, no_lean) {
@@ -10796,6 +12352,7 @@ fn run_full(argv: &[String]) -> i32 {
             }
             let doc_out = out_p.join(kind);
             let gpu_doc = gpu_arg_s.clone();
+            let gpu_rem_doc_base = eff_gpu_remote_opt.clone();
             let task_no_sem = no_sem || is_list_fallback || klaw_xml::kdocs::default_no_sem(kind);
             // 신규 스냅샷·보조 코퍼스·목록 폴백 코퍼스도 모두 Lean 검증·공리 감사에 참여시킨다 (#486).
             let task_no_lean = no_lean || is_list_fallback || klaw_xml::kdocs::default_no_lean(kind);
@@ -10862,6 +12419,7 @@ fn run_full(argv: &[String]) -> i32 {
 
             if doc_shard_dirs.is_empty() {
                 prune_stale_shard_dirs(&doc_out, &[]);
+                child_build_outs.push(doc_out.clone());
                 let doc_out_s = doc_out.to_string_lossy().into_owned();
                 let exe_d = exe.clone();
                 let ctx_d = ctx_for_kind;
@@ -10878,6 +12436,7 @@ fn run_full(argv: &[String]) -> i32 {
                 let pc_c = pc_for_kind;
                 let state_c = state_for_kind;
                 let cver_doc = cver_rt.clone();
+                let gpu_rem_doc = gpu_rem_doc_base.clone();
                 tasks.push(DagTask {
                     name: kind_s.clone(),
                     deps,
@@ -10936,7 +12495,7 @@ fn run_full(argv: &[String]) -> i32 {
                         }
                         if task_no_sem { args.push("--no-sem".into()); }
                         if task_no_lean { args.push("--no-lean".into()); }
-                        Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                        run_child_build_all(&exe_d, args, gpu_rem_doc.as_deref())
                     }),
                 });
                 if lake_task_enabled(lake, task_no_lean) {
@@ -10958,11 +12517,14 @@ fn run_full(argv: &[String]) -> i32 {
                     shard_task_names.push(tname.clone());
                     let exe_d = exe.clone();
                     let sraw = sdir.to_string_lossy().into_owned();
-                    let sout = doc_out.join(&sname).to_string_lossy().into_owned();
+                    let doc_shard_out_p = doc_out.join(&sname);
+                    child_build_outs.push(doc_shard_out_p.clone());
+                    let sout = doc_shard_out_p.to_string_lossy().into_owned();
                     let ctx_d = ctx_for_kind.clone();
                     let date_d = date.clone();
                     let kind_s = kind.to_string();
                     let gpu_shard = gpu_doc.clone();
+                    let gpu_rem_doc_shard = gpu_rem_doc_base.clone();
                     let shard_cache_dir = cache_dir.as_ref().map(|d| {
                         PathBuf::from(d)
                             .join("docs")
@@ -11038,7 +12600,7 @@ fn run_full(argv: &[String]) -> i32 {
                             }
                             if task_no_sem { args.push("--no-sem".into()); }
                             if task_no_lean { args.push("--no-lean".into()); }
-                            Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                            run_child_build_all(&exe_d, args, gpu_rem_doc_shard.as_deref())
                         }),
                     });
                     if lake_task_enabled(lake, task_no_lean) {
@@ -11164,6 +12726,41 @@ fn run_full(argv: &[String]) -> i32 {
                         if let Err(e) = save_status(&steps, "failed") { eprintln!("klaw-build full: build_status.json 실패 상태 기록 실패: {e}"); }
                         return 1;
                     }
+                }
+            }
+        }
+    }
+    if gpu_mode.is_active() {
+        let agg = aggregate_full_child_gpu_statuses(&child_build_outs);
+        let mut gp = status_gpu_probe.lock().unwrap();
+        if gp.worker_error.is_none() {
+            gp.worker_error = agg.worker_error;
+        }
+        if eff_gpu_remote_opt.is_some() {
+            let startup_was_fb = gp.remote_status.as_deref() == Some("local-fallback");
+            if agg.saw_fallback || startup_was_fb {
+                gp.remote_status = Some("local-fallback".into());
+                if gp.remote_error.is_none() {
+                    gp.remote_error = agg.remote_error;
+                } else if let (Some(prev), Some(ch_err)) =
+                    (gp.remote_error.clone(), agg.remote_error)
+                {
+                    if !prev.contains(&ch_err) {
+                        gp.remote_error = Some(format!("{prev}; {ch_err}"));
+                    }
+                }
+            } else if let Some(st_online) = agg.online_status {
+                // 모든 활성 자식이 `online(...)` 으로 완료되었으면 `lake_*` / `klaw-store merge` 이후
+                // 종료 시점 재프로빙으로 거짓 `local-fallback` 을 덮어쓰지 않고 자식 실행 결과를 보존한다 (#1146).
+                gp.remote_status = Some(st_online);
+            } else {
+                drop(gp);
+                let (st_final, err_final) =
+                    refresh_gpu_remote_status(gpu_mode, gpu_remote_url.as_deref());
+                let mut gp2 = status_gpu_probe.lock().unwrap();
+                gp2.remote_status = Some(st_final);
+                if err_final.is_some() {
+                    gp2.remote_error = err_final;
                 }
             }
         }
@@ -11615,6 +13212,7 @@ fn run_summary(argv: &[String]) -> i32 {
 }
 
 fn main() {
+    maybe_exec_gpu_worker_shim();
     let argv: Vec<String> = match std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<_, _>>() {
         Ok(v) => v,
         Err(_) => {
@@ -11660,6 +13258,9 @@ fn main() {
         return;
     }
     let a = parse_args(&argv);
+    if let Err(msg) = validate_gpu_config(a.gpu, a.gpu_remote_url.as_deref()) {
+        usage_exit(&msg);
+    }
     // Build::new 및 env_setup 보다 먼저 출력 디렉터리 잠금을 잡아 경쟁을 막는다 (#768).
     // 단순 인자·초기 검사 실패는 산출물을 건드리지 않으므로 이전 성공
     // build_stages.json 을 미완료로 덮지 않는다. 캐시 준비처럼 산출물을
@@ -12610,6 +14211,149 @@ mod tests {
             assert_eq!(parsed.gpu.backend_env(), be);
         }
         assert!(GpuMode::parse("invalid_backend").is_none());
+    }
+
+    #[test]
+    fn parse_gpu_remote_url_rejects_credentials_query_fragment_without_echoing_secret() {
+        for bad in [
+            "http://admin:SuperSecret123@127.0.0.1:18088",
+            "http://SuperSecret123@127.0.0.1:18088/api",
+            "https://admin:SuperSecret123@127.0.0.1:18088",
+            "http://127.0.0.1:18088/?token=SuperSecret123",
+            "http://127.0.0.1:18088?token=SuperSecret123",
+            "http://127.0.0.1:18088/#SuperSecret123",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://:18088",
+            "http://",
+        ] {
+            let err = parse_gpu_remote_url(bad).expect_err(&format!("must reject {bad}"));
+            assert!(
+                !err.contains("SuperSecret123"),
+                "error leaked credential/token from URL: {err}"
+            );
+        }
+        assert_eq!(
+            parse_gpu_remote_url("  ").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_gpu_remote_url("http://127.0.0.1:18088/").unwrap(),
+            Some("http://127.0.0.1:18088".into())
+        );
+        assert_eq!(
+            parse_gpu_remote_url("http://[::1]:18088/prefix/").unwrap(),
+            Some("http://[::1]:18088/prefix".into())
+        );
+        // Cue validNB-1 + Verifier #1 validNB-1: bracketed non-IPv6 literals, malformed hosts,
+        // unsupported schemes, and invalid ports must all fail without echoing raw input tokens.
+        let canary = "LeakCanary1146X";
+        for bad_extra in [
+            "http://[not-an-ip]:18088".to_string(),
+            "http://[::1%eth0]:18088".to_string(),
+            "http://[127.0.0.1]:18088".to_string(),
+            "http://::1:18088".to_string(),
+            "http://999.999.999.999:18088".to_string(),
+            "http://127.0.0.1:+18088".to_string(),
+            format!("https://{canary}.example"),
+            format!("https://{canary}.example:18088"),
+            format!("http://127.0.0.1:{canary}"),
+            format!("http://[{canary}]:18088"),
+            format!("http://[{canary}"),
+            format!("http://{canary}]:18088"),
+            format!("http://-{canary}.local:18088"),
+            format!("http://bad..{canary}:18088"),
+        ] {
+            let err =
+                parse_gpu_remote_url(&bad_extra).expect_err(&format!("must reject {bad_extra}"));
+            assert!(
+                !err.contains(canary) && !err.contains("not-an-ip"),
+                "parse_gpu_remote_url leaked raw input in error for '{bad_extra}': {err}"
+            );
+        }
+        assert_eq!(
+            parse_gpu_remote_url("http://localhost:18088/").unwrap(),
+            Some("http://localhost:18088".into())
+        );
+        assert_eq!(
+            parse_gpu_remote_url("http://gpu-queue.internal:18088").unwrap(),
+            Some("http://gpu-queue.internal:18088".into())
+        );
+    }
+
+    #[test]
+    fn probe_gpu_remote_queue_addrs_falls_back_across_multiple_resolved_addresses_and_enforces_deadline() {
+        use std::net::{SocketAddr, TcpListener};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dead_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr: SocketAddr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let live_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr: SocketAddr = live_sock.local_addr().unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        live_sock.set_nonblocking(true).unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                match live_sock.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let body = r#"{"nodes":[{"id":"n2","online":true,"gpu":true,"gpu_backend":"cuda"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let budget = std::time::Duration::from_secs(2);
+        // 1) Positive control: when first resolved address (`addrs[0]`) is online, probe succeeds.
+        let res_first_live = probe_gpu_remote_queue_addrs(
+            &[live_addr, dead_addr],
+            "multi.klaw.local:18088",
+            "",
+            Instant::now() + budget,
+            budget,
+        );
+        assert_eq!(
+            res_first_live.as_deref(),
+            Ok("cuda"),
+            "probe must succeed when first resolved address is online: {res_first_live:?}"
+        );
+
+        // 2) Negative control (Cue validNB-2): pinned `klaw-gpu` runtime connects ONLY to `addrs[0]`,
+        //    so when `addrs[0]` is closed/refused (`[dead_addr, live_addr]`), preflight MUST fail
+        //    instead of falsely reporting `Ok("cuda")` via secondary address failover.
+        let err_first_dead = probe_gpu_remote_queue_addrs(
+            &[dead_addr, live_addr],
+            "multi.klaw.local:18088",
+            "",
+            Instant::now() + budget,
+            budget,
+        )
+        .expect_err("dead first address must fail to match klaw-gpu first-address runtime");
+        assert!(
+            err_first_dead.contains(&dead_addr.to_string())
+                && err_first_dead.contains("ignored 1 secondary resolved address(es)"),
+            "expected first-address failure with secondary-ignored diagnostic, got: {err_first_dead}"
+        );
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
     }
 
     #[test]
@@ -27539,5 +29283,461 @@ fn fixture() {}
         assert_eq!(fs::read_to_string(&out_ok).unwrap().trim(), "{\"ok\":true}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (#1146 Round 3 validNB-2): `/v1/workers` 멀티 주소 프로브에서 첫 주소가 TCP 연결을
+    /// 수락한 뒤 응답을 주지 않고 침묵하거나 느리게 흘려도, 주소별 시도 예산(`connect + write + read` 합산)으로
+    /// 첫 주소를 끊고 남은 예산으로 두 번째 정상 주소에 폴오버해 `Ok("cuda")` 를 돌려줘야 한다.
+    /// 또한 전체 예산이 이미 소진된 뒤 시도조차 못한 남은 주소는 `timed out` 대신 `skipped ... budget exhausted` 로
+    /// 정확히 보고하고, DNS 해석 예산은 전체 예산의 절반 이하로 상한되어 소켓 시도 예산을 남긴다.
+    #[test]
+    fn inv10_1146_probe_gpu_remote_queue_per_addr_read_budget_and_dns_cap() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // 1) DNS 예산 상한: 전체 예산의 최대 절반(상한 1500ms, 하한 50ms)만 DNS 에 배정해 TCP/HTTP 예산을 보전한다.
+        assert_eq!(
+            gpu_remote_dns_budget(Duration::from_millis(600), Duration::from_millis(600)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            gpu_remote_dns_budget(Duration::from_millis(4000), Duration::from_millis(4000)),
+            Duration::from_millis(REMOTE_QUEUE_CONNECT_MAX_MS)
+        );
+        assert_eq!(
+            gpu_remote_dns_budget(Duration::from_millis(80), Duration::from_millis(80)),
+            Duration::from_millis(REMOTE_QUEUE_DNS_MIN_MS)
+        );
+
+        let spawn_accept_then_silent = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => held.push(stream),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, stop, h)
+        };
+
+        let spawn_online_cuda = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                let body = r#"{"nodes":[{"id":"w2","online":true,"gpu":true,"gpu_backend":"cuda"}]}"#;
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                            let mut req = [0u8; 512];
+                            let _ = stream.read(&mut req);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, stop, h)
+        };
+
+        let (silent1, stop_s1, h_s1) = spawn_accept_then_silent();
+        let (live2, stop_l2, h_l2) = spawn_online_cuda();
+
+        // 2) 양성: 첫 번째 해석 주소(`addrs[0] = live2`)가 정상 응답하면 `Ok("cuda")` 를 반환한다.
+        let total = Duration::from_millis(400);
+        let t0 = Instant::now();
+        let res_ok = probe_gpu_remote_queue_addrs(
+            &[live2, silent1],
+            "multi.local:9000",
+            "",
+            Instant::now() + total,
+            total,
+        );
+        let el_ok = t0.elapsed();
+        assert_eq!(
+            res_ok.as_deref(),
+            Ok("cuda"),
+            "healthy first address must return Ok(\"cuda\"): {res_ok:?} (elapsed={el_ok:?})"
+        );
+        assert!(
+            el_ok < Duration::from_millis(1200),
+            "first-address probe exceeded expected budget bound: {el_ok:?}"
+        );
+
+        // 3) 음성 1 (Cue validNB-2 + read 예산 상한): 첫 주소(`silent1`)가 accept 후 침묵하면
+        //    예산(`400ms`) 안에서 read timeout 으로 끊기고, 고정 `klaw-gpu` 런타임(`first-only`)과 동일하게
+        //    두 번째 주소(`live2`)로 거짓 폴오버하지 않고 `Err` 를 반환해야 한다.
+        let t1 = Instant::now();
+        let err_first_silent = probe_gpu_remote_queue_addrs(
+            &[silent1, live2],
+            "multi.local:9000",
+            "",
+            Instant::now() + total,
+            total,
+        )
+        .expect_err("silent first address must fail without try-all failover");
+        let el_first_silent = t1.elapsed();
+        assert!(
+            err_first_silent.contains(&format!("read {silent1}: timed out"))
+                && err_first_silent.contains("ignored 1 secondary resolved address(es)"),
+            "expected first-address read timeout without failover to live2, got: {err_first_silent}"
+        );
+        assert!(
+            el_first_silent < Duration::from_millis(1500),
+            "silent first address must obey total_budget bound: {el_first_silent:?}"
+        );
+
+        // 4) 음성 2 (듀얼스택 `[::1], 127.0.0.1` + IPv4-only 리스너 반례 직접 대조):
+        //    `live2` 는 `127.0.0.1:<port>` IPv4-only 리스너다. 같은 포트의 `[::1]:<port>` 가 닫혀 있을 때
+        //    DNS 순서가 `[::1, 127.0.0.1]` 이면 런타임 `klaw-gpu` 첫 주소 연결과 동일하게 `Err` 여야 하고,
+        //    순서가 `[127.0.0.1, ::1]` 이면 `Ok("cuda")` 여야 한다.
+        let v6_same_port = std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            live2.port(),
+        );
+        if std::net::TcpStream::connect_timeout(&v6_same_port, Duration::from_millis(80)).is_err()
+        {
+            let dual_v6_first = probe_gpu_remote_queue_addrs(
+                &[v6_same_port, live2],
+                &format!("localhost:{}", live2.port()),
+                "",
+                Instant::now() + total,
+                total,
+            );
+            assert!(
+                dual_v6_first.is_err(),
+                "dual-stack [::1, 127.0.0.1] against IPv4-only listener must fail like klaw-gpu runtime: {dual_v6_first:?}"
+            );
+            let dual_v4_first = probe_gpu_remote_queue_addrs(
+                &[live2, v6_same_port],
+                &format!("localhost:{}", live2.port()),
+                "",
+                Instant::now() + total,
+                total,
+            );
+            assert_eq!(dual_v4_first.as_deref(), Ok("cuda"));
+        }
+
+        // 5) 예산 소진 뒤 미시도 주소 표기: 이미 만료된 deadline 으로 호출하면 시도하지 않은 주소를
+        //    거짓 `{addr}: timed out` 으로 적지 않고 `skipped ... resolved address(es)` 로 기록한다.
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err_skip = probe_gpu_remote_queue_addrs(
+            &[silent1, live2],
+            "multi.local:9000",
+            "",
+            expired,
+            total,
+        )
+        .expect_err("expired deadline must fail");
+        assert!(
+            err_skip.contains("skipped 2 resolved address(es): probe budget (400ms) exhausted")
+                && !err_skip.contains(&format!("{live2}: timed out")),
+            "untried addresses must be reported as skipped, got: {err_skip}"
+        );
+
+        stop_s1.store(true, Ordering::Relaxed);
+        stop_l2.store(true, Ordering::Relaxed);
+        let _ = h_s1.join();
+        let _ = h_l2.join();
+    }
+
+    /// INV-10 (#1146 Round 3 validNB-1): `aggregate_full_child_gpu_statuses` 는 `law` 뿐 아니라
+    /// `ordin`(단일/샤드) 및 `kdocs`(단일/샤드) 자식 전체의 `build_stages.json` 을 합산해
+    /// 어느 한 자식이라도 `local-fallback` 이면 `saw_fallback=true` 와 첫 오류 메시지를 보존한다.
+    #[test]
+    fn inv10_1146_aggregate_full_child_gpu_statuses_covers_ordin_and_kdocs_shards() {
+        let dir = mk_temp_dir("inv10_1146_agg_full_children");
+        let law_d = dir.join("law");
+        let ord_p00 = dir.join("ordin").join("p00");
+        let ord_p01 = dir.join("ordin").join("p01");
+        let doc_prec = dir.join("prec");
+        for d in [&law_d, &ord_p00, &ord_p01, &doc_prec] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            law_d.join("build_stages.json"),
+            r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            ord_p00.join("build_stages.json"),
+            r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            ord_p01.join("build_stages.json"),
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"ordin_p01 queue dropped","gpu_worker_error":"ordin_p01 worker hiccup"}"#,
+        )
+        .unwrap();
+        fs::write(
+            doc_prec.join("build_stages.json"),
+            r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#,
+        )
+        .unwrap();
+
+        let children = vec![law_d.clone(), ord_p00.clone(), ord_p01.clone(), doc_prec.clone()];
+        let agg = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg.saw_fallback, "ordin shard fallback must propagate to full summary");
+        assert_eq!(agg.remote_error.as_deref(), Some("ordin_p01 queue dropped"));
+        assert_eq!(agg.worker_error.as_deref(), Some("ordin_p01 worker hiccup"));
+
+        // 양성 대조: 모든 자식이 `online(cuda)` 이면 `saw_fallback=false` 이고 `online_status=Some("online(cuda)")`.
+        fs::write(
+            ord_p01.join("build_stages.json"),
+            r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#,
+        )
+        .unwrap();
+        let agg_ok = aggregate_full_child_gpu_statuses(&children);
+        assert!(!agg_ok.saw_fallback);
+        assert_eq!(agg_ok.online_status.as_deref(), Some("online(cuda)"));
+        assert!(agg_ok.remote_error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (#1146 Round 3 validNB-1, Cue M7): `aggregate_full_child_gpu_statuses` 는
+    /// `run_full` 이 `child_build_outs` 에 넣는 순서(`law` → `ordin` 샤드 → `kdocs` 단일·샤드)를
+    /// 끝까지 순회해야 한다. 특히 `prec` 샤드(`prec/p00`, `prec/p01`)처럼 목록 뒤쪽에 놓인
+    /// `kdocs` 자식이 유일한 `local-fallback` 인 경우에도 `saw_fallback`·첫 오류가 전파되어야
+    /// 하며, 앞 3개 자식만 보는 절단 뮤턴트(예: `take(3)`)는 이 테스트에서 실패한다.
+    #[test]
+    fn inv10_1146_aggregate_full_child_gpu_statuses_kdocs_shard_fallback() {
+        let dir = mk_temp_dir("inv10_1146_agg_kdocs_shards");
+        let law_d = dir.join("law");
+        let ord_p00 = dir.join("ordin").join("p00");
+        let ord_p01 = dir.join("ordin").join("p01");
+        let doc_single = dir.join("detc");
+        let prec_p00 = dir.join("prec").join("p00");
+        let prec_p01 = dir.join("prec").join("p01");
+        // `run_full` 의 child_build_outs 푸시 순서와 같은 순서로 목록을 만든다.
+        let children = vec![
+            law_d.clone(),
+            ord_p00.clone(),
+            ord_p01.clone(),
+            doc_single.clone(),
+            prec_p00.clone(),
+            prec_p01.clone(),
+        ];
+        for d in &children {
+            fs::create_dir_all(d).unwrap();
+        }
+        let online = r#"{"gpu_remote_status":"online(cuda)","gpu_remote_error":null,"gpu_worker_error":null}"#;
+        let write_stages = |d: &Path, body: &str| fs::write(d.join("build_stages.json"), body).unwrap();
+        for d in &children {
+            write_stages(d, online);
+        }
+
+        // 0) 전 자식 온라인 양성 대조: 폴백 없음, online 상태 보존.
+        let agg_ok = aggregate_full_child_gpu_statuses(&children);
+        assert!(!agg_ok.saw_fallback);
+        assert_eq!(agg_ok.online_status.as_deref(), Some("online(cuda)"));
+        assert!(agg_ok.remote_error.is_none());
+        assert!(agg_ok.worker_error.is_none());
+
+        // 1) 유일한 폴백이 목록 마지막 `kdocs` 샤드(`prec/p01`)에 있는 경우.
+        //    앞 3개 자식(law·ordin/p00·ordin/p01)만 훑는 절단 뮤턴트는 여기서 saw_fallback=false 로 실패한다.
+        assert!(children.len() > 3);
+        assert_eq!(children.iter().position(|p| p == &prec_p01), Some(children.len() - 1));
+        write_stages(
+            &prec_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p01 queue dropped","gpu_worker_error":"prec_p01 worker hiccup"}"#,
+        );
+        let agg_last = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_last.saw_fallback, "kdocs shard fallback at tail must propagate");
+        assert_eq!(agg_last.remote_error.as_deref(), Some("prec_p01 queue dropped"));
+        assert_eq!(agg_last.worker_error.as_deref(), Some("prec_p01 worker hiccup"));
+        assert_eq!(agg_last.online_status.as_deref(), Some("online(cuda)"));
+
+        // 2) 앞 `kdocs` 샤드(`prec/p00`)만 폴백이고 뒤 샤드가 온라인이어도 폴백은 지워지지 않는다.
+        write_stages(&prec_p01, online);
+        write_stages(
+            &prec_p00,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p00 queue dropped","gpu_worker_error":null}"#,
+        );
+        let agg_head = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_head.saw_fallback, "kdocs shard fallback must not be cleared by later online shard");
+        assert_eq!(agg_head.remote_error.as_deref(), Some("prec_p00 queue dropped"));
+        assert!(agg_head.worker_error.is_none());
+
+        // 3) ordin 샤드와 마지막 kdocs 샤드가 모두 폴백이면 먼저 순회한 ordin 오류를 보존하고,
+        //    worker_error 는 자식 순서상 첫 비어 있지 않은 값(prec)을 유지한다.
+        write_stages(
+            &ord_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"ordin_p01 queue dropped","gpu_worker_error":null}"#,
+        );
+        write_stages(
+            &prec_p01,
+            r#"{"gpu_remote_status":"local-fallback","gpu_remote_error":"prec_p01 queue dropped","gpu_worker_error":"prec_p01 worker hiccup"}"#,
+        );
+        let agg_both = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_both.saw_fallback);
+        assert_eq!(agg_both.remote_error.as_deref(), Some("ordin_p01 queue dropped"));
+        assert_eq!(agg_both.worker_error.as_deref(), Some("prec_p01 worker hiccup"));
+
+        // 4) 마지막 kdocs 샤드의 `build_stages.json` 이 없어도(미생성/제거) 앞 자식 폴백은 유지되고 패닉하지 않는다.
+        write_stages(&ord_p01, online);
+        let _ = fs::remove_file(prec_p01.join("build_stages.json"));
+        let agg_missing = aggregate_full_child_gpu_statuses(&children);
+        assert!(agg_missing.saw_fallback);
+        assert_eq!(agg_missing.remote_error.as_deref(), Some("prec_p00 queue dropped"));
+        assert!(agg_missing.worker_error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_1146_worker_sidecar_log_preempted_symlink_retry_and_permissions() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "klaw_test_1146_sidecar_sym_{}_{}",
+            std::process::id(),
+            worker_sidecar_random_hex_128()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sentinel = "VICTIM_SENTINEL_MUST_NOT_BE_TRUNCATED_OR_APPENDED\n";
+        let victim = root.join("victim.txt");
+        fs::write(&victim, sentinel).unwrap();
+        let dangling_target = root.join("dangling_never_created.txt");
+
+        // 1) Direct file helper negative controls: pre-planted symlink (live or dangling) must
+        //    fail with AlreadyExists (`O_CREAT | O_EXCL`) without truncating or creating target.
+        let direct_sym = root.join("direct_file_sym.log");
+        symlink(&victim, &direct_sym).unwrap();
+        let err_live = create_exclusive_sidecar_file(&direct_sym).unwrap_err();
+        assert_eq!(err_live.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+
+        let direct_dangling = root.join("direct_dangling_sym.log");
+        symlink(&dangling_target, &direct_dangling).unwrap();
+        let err_dangling = create_exclusive_sidecar_file(&direct_dangling).unwrap_err();
+        assert_eq!(err_dangling.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists());
+
+        // 2) Candidate-chain preemption: candidates 0..=3 are pre-planted (symlink to victim,
+        //    dangling symlink, existing regular file, and pre-planted directory containing a
+        //    symlink `stderr.log -> victim`). `create_from_candidates` must skip all 4 without
+        //    touching `victim` and succeed on candidate 4 with 0700 dir + 0600 file.
+        let cand0_sym = root.join("cand0_sym_to_victim");
+        symlink(&victim, &cand0_sym).unwrap();
+        let cand1_dangling = root.join("cand1_dangling_sym");
+        symlink(&dangling_target, &cand1_dangling).unwrap();
+        let cand2_reg = root.join("cand2_existing_file");
+        fs::write(&cand2_reg, "EXISTING_REG_CONTENT\n").unwrap();
+        let cand3_dir = root.join("cand3_preplanted_dir");
+        fs::create_dir(&cand3_dir).unwrap();
+        fs::set_permissions(&cand3_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&victim, cand3_dir.join("stderr.log")).unwrap();
+        let cand4_fresh = root.join("cand4_fresh_private");
+
+        // All-preempted exhaustion fails closed without touching victim.
+        assert!(TempWorkerStderrLog::create_from_candidates(vec![
+            cand0_sym.clone(),
+            cand1_dangling.clone(),
+            cand2_reg.clone(),
+            cand3_dir.clone(),
+        ])
+        .is_none());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+
+        // With an unpreempted fallback candidate, alternate path `cand4_fresh` is selected.
+        let mut guard = TempWorkerStderrLog::create_from_candidates(vec![
+            cand0_sym.clone(),
+            cand1_dangling.clone(),
+            cand2_reg.clone(),
+            cand3_dir.clone(),
+            cand4_fresh.clone(),
+        ])
+        .expect("must fall over to unpreempted candidate");
+        assert_eq!(guard.dir, cand4_fresh);
+        assert_eq!(guard.file_path, cand4_fresh.join("stderr.log"));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+        assert_eq!(fs::read_to_string(&cand2_reg).unwrap(), "EXISTING_REG_CONTENT\n");
+
+        let dir_meta = fs::symlink_metadata(&guard.dir).unwrap();
+        assert!(dir_meta.file_type().is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let file_meta = fs::symlink_metadata(&guard.file_path).unwrap();
+        assert!(file_meta.file_type().is_file());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(file_meta.nlink(), 1);
+
+        // 3) Shim opener negative & positive controls:
+        //    - Rejects symlink to victim, dangling symlink, hardlinked file (nlink == 2),
+        //      mismatched inode ID, permissive 0644 file under expected_id, directory, and missing path.
+        assert!(open_verified_worker_stderr_log(&direct_sym, None).is_none());
+        assert!(open_verified_worker_stderr_log(&direct_dangling, None).is_none());
+        assert!(open_verified_worker_stderr_log(&cand3_dir.join("stderr.log"), None).is_none());
+        assert!(open_verified_worker_stderr_log(&guard.dir, None).is_none());
+        assert!(open_verified_worker_stderr_log(&root.join("missing.log"), None).is_none());
+
+        let hardlink_p = root.join("hardlink_victim.log");
+        fs::hard_link(&victim, &hardlink_p).unwrap();
+        assert!(open_verified_worker_stderr_log(&hardlink_p, None).is_none());
+
+        let permissive_p = root.join("permissive_0644.log");
+        fs::write(&permissive_p, "").unwrap();
+        fs::set_permissions(&permissive_p, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_meta = fs::symlink_metadata(&permissive_p).unwrap();
+        let perm_id = format!("{}:{}", perm_meta.dev(), perm_meta.ino());
+        assert!(open_verified_worker_stderr_log(&permissive_p, Some(&perm_id)).is_none());
+        assert!(open_verified_worker_stderr_log(&guard.file_path, Some("0:0")).is_none());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+
+        // Positive control: verified sidecar file opens for append and parent fd reads it back.
+        let mut shim_f =
+            open_verified_worker_stderr_log(&guard.file_path, guard.file_id.as_deref())
+                .expect("valid 0600 sidecar must open");
+        writeln!(
+            shim_f,
+            "klaw-gpu remote: POST /v1/jobs HTTP 503; local fallback for 60s"
+        )
+        .unwrap();
+        shim_f.flush().unwrap();
+        drop(shim_f);
+        let captured = String::from_utf8(guard.read_captured_bytes()).unwrap();
+        assert_eq!(
+            captured,
+            "klaw-gpu remote: POST /v1/jobs HTTP 503; local fallback for 60s\n"
+        );
+
+        let created_dir = guard.dir.clone();
+        let created_file = guard.file_path.clone();
+        drop(guard);
+        assert!(fs::symlink_metadata(&created_file).is_err());
+        assert!(fs::symlink_metadata(&created_dir).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

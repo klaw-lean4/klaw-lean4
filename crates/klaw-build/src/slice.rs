@@ -672,6 +672,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
             return 2;
         }
     };
+    let mut gpu_remote_url = match crate::gpu_remote_url_from_env() {
+        Ok(u) => u,
+        Err(msg) => {
+            eprintln!("klaw-build slice: {msg}");
+            return 2;
+        }
+    };
     let mut down = false;
     let mut dry_run = false;
     let mut lake = false;
@@ -716,6 +723,24 @@ pub fn run_slice(argv: &[String]) -> i32 {
                 };
                 gpu_mode = m;
             }
+            "--gpu-remote-url" => {
+                i += 1;
+                let Some(v) = argv.get(i) else {
+                    eprintln!("klaw-build slice: --gpu-remote-url 인자가 필요합니다 (http://<host>[:port])");
+                    return 2;
+                };
+                match crate::parse_gpu_remote_url(v) {
+                    Ok(Some(u)) => gpu_remote_url = Some(u),
+                    Ok(None) => {
+                        eprintln!("klaw-build slice: --gpu-remote-url 빈 값은 허용되지 않습니다");
+                        return 2;
+                    }
+                    Err(msg) => {
+                        eprintln!("klaw-build slice: {msg}");
+                        return 2;
+                    }
+                }
+            }
             "--down" => down = true,
             "--dry-run" => dry_run = true,
             "--lake" => lake = true,
@@ -753,6 +778,10 @@ pub fn run_slice(argv: &[String]) -> i32 {
         );
         return 2;
     };
+    if let Err(msg) = crate::validate_gpu_config(gpu_mode, gpu_remote_url.as_deref()) {
+        eprintln!("klaw-build slice: {msg}");
+        return 2;
+    }
     if !dry_run && out.is_none() {
         eprintln!("klaw-build slice: --dry-run 이 아니면 --out <DIR> 이 필요합니다");
         return 2;
@@ -898,7 +927,12 @@ pub fn run_slice(argv: &[String]) -> i32 {
     if let Some(sd) = &store_dir {
         args.extend(["--store".into(), sd.clone()]);
     }
+    let eff_gpu_remote =
+        crate::effective_gpu_remote_url(gpu_mode, gpu_remote_url.as_deref()).map(str::to_string);
     args.extend(["--gpu".into(), gpu_mode.as_str().into()]);
+    if let Some(ref u) = eff_gpu_remote {
+        args.extend(["--gpu-remote-url".into(), u.clone()]);
+    }
     if no_sem {
         args.push("--no-sem".into());
     }
@@ -907,7 +941,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
     }
 
     let t0 = Instant::now();
-    let rc_build = Command::new(&exe)
+    let mut build_cmd = Command::new(&exe);
+    if let Some(ref u) = eff_gpu_remote {
+        build_cmd.env("KLAW_GPU_REMOTE_URL", u);
+    } else {
+        build_cmd.env_remove("KLAW_GPU_REMOTE_URL");
+    }
+    let rc_build = build_cmd
         .args(&args)
         .status()
         .map(|s| s.code().unwrap_or(1))
@@ -926,6 +966,16 @@ pub fn run_slice(argv: &[String]) -> i32 {
         final_rc = rc_lake;
     }
 
+    let child_stages: Option<Value> = fs::read_to_string(build_out.join("build_stages.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let child_gpu_field = |k: &str| -> Value {
+        child_stages
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     let mut status = json!({
         "driver": "rust",
         "mode": "slice",
@@ -939,6 +989,11 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "context_count": ctx.len(),
         "date": eff_date,
         "detc": base_detc,
+        "gpu_mode": gpu_mode.as_str(),
+        "gpu_remote_url": eff_gpu_remote,
+        "gpu_remote_status": child_gpu_field("gpu_remote_status"),
+        "gpu_remote_error": child_gpu_field("gpu_remote_error"),
+        "gpu_worker_error": child_gpu_field("gpu_worker_error"),
         "steps": steps,
         "result": if final_rc == 0 { "ok" } else { "failed" },
     });
