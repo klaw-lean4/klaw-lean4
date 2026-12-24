@@ -128,10 +128,37 @@ impl GpuMode {
     }
 }
 
+fn is_valid_gpu_remote_reg_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // 숫자와 점으로만 이루어진 문자열이 유효한 IPv4 가 아니면(예: 999.1.1.1, 127..1) 거부한다.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
 /// 원격 GPU 큐 URL(`http://<host>[:port][/...]`)을 정규화하고 검증한다 (#1146).
 /// `klaw-gpu` 원격 클라이언트(`remote.rs`)가 `http://` 만 수용하고 나머지를 조용히 버리므로,
-/// 스킴 누락·비지원 스킴(`https://` 등)·빈 호스트·공백/제어 문자 및 자격증명/쿼리/프래그먼트(`@`, `?`, `#`)는
-/// 즉시 오류로 거부하며 비밀값이 오류 문자열·로그·상태 JSON 에 노출되지 않도록 원문을 에코하지 않는다 (INV-03).
+/// 스킴 누락·비지원 스킴(`https://` 등)·빈 호스트·유효하지 않은 대괄호 IPv6 리터럴(`[not-an-ip]` 등)·
+/// 잘못된 호스트/포트 형식·공백/제어 문자 및 자격증명/쿼리/프래그먼트(`@`, `?`, `#`)는 즉시 오류로 거부하며,
+/// 비밀값이 오류 문자열·로그·상태 JSON 에 노출되지 않도록 어떤 분기에서도 원문을 에코하지 않는다 (INV-03).
 pub(crate) fn parse_gpu_remote_url(raw: &str) -> Result<Option<String>, String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -147,61 +174,70 @@ pub(crate) fn parse_gpu_remote_url(raw: &str) -> Result<Option<String>, String> 
         return Err("잘못된 GPU 원격 큐 URL: 공백이나 제어 문자는 허용되지 않습니다".into());
     }
     let Some(rest) = t.strip_prefix("http://") else {
-        return Err(format!(
-            "잘못된 GPU 원격 큐 URL '{t}': 'http://<host>[:port]' 형식만 지원합니다"
-        ));
+        return Err("잘못된 GPU 원격 큐 URL: 'http://<host>[:port]' 형식만 지원합니다".into());
     };
     let host_port = rest.split('/').next().unwrap_or("");
     if host_port.is_empty() || host_port.starts_with(':') {
-        return Err(format!(
-            "잘못된 GPU 원격 큐 URL '{t}': 호스트 이름이 비어 있습니다"
-        ));
+        return Err("잘못된 GPU 원격 큐 URL: 호스트 이름이 비어 있습니다".into());
     }
     let port_opt = if let Some(after_open) = host_port.strip_prefix('[') {
         let Some((ipv6_host, tail)) = after_open.split_once(']') else {
-            return Err(format!(
-                "잘못된 GPU 원격 큐 URL '{t}': 닫히지 않은 IPv6 대괄호 호스트입니다"
-            ));
+            return Err("잘못된 GPU 원격 큐 URL: 닫히지 않은 IPv6 대괄호 호스트입니다".into());
         };
         if ipv6_host.is_empty() {
-            return Err(format!(
-                "잘못된 GPU 원격 큐 URL '{t}': 호스트 이름이 비어 있습니다"
-            ));
+            return Err("잘못된 GPU 원격 큐 URL: 호스트 이름이 비어 있습니다".into());
+        }
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(
+                "잘못된 GPU 원격 큐 URL: 대괄호 호스트는 유효한 IPv6 주소 리터럴이어야 합니다".into(),
+            );
         }
         if tail.is_empty() {
             None
         } else if let Some(p) = tail.strip_prefix(':') {
             Some(p)
         } else {
-            return Err(format!(
-                "잘못된 GPU 원격 큐 URL '{t}': 잘못된 호스트/포트 구분입니다"
-            ));
+            return Err("잘못된 GPU 원격 큐 URL: 잘못된 호스트/포트 구분입니다".into());
         }
     } else {
-        if host_port.contains(']') {
-            return Err(format!(
-                "잘못된 GPU 원격 큐 URL '{t}': 잘못된 호스트 형식입니다"
-            ));
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
         }
         match host_port.split_once(':') {
             Some((h, p)) => {
-                if h.is_empty() || p.contains(':') {
-                    return Err(format!(
-                        "잘못된 GPU 원격 큐 URL '{t}': 잘못된 호스트/포트 형식입니다"
-                    ));
+                if p.contains(':') {
+                    return Err(
+                        "잘못된 GPU 원격 큐 URL: IPv6 호스트는 대괄호('[::1]')로 감싸야 합니다"
+                            .into(),
+                    );
+                }
+                if !is_valid_gpu_remote_reg_host(h) {
+                    return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
                 }
                 Some(p)
             }
-            None => None,
+            None => {
+                if !is_valid_gpu_remote_reg_host(host_port) {
+                    return Err("잘못된 GPU 원격 큐 URL: 호스트 이름 형식이 올바르지 않습니다".into());
+                }
+                None
+            }
         }
     };
     if let Some(port_s) = port_opt {
+        if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                "잘못된 GPU 원격 큐 URL: 포트 번호가 올바르지 않습니다 (1..=65535 범위의 정수만 허용)"
+                    .into(),
+            );
+        }
         match port_s.parse::<u16>() {
             Ok(p) if p > 0 => {}
             _ => {
-                return Err(format!(
-                    "잘못된 GPU 원격 큐 URL '{t}': 포트 번호가 올바르지 않습니다 ('{port_s}')"
-                ));
+                return Err(
+                    "잘못된 GPU 원격 큐 URL: 포트 번호가 올바르지 않습니다 (1..=65535 범위의 정수만 허용)"
+                        .into(),
+                );
             }
         }
     }
@@ -1608,12 +1644,110 @@ fn run(args: &[&str]) -> R<String> {
     run_cmd(c, None)
 }
 
-fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
-    if let Ok(ov) = std::env::var("KLAW_GPU_BIN") {
-        let p = PathBuf::from(ov.trim());
-        if is_exec(&p) {
-            return Some(p);
+const ENV_GPU_REAL_BIN: &str = "KLAW_GPU_REAL_BIN";
+const ENV_GPU_WORKER_STDERR_LOG: &str = "KLAW_GPU_WORKER_STDERR_LOG";
+
+fn is_same_executable(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn resolve_env_klaw_gpu_override() -> Option<PathBuf> {
+    let cur_exe = std::env::current_exe().ok();
+    for var_name in [ENV_GPU_REAL_BIN, "KLAW_GPU_BIN"] {
+        if let Ok(ov) = std::env::var(var_name) {
+            let p = PathBuf::from(ov.trim());
+            if !p.as_os_str().is_empty()
+                && is_exec(&p)
+                && cur_exe
+                    .as_deref()
+                    .map(|ce| !is_same_executable(ce, &p))
+                    .unwrap_or(true)
+            {
+                return Some(p);
+            }
         }
+    }
+    None
+}
+
+/// 고정 `ksem-front` (`gpu_client.rs`)가 `$KLAW_GPU_BIN worker` 의 `stderr` 를 `Stdio::null()` 로 버리고
+/// 고정 `klaw-gpu` (`remote.rs`)는 원격 전송 실패·검증 불일치를 worker `stderr` 로만 기록하므로,
+/// `run_with_gpu` 가 `KLAW_GPU_BIN` 을 `klaw-build` 자신으로 감싸고 `worker` 호출 시 fd 2 를
+/// 임시 sidecar 로그 파일에 연결한 채 실제 `klaw-gpu` 바이너리로 즉시 `exec` 한다 (#1146 Cue BLK-1).
+fn maybe_exec_gpu_worker_shim() {
+    let mut args_os = std::env::args_os();
+    let _prog = args_os.next();
+    let Some(first) = args_os.next() else {
+        return;
+    };
+    if first != "worker" {
+        return;
+    }
+    let Some(real_os) = std::env::var_os(ENV_GPU_REAL_BIN).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let real_bin = PathBuf::from(&real_os);
+    if let Ok(cur) = std::env::current_exe() {
+        if is_same_executable(&cur, &real_bin) {
+            eprintln!("klaw-build worker shim: KLAW_GPU_REAL_BIN points to klaw-build itself");
+            std::process::exit(127);
+        }
+    }
+    let log_path_opt = std::env::var_os(ENV_GPU_WORKER_STDERR_LOG)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut c = Command::new(&real_bin);
+    c.arg("worker").args(args_os);
+    c.env("KLAW_GPU_BIN", &real_bin);
+    c.env_remove(ENV_GPU_REAL_BIN);
+    c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    c.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    if let Some(lp) = log_path_opt {
+        match fs::OpenOptions::new().create(true).append(true).open(&lp) {
+            Ok(f) => {
+                c.stderr(Stdio::from(f));
+            }
+            Err(_) => {
+                c.stderr(Stdio::inherit());
+            }
+        }
+    } else {
+        c.stderr(Stdio::inherit());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = c.exec();
+        eprintln!(
+            "klaw-build worker shim exec failed ({}): {err}",
+            real_bin.display()
+        );
+        std::process::exit(127);
+    }
+    #[cfg(not(unix))]
+    {
+        match c.status() {
+            Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!(
+                    "klaw-build worker shim spawn failed ({}): {err}",
+                    real_bin.display()
+                );
+                std::process::exit(127);
+            }
+        }
+    }
+}
+
+fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
+    if let Some(p) = resolve_env_klaw_gpu_override() {
+        return Some(p);
     }
     let exe_name = format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX);
     for cand in [
@@ -1632,12 +1766,6 @@ fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
 fn ensure_klaw_gpu_bin(rust_root: &Path, gpu: GpuMode) -> Option<PathBuf> {
     if !gpu.is_active() {
         return None;
-    }
-    if let Ok(env_bin) = std::env::var("KLAW_GPU_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if !p.as_os_str().is_empty() && is_exec(&p) {
-            return Some(p);
-        }
     }
     if let Some(p) = find_existing_klaw_gpu_bin(rust_root) {
         return Some(p);
@@ -1905,7 +2033,6 @@ fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
 const REMOTE_QUEUE_PROBE_BUDGET_MS: u64 = 3000;
 const REMOTE_QUEUE_CONNECT_MAX_MS: u64 = 1500;
 const REMOTE_QUEUE_DNS_MIN_MS: u64 = 50;
-const REMOTE_QUEUE_ATTEMPT_MIN_MS: u64 = 80;
 const REMOTE_QUEUE_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 fn gpu_remote_dns_budget(
@@ -2001,6 +2128,10 @@ fn probe_gpu_remote_queue_live(base_url: &str) -> Result<String, String> {
     probe_gpu_remote_queue_addrs(&addrs, hostport, &prefix, deadline, total_budget)
 }
 
+/// 고정 `klaw-gpu` 런타임(`klaw-verify` `crates/klaw-gpu/src/remote.rs:69-75`)은
+/// `to_socket_addrs()?.next()` 로 첫 번째 해석 주소(`addrs[0]`)에만 연결한다.
+/// 따라서 preflight/재점검 프로브도 정확히 `addrs[0]` 만 점검해 듀얼스택 DNS(`[::1], 127.0.0.1` + IPv4-only 리스너 등)에서
+/// `try-all` 폴오버로 거짓 `online(...)` 을 보고하는 불일치를 원천 차단한다 (#1146 Cue validNB-2).
 fn probe_gpu_remote_queue_addrs(
     addrs: &[std::net::SocketAddr],
     hostport: &str,
@@ -2009,158 +2140,152 @@ fn probe_gpu_remote_queue_addrs(
     total_budget: std::time::Duration,
 ) -> Result<String, String> {
     use std::net::TcpStream;
+    let Some(addr) = addrs.first() else {
+        return Err(format!("no reachable address for {hostport}"));
+    };
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(format!(
+            "skipped {} resolved address(es): probe budget ({}ms) exhausted",
+            addrs.len(),
+            total_budget.as_millis()
+        ));
+    };
     let req = format!(
         "GET {prefix}/v1/workers HTTP/1.1\r\nHost: {hostport}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-
-    let mut addr_errs: Vec<String> = Vec::new();
-    for (idx, addr) in addrs.iter().enumerate() {
-        let Some(rem) = deadline
+    let attempt_budget = rem;
+    let attempt_deadline = (Instant::now() + attempt_budget).min(deadline);
+    let per_connect_cap = std::time::Duration::from_millis(REMOTE_QUEUE_CONNECT_MAX_MS);
+    let connect_budget = attempt_budget.min(per_connect_cap);
+    let attempt_ms = attempt_budget.as_millis();
+    let attempt_remaining = |op: &str| -> Result<std::time::Duration, String> {
+        attempt_deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-        else {
-            let skipped = addrs.len() - idx;
-            addr_errs.push(format!(
-                "skipped {skipped} remaining address(es): probe budget ({}ms) exhausted",
-                total_budget.as_millis()
-            ));
-            break;
-        };
-        let left_addrs = (addrs.len() - idx).max(1) as u32;
-        let attempt_budget = (rem / left_addrs)
-            .max(std::time::Duration::from_millis(REMOTE_QUEUE_ATTEMPT_MIN_MS))
-            .min(rem);
-        let attempt_deadline = (Instant::now() + attempt_budget).min(deadline);
-        let per_connect_cap = std::time::Duration::from_millis(REMOTE_QUEUE_CONNECT_MAX_MS);
-        let connect_budget = attempt_budget.min(per_connect_cap);
-        let attempt_ms = attempt_budget.as_millis();
-        let attempt_remaining = |op: &str| -> Result<std::time::Duration, String> {
-            attempt_deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| format!("{op} {addr}: timed out after {attempt_ms}ms"))
-        };
+            .ok_or_else(|| format!("{op} {addr}: timed out after {attempt_ms}ms"))
+    };
 
-        let attempt = (|| -> Result<String, String> {
-            let mut s = TcpStream::connect_timeout(addr, connect_budget)
-                .map_err(|e| format!("connect {addr}: {e}"))?;
-            let w_rem = attempt_remaining("write")?;
-            let _ = s.set_write_timeout(Some(w_rem));
-            s.write_all(req.as_bytes())
-                .and_then(|_| s.flush())
-                .map_err(|e| format!("write {addr}: {e}"))?;
+    let attempt = (|| -> Result<String, String> {
+        let mut s = TcpStream::connect_timeout(addr, connect_budget)
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let w_rem = attempt_remaining("write")?;
+        let _ = s.set_write_timeout(Some(w_rem));
+        s.write_all(req.as_bytes())
+            .and_then(|_| s.flush())
+            .map_err(|e| format!("write {addr}: {e}"))?;
 
-            let mut resp: Vec<u8> = Vec::with_capacity(1024);
-            let mut hdr_end: Option<usize> = None;
-            let mut content_len: Option<usize> = None;
-            let mut buf = [0u8; 8192];
-            loop {
-                let r_rem = attempt_remaining("read")?;
-                let _ = s.set_read_timeout(Some(r_rem));
-                match s.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if resp.len().saturating_add(n) > REMOTE_QUEUE_MAX_BODY_BYTES {
-                            return Err("/v1/workers response exceeded 4MiB cap".into());
-                        }
-                        resp.extend_from_slice(&buf[..n]);
-                        if hdr_end.is_none() {
-                            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-                                hdr_end = Some(pos);
-                                let head_str = String::from_utf8_lossy(&resp[..pos]);
-                                content_len = head_str.lines().find_map(|l| {
-                                    let (k, v) = l.split_once(':')?;
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        v.trim().parse::<usize>().ok()
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if let Some(cl) = content_len {
-                                    if cl > REMOTE_QUEUE_MAX_BODY_BYTES {
-                                        return Err("/v1/workers Content-Length exceeded 4MiB cap".into());
-                                    }
+        let mut resp: Vec<u8> = Vec::with_capacity(1024);
+        let mut hdr_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        let mut buf = [0u8; 8192];
+        loop {
+            let r_rem = attempt_remaining("read")?;
+            let _ = s.set_read_timeout(Some(r_rem));
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if resp.len().saturating_add(n) > REMOTE_QUEUE_MAX_BODY_BYTES {
+                        return Err("/v1/workers response exceeded 4MiB cap".into());
+                    }
+                    resp.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos);
+                            let head_str = String::from_utf8_lossy(&resp[..pos]);
+                            content_len = head_str.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(cl) = content_len {
+                                if cl > REMOTE_QUEUE_MAX_BODY_BYTES {
+                                    return Err("/v1/workers Content-Length exceeded 4MiB cap".into());
                                 }
                             }
                         }
-                        if let (Some(he), Some(cl)) = (hdr_end, content_len) {
-                            if resp.len() >= he + 4 + cl {
-                                resp.truncate(he + 4 + cl);
-                                break;
-                            }
+                    }
+                    if let (Some(he), Some(cl)) = (hdr_end, content_len) {
+                        if resp.len() >= he + 4 + cl {
+                            resp.truncate(he + 4 + cl);
+                            break;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        return Err(format!("read {addr}: timed out after {attempt_ms}ms"));
-                    }
-                    Err(e) => return Err(format!("read {addr}: {e}")),
                 }
-            }
-
-            let end = hdr_end
-                .or_else(|| resp.windows(4).position(|w| w == b"\r\n\r\n"))
-                .ok_or_else(|| "bad http response from /v1/workers".to_string())?;
-            if let Some(cl) = content_len {
-                if resp.len() < end + 4 + cl {
-                    return Err("truncated /v1/workers response body".into());
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(format!("read {addr}: timed out after {attempt_ms}ms"));
                 }
+                Err(e) => return Err(format!("read {addr}: {e}")),
             }
-            let head = String::from_utf8_lossy(&resp[..end]);
-            let status = head
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|c| c.parse::<u16>().ok())
-                .ok_or_else(|| "bad http status from /v1/workers".to_string())?;
-            if !(200..300).contains(&status) {
-                return Err(format!("/v1/workers HTTP {status}"));
-            }
-            let is_chunked = head.lines().any(|l| {
-                l.split_once(':').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("transfer-encoding")
-                        && v.to_ascii_lowercase().contains("chunked")
-                })
-            });
-            let raw_body = &resp[end + 4..];
-            let body = if is_chunked {
-                decode_http_chunked_body(raw_body)?
-            } else {
-                raw_body.to_vec()
-            };
-            let w: Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("/v1/workers invalid JSON: {e}"))?;
-            let node = w["nodes"].as_array().and_then(|ns| {
-                ns.iter().find(|n| {
-                    n["online"].as_bool() == Some(true) && n["gpu"].as_bool() == Some(true)
-                })
-            });
-            let Some(node) = node else {
-                return Err("no online GPU worker (/v1/workers)".into());
-            };
-            let be = node["gpu_backend"]
-                .as_str()
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .unwrap_or("gpu")
-                .to_string();
-            Ok(be)
-        })();
-
-        match attempt {
-            Ok(be) => return Ok(be),
-            Err(e) => addr_errs.push(e),
         }
-    }
-    if addr_errs.is_empty() {
-        Err(format!("no reachable address for {hostport}"))
-    } else {
-        Err(addr_errs.join("; "))
+
+        let end = hdr_end
+            .or_else(|| resp.windows(4).position(|w| w == b"\r\n\r\n"))
+            .ok_or_else(|| "bad http response from /v1/workers".to_string())?;
+        if let Some(cl) = content_len {
+            if resp.len() < end + 4 + cl {
+                return Err("truncated /v1/workers response body".into());
+            }
+        }
+        let head = String::from_utf8_lossy(&resp[..end]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| "bad http status from /v1/workers".to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("/v1/workers HTTP {status}"));
+        }
+        let is_chunked = head.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let raw_body = &resp[end + 4..];
+        let body = if is_chunked {
+            decode_http_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        let w: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("/v1/workers invalid JSON: {e}"))?;
+        let node = w["nodes"].as_array().and_then(|ns| {
+            ns.iter().find(|n| {
+                n["online"].as_bool() == Some(true) && n["gpu"].as_bool() == Some(true)
+            })
+        });
+        let Some(node) = node else {
+            return Err("no online GPU worker (/v1/workers)".into());
+        };
+        let be = node["gpu_backend"]
+            .as_str()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .unwrap_or("gpu")
+            .to_string();
+        Ok(be)
+    })();
+
+    match attempt {
+        Ok(be) => Ok(be),
+        Err(e) if addrs.len() > 1 => Err(format!(
+            "{e} (ignored {} secondary resolved address(es) to match klaw-gpu first-address runtime)",
+            addrs.len() - 1
+        )),
+        Err(e) => Err(e),
     }
 }
 
@@ -2258,12 +2383,7 @@ fn cached_gpu_worker_error(
         return None;
     }
     let eff_remote = effective_gpu_remote_url(gpu, configured_remote).map(str::to_string);
-    let gbin = find_existing_klaw_gpu_bin(rust_root).or_else(|| {
-        std::env::var("KLAW_GPU_BIN")
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| !p.as_os_str().is_empty())
-    })?;
+    let gbin = find_existing_klaw_gpu_bin(rust_root).or_else(resolve_env_klaw_gpu_override)?;
     let key: WorkerPreflightKey = (gbin, gpu.as_str().to_string(), eff_remote);
     worker_preflight_cache()
         .lock()
@@ -2375,6 +2495,41 @@ fn log_gpu_startup_summary(
     }
 }
 
+struct TempWorkerStderrLog(PathBuf);
+
+impl TempWorkerStderrLog {
+    fn create() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "klaw_gpu_worker_stderr_{}_{}.log",
+            std::process::id(),
+            seq
+        ));
+        File::create(&p).ok()?;
+        Some(Self(p))
+    }
+}
+
+impl Drop for TempWorkerStderrLog {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn klaw_build_worker_shim_exe(real_gbin: &Path) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    if is_exec(&exe) && !is_same_executable(&exe, real_gbin) {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
 fn run_with_gpu(
     args: &[&str],
     gpu: GpuMode,
@@ -2394,6 +2549,9 @@ fn run_with_gpu(
     } else {
         c.env_remove("KLAW_GPU_REMOTE_URL");
     }
+    c.env_remove(ENV_GPU_REAL_BIN);
+    c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    let mut worker_log_guard: Option<TempWorkerStderrLog> = None;
     if let Some(rr) = rust_root {
         if let Some(gbin) = ensure_klaw_gpu_bin(rr, gpu) {
             let _ = preflight_klaw_gpu_worker_once(
@@ -2401,7 +2559,16 @@ fn run_with_gpu(
                 gpu,
                 effective_gpu_remote_url(gpu, gpu_remote_url),
             );
-            c.env("KLAW_GPU_BIN", gbin);
+            if let (Some(shim_exe), Some(log_guard)) =
+                (klaw_build_worker_shim_exe(&gbin), TempWorkerStderrLog::create())
+            {
+                c.env("KLAW_GPU_BIN", &shim_exe);
+                c.env(ENV_GPU_REAL_BIN, &gbin);
+                c.env(ENV_GPU_WORKER_STDERR_LOG, &log_guard.0);
+                worker_log_guard = Some(log_guard);
+            } else {
+                c.env("KLAW_GPU_BIN", &gbin);
+            }
         }
     }
     c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
@@ -2413,9 +2580,24 @@ fn run_with_gpu(
     c.stdout(Stdio::piped());
     c.stderr(Stdio::piped());
     let o = c.output().map_err(|x| format!("{name} 실행 실패: {x}"))?;
+    let worker_stderr = worker_log_guard
+        .as_ref()
+        .and_then(|g| fs::read(&g.0).ok())
+        .unwrap_or_default();
+    drop(worker_log_guard);
     if !o.status.success() {
-        let err = String::from_utf8_lossy(&o.stderr);
-        let tail: String = err
+        if gpu.is_active() {
+            forward_gpu_stderr_warnings_once(&o.stderr);
+            forward_gpu_stderr_warnings_once(&worker_stderr);
+        }
+        let mut combined_err = String::from_utf8_lossy(&o.stderr).into_owned();
+        if !worker_stderr.is_empty() {
+            if !combined_err.is_empty() && !combined_err.ends_with('\n') {
+                combined_err.push('\n');
+            }
+            combined_err.push_str(&String::from_utf8_lossy(&worker_stderr));
+        }
+        let tail: String = combined_err
             .chars()
             .rev()
             .take(4000)
@@ -2432,6 +2614,7 @@ fn run_with_gpu(
     }
     if gpu.is_active() {
         forward_gpu_stderr_warnings_once(&o.stderr);
+        forward_gpu_stderr_warnings_once(&worker_stderr);
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
@@ -12846,6 +13029,7 @@ fn run_summary(argv: &[String]) -> i32 {
 }
 
 fn main() {
+    maybe_exec_gpu_worker_shim();
     let argv: Vec<String> = match std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<_, _>>() {
         Ok(v) => v,
         Err(_) => {
@@ -13878,6 +14062,40 @@ mod tests {
             parse_gpu_remote_url("http://[::1]:18088/prefix/").unwrap(),
             Some("http://[::1]:18088/prefix".into())
         );
+        // Cue validNB-1 + Verifier #1 validNB-1: bracketed non-IPv6 literals, malformed hosts,
+        // unsupported schemes, and invalid ports must all fail without echoing raw input tokens.
+        let canary = "LeakCanary1146X";
+        for bad_extra in [
+            "http://[not-an-ip]:18088".to_string(),
+            "http://[::1%eth0]:18088".to_string(),
+            "http://[127.0.0.1]:18088".to_string(),
+            "http://::1:18088".to_string(),
+            "http://999.999.999.999:18088".to_string(),
+            "http://127.0.0.1:+18088".to_string(),
+            format!("https://{canary}.example"),
+            format!("https://{canary}.example:18088"),
+            format!("http://127.0.0.1:{canary}"),
+            format!("http://[{canary}]:18088"),
+            format!("http://[{canary}"),
+            format!("http://{canary}]:18088"),
+            format!("http://-{canary}.local:18088"),
+            format!("http://bad..{canary}:18088"),
+        ] {
+            let err =
+                parse_gpu_remote_url(&bad_extra).expect_err(&format!("must reject {bad_extra}"));
+            assert!(
+                !err.contains(canary) && !err.contains("not-an-ip"),
+                "parse_gpu_remote_url leaked raw input in error for '{bad_extra}': {err}"
+            );
+        }
+        assert_eq!(
+            parse_gpu_remote_url("http://localhost:18088/").unwrap(),
+            Some("http://localhost:18088".into())
+        );
+        assert_eq!(
+            parse_gpu_remote_url("http://gpu-queue.internal:18088").unwrap(),
+            Some("http://gpu-queue.internal:18088".into())
+        );
     }
 
     #[test]
@@ -13885,7 +14103,6 @@ mod tests {
         use std::net::{SocketAddr, TcpListener};
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // Bind dead_listener then drop it (or bind and grab a guaranteed closed port, or bind v4 closed vs v4 live on different ports to simulate multi-address list [dead_addr, live_addr] deterministically).
         let dead_sock = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_addr: SocketAddr = dead_sock.local_addr().unwrap();
         drop(dead_sock);
@@ -13911,7 +14128,6 @@ mod tests {
                         );
                         let _ = s.write_all(resp.as_bytes());
                         let _ = s.flush();
-                        return;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -13922,37 +14138,39 @@ mod tests {
         });
 
         let budget = std::time::Duration::from_secs(2);
-        let res = probe_gpu_remote_queue_addrs(
-            &[dead_addr, live_addr],
+        // 1) Positive control: when first resolved address (`addrs[0]`) is online, probe succeeds.
+        let res_first_live = probe_gpu_remote_queue_addrs(
+            &[live_addr, dead_addr],
             "multi.klaw.local:18088",
             "",
             Instant::now() + budget,
             budget,
         );
-        stop_srv.store(true, Ordering::Relaxed);
-        let _ = srv_thread.join();
         assert_eq!(
-            res.as_deref(),
+            res_first_live.as_deref(),
             Ok("cuda"),
-            "probe must try second resolved address when first address refuses connection: {res:?}"
+            "probe must succeed when first resolved address is online: {res_first_live:?}"
         );
 
-        // Negative control: when ALL resolved addresses are unreachable, returns combined error.
-        let dead2_sock = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead2_addr: SocketAddr = dead2_sock.local_addr().unwrap();
-        drop(dead2_sock);
-        let err = probe_gpu_remote_queue_addrs(
-            &[dead_addr, dead2_addr],
-            "dead.klaw.local:18088",
+        // 2) Negative control (Cue validNB-2): pinned `klaw-gpu` runtime connects ONLY to `addrs[0]`,
+        //    so when `addrs[0]` is closed/refused (`[dead_addr, live_addr]`), preflight MUST fail
+        //    instead of falsely reporting `Ok("cuda")` via secondary address failover.
+        let err_first_dead = probe_gpu_remote_queue_addrs(
+            &[dead_addr, live_addr],
+            "multi.klaw.local:18088",
             "",
-            Instant::now() + std::time::Duration::from_millis(500),
-            std::time::Duration::from_millis(500),
+            Instant::now() + budget,
+            budget,
         )
-        .expect_err("all dead addresses must return Err");
+        .expect_err("dead first address must fail to match klaw-gpu first-address runtime");
         assert!(
-            err.contains(&dead_addr.to_string()) && err.contains(&dead2_addr.to_string()),
-            "combined multi-addr error should include each tried address: {err}"
+            err_first_dead.contains(&dead_addr.to_string())
+                && err_first_dead.contains("ignored 1 secondary resolved address(es)"),
+            "expected first-address failure with secondary-ignored diagnostic, got: {err_first_dead}"
         );
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
     }
 
     #[test]
@@ -28964,15 +29182,13 @@ fn fixture() {}
         };
 
         let (silent1, stop_s1, h_s1) = spawn_accept_then_silent();
-        let (silent2, stop_s2, h_s2) = spawn_accept_then_silent();
         let (live2, stop_l2, h_l2) = spawn_online_cuda();
 
-        // 2) 양성: [accept 후 침묵하는 addr1, 정상 응답하는 addr2] 에 총 예산 600ms 를 주면
-        //    addr1 이 약 300ms 주소별 예산에서 끊기고 addr2 로 폴오버해 `Ok("cuda")` 를 반환한다.
-        let total = Duration::from_millis(600);
+        // 2) 양성: 첫 번째 해석 주소(`addrs[0] = live2`)가 정상 응답하면 `Ok("cuda")` 를 반환한다.
+        let total = Duration::from_millis(400);
         let t0 = Instant::now();
         let res_ok = probe_gpu_remote_queue_addrs(
-            &[silent1, live2],
+            &[live2, silent1],
             "multi.local:9000",
             "",
             Instant::now() + total,
@@ -28982,36 +29198,69 @@ fn fixture() {}
         assert_eq!(
             res_ok.as_deref(),
             Ok("cuda"),
-            "silent first address must not starve healthy second address: {res_ok:?} (elapsed={el_ok:?})"
+            "healthy first address must return Ok(\"cuda\"): {res_ok:?} (elapsed={el_ok:?})"
         );
         assert!(
             el_ok < Duration::from_millis(1200),
-            "failover exceeded expected budget bound: {el_ok:?}"
+            "first-address probe exceeded expected budget bound: {el_ok:?}"
         );
 
-        // 3) 음성: 두 주소 모두 accept 후 침묵하면 각각 ~300ms 씩 시도하고 총 예산 부근에서 실패한다.
+        // 3) 음성 1 (Cue validNB-2 + read 예산 상한): 첫 주소(`silent1`)가 accept 후 침묵하면
+        //    예산(`400ms`) 안에서 read timeout 으로 끊기고, 고정 `klaw-gpu` 런타임(`first-only`)과 동일하게
+        //    두 번째 주소(`live2`)로 거짓 폴오버하지 않고 `Err` 를 반환해야 한다.
         let t1 = Instant::now();
-        let err_both = probe_gpu_remote_queue_addrs(
-            &[silent1, silent2],
+        let err_first_silent = probe_gpu_remote_queue_addrs(
+            &[silent1, live2],
             "multi.local:9000",
             "",
             Instant::now() + total,
             total,
         )
-        .expect_err("both silent addresses must fail");
-        let el_both = t1.elapsed();
+        .expect_err("silent first address must fail without try-all failover");
+        let el_first_silent = t1.elapsed();
         assert!(
-            err_both.contains(&format!("read {silent1}: timed out"))
-                && err_both.contains(&format!("read {silent2}: timed out")),
-            "expected per-address read timeout on both silent addresses, got: {err_both}"
+            err_first_silent.contains(&format!("read {silent1}: timed out"))
+                && err_first_silent.contains("ignored 1 secondary resolved address(es)"),
+            "expected first-address read timeout without failover to live2, got: {err_first_silent}"
         );
         assert!(
-            el_both < Duration::from_millis(1500),
-            "two silent addresses must still obey total_budget bound: {el_both:?}"
+            el_first_silent < Duration::from_millis(1500),
+            "silent first address must obey total_budget bound: {el_first_silent:?}"
         );
 
-        // 4) 예산 소진 뒤 미시도 주소 표기: 이미 만료된 deadline 으로 호출하면 시도하지 않은 주소를
-        //    거짓 `{addr}: timed out` 으로 적지 않고 `skipped ... remaining address(es)` 로 기록한다.
+        // 4) 음성 2 (듀얼스택 `[::1], 127.0.0.1` + IPv4-only 리스너 반례 직접 대조):
+        //    `live2` 는 `127.0.0.1:<port>` IPv4-only 리스너다. 같은 포트의 `[::1]:<port>` 가 닫혀 있을 때
+        //    DNS 순서가 `[::1, 127.0.0.1]` 이면 런타임 `klaw-gpu` 첫 주소 연결과 동일하게 `Err` 여야 하고,
+        //    순서가 `[127.0.0.1, ::1]` 이면 `Ok("cuda")` 여야 한다.
+        let v6_same_port = std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            live2.port(),
+        );
+        if std::net::TcpStream::connect_timeout(&v6_same_port, Duration::from_millis(80)).is_err()
+        {
+            let dual_v6_first = probe_gpu_remote_queue_addrs(
+                &[v6_same_port, live2],
+                &format!("localhost:{}", live2.port()),
+                "",
+                Instant::now() + total,
+                total,
+            );
+            assert!(
+                dual_v6_first.is_err(),
+                "dual-stack [::1, 127.0.0.1] against IPv4-only listener must fail like klaw-gpu runtime: {dual_v6_first:?}"
+            );
+            let dual_v4_first = probe_gpu_remote_queue_addrs(
+                &[live2, v6_same_port],
+                &format!("localhost:{}", live2.port()),
+                "",
+                Instant::now() + total,
+                total,
+            );
+            assert_eq!(dual_v4_first.as_deref(), Ok("cuda"));
+        }
+
+        // 5) 예산 소진 뒤 미시도 주소 표기: 이미 만료된 deadline 으로 호출하면 시도하지 않은 주소를
+        //    거짓 `{addr}: timed out` 으로 적지 않고 `skipped ... resolved address(es)` 로 기록한다.
         let expired = Instant::now() - Duration::from_millis(1);
         let err_skip = probe_gpu_remote_queue_addrs(
             &[silent1, live2],
@@ -29022,16 +29271,14 @@ fn fixture() {}
         )
         .expect_err("expired deadline must fail");
         assert!(
-            err_skip.contains("skipped 2 remaining address(es): probe budget (600ms) exhausted")
+            err_skip.contains("skipped 2 resolved address(es): probe budget (400ms) exhausted")
                 && !err_skip.contains(&format!("{live2}: timed out")),
             "untried addresses must be reported as skipped, got: {err_skip}"
         );
 
         stop_s1.store(true, Ordering::Relaxed);
-        stop_s2.store(true, Ordering::Relaxed);
         stop_l2.store(true, Ordering::Relaxed);
         let _ = h_s1.join();
-        let _ = h_s2.join();
         let _ = h_l2.join();
     }
 
