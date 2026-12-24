@@ -5,13 +5,52 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # 백그라운드 검사 정리(abort_pending_checks, #917). 대기 중 검사가 있을 때
-# 신호·EXIT 경로에서 후손까지 정리하는 안전망이다. 구 check_runner.sh에서
-# 실사용 부분만 옮겼다.
-pending_names=()
-pending_pids=()
-pending_logs=()
-pending_statuses=()
-pending_count=0
+# 신호·EXIT 경로에서 후손까지 정리하는 안전망이다.
+# check_runner.sh 정본은 klaw-infra 저장소의 ops/check_runner.sh 다
+# (klaw-infra#31 결정). 이 저장소에는 사본을 두지 않으며, 아래 코드는
+# check.sh 실행 경로상 필수한 최소 부분집합만 정본에서 인라인한 것이다.
+# 동기화 기준 정본: klaw-lean4/klaw-infra develop
+#   2fb011bdaef98a0e04354af7eeca860ba8d28a85 (klaw-infra#50 병합 head b0bd5e8554836c7b5f8019e99536af03b35fed4c) 의 ops/check_runner.sh
+# CANONICAL_INFRA_REV: 2fb011bdaef98a0e04354af7eeca860ba8d28a85
+# CANONICAL_7BLOCKS_SHA256: d19e6ce02df4ef20a733ec8ca3847cb1903ddbf759064fb1e955c26958badc30
+# 인라인 함수 6개: _check_group_has_live, _check_group_live_pids,
+#   _check_wait_group_gone, _check_kill_job, _check_terminate_group,
+#   abort_pending_checks.
+# 정본의 해당 부분이 바뀌면 이 부분집합도 함께 동기화한다.
+# 동기화 뒤에는 `bash tests/test_check_abort_unit.sh` (정본 파일 대조: KLAW_INFRA_CHECK_RUNNER=<경로>)의
+# 6a 바이트 일치와 1~5f 동작 양성·음성 대조를 모두 통과시켜야 한다(해시 핀 갱신만으로는 불통과).
+#
+# 정본 abort_pending_checks 는 정본 헤더의 호출자 계약대로 record_failure 와
+# 상태 변수(_check_runner_waiting, _check_runner_aborted_pids,
+# _check_runner_done_pids, _check_runner_inflight_pid)를 요구한다.
+# check.sh 는 queue_check/wait_checks 없이 이 부분집합만 쓰므로 pending_* 는
+# 늘 비어 있지만, 정본 함수를 바이트 일치로 유지하기 위해 아래 최소 호환
+# 정의를 둔다: record_failure 는 실패를 stderr 로 남기고
+# _check_failure_recorded 를 1 로 세워, cleanup_check 가 종료 코드를 0→1 로
+# 승격한다(INV-03, 중단된 검사가 침묵 통과하지 않게).
+
+# BEGIN inlined subset
+# 상태 초기화는 정본과 동일하게 최초 1회만 한다(재-source 시 pending 보존).
+if [ -z "${_check_runner_loaded:-}" ]; then
+  pending_names=()
+  pending_pids=()
+  pending_logs=()
+  pending_statuses=()
+  _check_runner_waiting=0
+  _check_runner_aborted_pids=" "
+  _check_runner_done_pids=" "
+  _check_runner_inflight_pid=""
+  check_counter=0
+  pending_count=0
+  _check_runner_loaded=1
+fi
+
+# 정본 abort_pending_checks 가 부르는 record_failure 의 최소 호환 정의.
+_check_failure_recorded=0
+record_failure() {
+  printf 'ERROR: %s\n' "$1" >&2
+  _check_failure_recorded=1
+}
 
 # 프로세스 그룹에 살아 있는(좀비 제외) 구성원이 남았는지 본다 (#917).
 # $1=pgid, $2=제외할 pid(작업 리더 자신 등, 기본 0). /proc 가 없으면 그룹 존재
@@ -119,12 +158,69 @@ _check_terminate_group() {
 # 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 각 작업은 queue_check 가
 # 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
 abort_pending_checks() {
-  local i pid rc=0
-  for i in "${!pending_pids[@]}"; do
-    _check_kill_job "${pending_pids[$i]}" TERM
+  local i n pid rc=0 job_rc job_elapsed inflight=""
+  local -a snap_names=() snap_pids=() snap_logs=() snap_statuses=()
+  inflight=${_check_runner_inflight_pid:-}
+  _check_runner_inflight_pid=""
+  # pending_pids 가 항상 가장 마지막에 append 되고 가장 먼저 비워지므로,
+  # pending_pids 기준 커밋된 항목만 스냅샷하고 _check_runner_done_pids 에
+  # 이미 등록된 완료 작업은 건너뛴다 (중간 상태 unbound variable 및 이중 기록 차단, INV-03).
+  n=${#pending_pids[@]}
+  local a_pid a_name a_log a_status
+  for ((i = 0; i < n; i++)); do
+    a_pid=${pending_pids[$i]-}
+    a_name=${pending_names[$i]-}
+    a_log=${pending_logs[$i]-}
+    a_status=${pending_statuses[$i]-}
+    [ -n "$a_pid" ] && [ -n "${pending_statuses[$i]+x}" ] || break
+    if [ "$a_pid" = "$inflight" ]; then
+      inflight=""
+    fi
+    case "${_check_runner_done_pids:- }" in
+      *" ${a_pid} "*) continue ;;
+    esac
+    snap_names+=("$a_name")
+    snap_pids+=("$a_pid")
+    snap_logs+=("$a_log")
+    snap_statuses+=("$a_status")
   done
-  for i in "${!pending_pids[@]}"; do
-    pid=${pending_pids[$i]}
+  # 전역 pending_pids 와 pending_count 를 먼저 비워, 정리 도중 신호가 다시 들어와 abort 가
+  # 재진입해도 같은 작업을 중복 처리하거나 소멸한 배열을 참조해 죽지 않는다.
+  pending_pids=()
+  pending_count=0
+  pending_names=()
+  pending_logs=()
+  pending_statuses=()
+  if [ -n "$inflight" ]; then
+    local inf_pid=${inflight%%|*} inf_rest=${inflight#*|} inf_log inf_status inf_name found_inf=0
+    inf_log=${inf_rest%%|*}
+    inf_rest=${inf_rest#*|}
+    inf_status=${inf_rest%%|*}
+    inf_name=${inf_rest#*|}
+    for i in "${!snap_pids[@]}"; do
+      if [ "${snap_pids[$i]}" = "$inf_pid" ]; then
+        found_inf=1
+        break
+      fi
+    done
+    if [ "$found_inf" -eq 0 ]; then
+      case "${_check_runner_done_pids:- }" in
+        *" ${inf_pid} "*) ;;
+        *)
+          snap_names+=("$inf_name")
+          snap_pids+=("$inf_pid")
+          snap_logs+=("$inf_log")
+          snap_statuses+=("$inf_status")
+          ;;
+      esac
+    fi
+  fi
+  _check_runner_done_pids=" "
+  for i in "${!snap_pids[@]}"; do
+    _check_kill_job "${snap_pids[$i]}" TERM
+  done
+  for i in "${!snap_pids[@]}"; do
+    pid=${snap_pids[$i]}
     if ! _check_wait_group_gone "$pid" 0 20; then
       _check_kill_job "$pid" KILL
       if ! _check_wait_group_gone "$pid" 0 20; then
@@ -133,32 +229,51 @@ abort_pending_checks() {
       fi
     fi
     wait "$pid" 2>/dev/null || :
-    rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
+    # wait_checks 밖에서 abort_pending_checks 가 호출돼도 이미 실패했거나 중단된
+    # 작업이 침묵 통과(fail=0)로 사라지지 않게 실패를 기록한다 (INV-03).
+    if [ -r "${snap_statuses[$i]}" ] && read -r job_rc job_elapsed < "${snap_statuses[$i]}" \
+      && [[ "$job_rc" =~ ^[0-9]+$ ]] && [ "$job_rc" -ne 0 ]; then
+      record_failure "${snap_names[$i]} (exit $job_rc)"
+    else
+      record_failure "${snap_names[$i]} (aborted, exit 125)"
+    fi
+    if [ "${_check_runner_waiting:-0}" -gt 0 ]; then
+      _check_runner_aborted_pids="${_check_runner_aborted_pids:- }${pid} "
+    fi
+    rm -f "${snap_logs[$i]}" "${snap_statuses[$i]}" "${snap_statuses[$i]}.timed_out"
   done
-  pending_names=()
-  pending_pids=()
-  pending_logs=()
-  pending_statuses=()
-  pending_count=0
   return "$rc"
 }
 
 # 임시 로그는 오류·신호로 빠지든 항상 정리하고, 정리 실패는 성공으로 덮지 않는다 (#917).
 tmp_log=""
 cleanup_check() {
-  local st=$?
-  if ! abort_pending_checks; then
+  local st=$? abort_rc=0
+  # bash 5.2 의 set -e 하에서는 abort_pending_checks 의 /proc 스캔 도중 대상
+  # 프로세스가 소멸하면 $(<"/proc/<pid>/stat") 가 셸을 즉시 비정상 종료하므로,
+  # abort_pending_checks 호출 구간에만 errexit 를 끈다 (validNB-1).
+  set +e
+  abort_pending_checks
+  abort_rc=$?
+  set -e
+  if [ "$abort_rc" -ne 0 ]; then
     echo "ERROR: 백그라운드 검사 후손 정리 실패" >&2
-    [ "$st" -eq 0 ] && st=1
+    if [ "$st" -eq 0 ]; then st=1; fi
+  fi
+  if [ "${_check_failure_recorded:-0}" -ne 0 ]; then
+    echo "ERROR: 백그라운드 검사가 중단되어 실패로 기록되었습니다" >&2
+    if [ "$st" -eq 0 ]; then st=1; fi
   fi
   if [ -n "$tmp_log" ]; then
     if ! rm -f -- "$tmp_log"; then
       echo "ERROR: 임시 로그 삭제 실패: $tmp_log" >&2
-      [ "$st" -eq 0 ] && st=1
+      if [ "$st" -eq 0 ]; then st=1; fi
     fi
   fi
   exit "$st"
 }
+# END inlined subset
+
 trap cleanup_check EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -183,6 +298,9 @@ cargo test --locked --workspace
 
 echo "[check] 4b. bash tests/test_lake_gate_unit.sh"
 bash tests/test_lake_gate_unit.sh
+
+echo "[check] 4c. bash tests/test_check_abort_unit.sh"
+bash tests/test_check_abort_unit.sh
 
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
