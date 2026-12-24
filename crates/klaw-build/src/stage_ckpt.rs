@@ -2655,6 +2655,39 @@ fn record_stage_after_exec_inner(
     Ok(Some(rec))
 }
 
+/// `KLAW_STRICT_STAGE_CKPT` 값 해석 (#1159, #1170 validNB-1).
+/// 표준 참·거짓 토큰(#903)은 그대로 따르고, 비어 있지 않은 해석 불가 값은 경고 후
+/// 엄격(true)으로 간주한다(fail-closed) — 운영자가 엄격 모드를 의도했을 수 있는데
+/// 비엄격(false)으로 내려가 체크포인트 기록 실패를 경고만 남기고 넘기지 않게 한다.
+/// 미설정·빈 값은 기본 비엄격(false).
+pub(crate) fn parse_strict_stage_ckpt(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(t) => match crate::parse_bool_token(t) {
+            Some(v) => v,
+            None => {
+                eprintln!(
+                    "klaw-build: KLAW_STRICT_STAGE_CKPT={t:?} 를 참·거짓으로 해석할 수 없어 엄격 모드(true)로 간주합니다"
+                );
+                true
+            }
+        },
+    }
+}
+
+pub(crate) fn strict_stage_ckpt_enabled() -> bool {
+    match std::env::var("KLAW_STRICT_STAGE_CKPT") {
+        Ok(raw) => parse_strict_stage_ckpt(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => parse_strict_stage_ckpt(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!(
+                "klaw-build: KLAW_STRICT_STAGE_CKPT 값이 UTF-8 이 아니어서 엄격 모드(true)로 간주합니다"
+            );
+            true
+        }
+    }
+}
+
 /// 단계가 성공적으로 실행된 직후 산출물 해시와 중간 블롭을 기록한다 (`#1017` B2 / N5, `#1159`).
 /// 기본적으로 체크포인트 기록 실패는 경고 후 해당 단계 레코드를 생략(스킵 비활성화)하여 본 빌드를 중단시키지 않으며,
 /// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류로 실패시킨다.
@@ -2663,7 +2696,7 @@ pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[V
         b,
         stage,
         stage_added_mods,
-        env_flag("KLAW_STRICT_STAGE_CKPT", false),
+        strict_stage_ckpt_enabled(),
     )
 }
 
@@ -2788,7 +2821,7 @@ pub fn flush_manifest(b: &mut Build) -> R<()> {
 /// 본 빌드를 계속 진행하며(미기록 단계는 다음 실행 스킵 비활성화),
 /// `KLAW_STRICT_STAGE_CKPT=1` 설정 시에는 즉시 오류(`[ckpt:manifest] ...`)로 빌드를 실패시킨다.
 pub fn flush_manifest_with_policy(b: &mut Build, context: &str) -> R<()> {
-    flush_manifest_with_strict(b, context, env_flag("KLAW_STRICT_STAGE_CKPT", false))
+    flush_manifest_with_strict(b, context, strict_stage_ckpt_enabled())
 }
 
 pub(crate) fn flush_manifest_with_strict(b: &mut Build, context: &str, strict: bool) -> R<()> {
@@ -4964,6 +4997,142 @@ mod tests {
             "legacy prev slice without input hash must not merge stages"
         );
         assert!(p.input_files_meta.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 해석 (#1170 validNB-1, INV-10 양성·음성 대조):
+    /// 표준 참·거짓 토큰(#903)은 그대로 따르고, 해석할 수 없는 비어 있지 않은 값은
+    /// 경고 후 엄격(true)으로 간주한다(fail-closed). 미설정·빈 값은 기본 비엄격(false).
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_invalid_value_fails_closed() {
+        // 양성 대조: 켜는 표준 토큰(대소문자·앞뒤 공백 무시)은 엄격 모드.
+        for on in ["1", "true", "TRUE", "yes", "on", " y ", "\tt\n"] {
+            assert!(
+                parse_strict_stage_ckpt(Some(on)),
+                "strict token {on:?} must enable strict mode"
+            );
+        }
+        // 양성 대조: 끄는 표준 토큰은 비엄격.
+        for off in ["0", "false", "FALSE", "no", "off", "disabled", "disable", " N "] {
+            assert!(
+                !parse_strict_stage_ckpt(Some(off)),
+                "off token {off:?} must keep non-strict mode"
+            );
+        }
+        // 기본값: 미설정·빈 값·공백만 있는 값은 비엄격(기본 모드 그대로).
+        assert!(!parse_strict_stage_ckpt(None));
+        assert!(!parse_strict_stage_ckpt(Some("")));
+        assert!(!parse_strict_stage_ckpt(Some("   ")));
+        // 음성 대조(회귀 고정): 해석 불가 값은 이전 env_flag 기본값(false)으로 내려갔지만
+        // 이제는 fail-closed로 엄격 모드다. #903 공통 토큰 해석 자체는 바꾸지 않았다.
+        for bad in ["2", "01", "strict", "flase", "엄격"] {
+            assert!(
+                parse_strict_stage_ckpt(Some(bad)),
+                "unparseable KLAW_STRICT_STAGE_CKPT={bad:?} must fail closed to strict mode"
+            );
+            assert_eq!(
+                crate::parse_bool_token(bad),
+                None,
+                "token {bad:?} must stay unparseable for the #903 env_flag convention"
+            );
+        }
+        assert_eq!(crate::parse_bool_token("1"), Some(true));
+        assert_eq!(crate::parse_bool_token("off"), Some(false));
+    }
+
+    /// `KLAW_STRICT_STAGE_CKPT` 해석 불가 값이 실제 공개 진입점까지 엄격 모드로
+    /// 전파되는지 자식 프로세스로 고정한다(#1170 validNB-1, INV-10 양성·음성 대조).
+    /// 환경변수는 프로세스 전역이라 다른 테스트와 경합하지 않게 `--exact` 단일 테스트
+    /// 자식 프로세스에서 `KLAW_STRICT_STAGE_CKPT=2` 를 넣고 실행한다.
+    #[test]
+    fn inv10_issue1170_strict_stage_ckpt_invalid_token_fails_closed_end_to_end() {
+        let me = "stage_ckpt::tests::inv10_issue1170_strict_stage_ckpt_invalid_token_fails_closed_end_to_end";
+        if std::env::var("KLAW_TEST_1170_CHILD").ok().as_deref() != Some("1") {
+            let exe = std::env::current_exe().expect("current_exe for strict-env child test");
+            let out = std::process::Command::new(&exe)
+                .arg(me)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("KLAW_STRICT_STAGE_CKPT", "2")
+                .env("KLAW_TEST_1170_CHILD", "1")
+                .output()
+                .expect("spawn child test process with invalid KLAW_STRICT_STAGE_CKPT=2");
+            assert!(
+                out.status.success(),
+                "child strict-env test failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        assert_eq!(
+            std::env::var("KLAW_STRICT_STAGE_CKPT").ok().as_deref(),
+            Some("2"),
+            "parent must pass the invalid token to the child"
+        );
+        assert!(
+            strict_stage_ckpt_enabled(),
+            "invalid KLAW_STRICT_STAGE_CKPT token must enable strict mode"
+        );
+
+        // 매니페스트 flush 실패를 결정론적으로 주입: manifest.json 자리를 비어 있지 않은
+        // 디렉터리로 치환하면 rename 이 EISDIR 로 실패한다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1170_strict_env_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+        let args = crate::parse_args(&[
+            "all".into(),
+            "--raw".into(),
+            raw_dir.to_string_lossy().into(),
+            "--out".into(),
+            out_dir.to_string_lossy().into(),
+            "--cache-dir".into(),
+            cache_dir.to_string_lossy().into(),
+            "--date".into(),
+            "20261223".into(),
+            "--incremental".into(),
+            "--no-lean".into(),
+            "--no-sem".into(),
+            "--jobs".into(),
+            "1".into(),
+        ]);
+        let env = crate::Env {
+            rust_root: dir.clone(),
+            bins: HashMap::new(),
+            probe: serde_json::json!({}),
+        };
+        let laws_file = dir.join("laws_tmp.jsonl");
+        fs::write(&laws_file, "{\"id\":\"001\"}\n").unwrap();
+        let mp = manifest_path(&cache_dir);
+        fs::create_dir_all(mp.join("blocker")).unwrap();
+
+        // 공개 진입점: record_stage_after_exec 는 성공하고, 이어지는
+        // flush_manifest_with_policy 가 환경변수 토큰을 엄격(true)으로 해석해 Err 를 내야 한다.
+        let mut b = Build::new(args, env).unwrap();
+        b.laws_path = Some(laws_file);
+        init_runtime(&mut b);
+        record_stage_after_exec(&mut b, "parse", &[])
+            .expect("stage ckpt record itself must succeed before the manifest blocker");
+        let err = crate::stage_ckpt::flush_manifest_with_policy(&mut b, "parse").expect_err(
+            "invalid KLAW_STRICT_STAGE_CKPT token must act as strict and fail manifest flush",
+        );
+        assert!(err.starts_with("[ckpt:manifest]"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

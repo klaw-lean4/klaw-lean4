@@ -94,7 +94,7 @@ target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no
 
 - **최적화 계층 기록 실패 정책 통일 (`KLAW_STRICT_STAGE_CKPT`)**:
   - 기본 모드(`KLAW_STRICT_STAGE_CKPT=0` 또는 미설정): 단계 실행 성공 직후 체크포인트 블롭 기록(`record_stage_after_exec`)이나 매니페스트 기록(`flush_manifest_after_stage` 및 최종 `flush_manifest_with_policy`)에 쓰기·잠금 실패가 발생하더라도 이미 완료된 본 빌드를 실패시키지 않고 `[주의]` 경고를 남긴 뒤 계속 진행합니다. 기록에 실패한 단계는 매니페스트 병합 시 `prev.stages`에서 명시적으로 제거(매니페스트 쓰기 자체가 실패한 경우에도 잠금 없는 공유 파일 삭제 없이 다음 실행의 입력·서명·산출물 SHA-256 대조로 불일치 레코드를 거부)하여 다음 실행에서 낡은 레코드로 스킵되는 과소무효화를 차단합니다.
-  - 엄격 모드(`KLAW_STRICT_STAGE_CKPT=1`/`true`/`yes`/`on`): 단계 체크포인트 기록 실패와 단계별·최종 매니페스트 flush 실패 모두 즉시 비영(non-zero) 오류로 빌드를 중단합니다.
+  - 엄격 모드(`KLAW_STRICT_STAGE_CKPT=1`/`true`/`yes`/`on`): 단계 체크포인트 기록 실패와 단계별·최종 매니페스트 flush 실패 모두 즉시 비영(non-zero) 오류로 빌드를 중단합니다. 해석할 수 없는 비어 있지 않은 값(예: `2`, `01`, `strict`)은 경고 후 엄격 모드로 간주합니다(fail-closed, `#1170`).
 - **병렬 `--cache-sig` 프로브 및 0초 스킵 대표 코퍼스 실측 (`corpus-law` 표본: 법률 191건 + 행정규칙 411건 = 602 XML, 61.73 MiB, `--date 20261218 --incremental --no-lean --jobs 2`)**:
   - **표본 출처**: 아래 "견준 결과"의 `corpus-law` 정의(법률 30번째마다 · 행정규칙 60번째마다 stride 추출)와 같은 방식으로 2026-12-18 시점 코퍼스 스냅샷에서 뽑은 법률 191건 + 행정규칙 411건 = 602 XML(`61.73 MiB`)입니다. 2026-12-09 스냅샷의 같은 규칙 표본(`188 + 407 = 595`건)보다 7건 많은 것은 스냅샷 시점 차이입니다. 원문 XML 스냅샷은 저장소에 커밋하지 않으므로(공개 저장소 원문 덤프 금지) 수치를 재현하려면 같은 시점의 코퍼스 스냅샷이 필요합니다.
   - **단계 스킵 범위**: `warm_stage_by_stage_0s_skip`은 `fast_unchanged`를 우회한 경로로, 0초 스킵 대상은 `parse`~`shards` 9개 단계이며 `state` 단계는 스킵하지 않고 실행합니다. `required_active_stages()`는 `state`를 포함한 10개 단계 레코드를 요구하므로 `verify_fast_unchanged_guard`는 `state` 레코드까지 검증합니다.

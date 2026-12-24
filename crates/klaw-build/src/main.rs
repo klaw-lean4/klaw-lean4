@@ -32,6 +32,16 @@ use std::time::Instant;
 
 type R<T> = Result<T, String>;
 
+/// 참·거짓 토큰 해석(#903): `1`·`true`·`yes`·`on`·`y`·`t` 는 참, `0`·`false`·`no`·`off`·
+/// `n`·`f`·`disabled`·`disable` 은 거짓, 그 밖은 `None`. 대소문자를 가리지 않는다.
+pub(crate) fn parse_bool_token(t: &str) -> Option<bool> {
+    match t.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "y" | "t" => Some(true),
+        "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => Some(false),
+        _ => None,
+    }
+}
+
 /// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 등은 끔, 해석할 수 없는
 /// 값은 경고하고 기본값. 값의 존재만 보지 않는다.
 pub(crate) fn env_flag(key: &str, default: bool) -> bool {
@@ -41,10 +51,9 @@ pub(crate) fn env_flag(key: &str, default: bool) -> bool {
             if t.is_empty() {
                 return default;
             }
-            match t.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" | "y" | "t" => true,
-                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
-                _ => {
+            match parse_bool_token(t) {
+                Some(v) => v,
+                None => {
                     eprintln!("klaw-build: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
                     default
                 }
