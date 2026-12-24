@@ -220,8 +220,8 @@ if LC_ALL=C grep -n $'\xef\xbf\xbd' "$root/crates/klaw-tools/src/pr_check.rs"; t
 fi
 
 # Exercise the installer against every pre-existing-binary state. klaw-spec
-# v0.1.1's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
-# no genuine pinned binary can claim 'klaw-gov 0.1.1'; the installer must
+# v0.1.2's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
+# no genuine pinned binary can claim 'klaw-gov 0.1.2'; the installer must
 # force-install unconditionally and grant no state a skip.
 mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
 for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
@@ -234,13 +234,13 @@ done
 # Impostor claiming exactly the pinned version string: must not be trusted.
 cat > "$tmp/claim/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
-printf '%s\n' 'klaw-gov 0.1.1'
+printf '%s\n' 'klaw-gov 0.1.2'
 GOV
 cat > "$tmp/mismatch/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 printf '%s\n' 'klaw-gov 9.9.9'
 GOV
-# Genuine v0.1.1 behaviour: --version is an unknown subcommand (exit 2).
+# Genuine v0.1.2 behaviour: --version is an unknown subcommand (exit 2).
 cat > "$tmp/unqueryable/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 echo 'unknown subcommand: --version' >&2
@@ -252,7 +252,7 @@ export CARGO_LOG="$tmp/cargo.log"
 assert_forced_pinned_install() {
   grep -Fxq -- '--force' "$CARGO_LOG" || fail "$1 was not replaced with --force"
   grep -Fxq -- '--locked' "$CARGO_LOG" || fail "$1 install lost --locked"
-  grep -Fxq -- 'v0.1.1' "$CARGO_LOG" || fail "$1 install lost the v0.1.1 tag pin"
+  grep -Fxq -- 'v0.1.2' "$CARGO_LOG" || fail "$1 install lost the v0.1.2 tag pin"
 }
 
 : > "$CARGO_LOG"

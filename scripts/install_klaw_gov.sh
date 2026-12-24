@@ -2,10 +2,10 @@
 set -euo pipefail
 
 readonly GOV_REPOSITORY='https://github.com/klaw-lean4/klaw-spec.git'
-readonly GOV_TAG='v0.1.1'
+readonly GOV_TAG='v0.1.2'
 
 # Always force-install the pinned tag; never trust a pre-existing binary.
-# klaw-spec v0.1.1's klaw-gov does not implement --version (unknown
+# klaw-spec v0.1.2's klaw-gov does not implement --version (unknown
 # subcommand, exit 2) and its workspace version is 0.1.0, so there is no
 # version response a genuine pinned binary could give. A skip branch keyed
 # on such a response would be dead code for the genuine binary and would
