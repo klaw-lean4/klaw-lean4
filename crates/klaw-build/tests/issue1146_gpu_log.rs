@@ -393,6 +393,39 @@ fn main() {
                 &format!("klaw-gpu|sub={sub}|gpu={gpu_env}|be={be_env}|remote={rem_env}"),
             );
             if sub == "worker" {
+                #[cfg(unix)]
+                if let Ok(audit_out) = env::var("KLAW_TEST_AUDIT_SIDECAR_TMP") {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if let Ok(ents) = fs::read_dir(env::temp_dir()) {
+                        for ent in ents.flatten() {
+                            let p = ent.path();
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            if name.starts_with("klaw_gpu_worker_") {
+                                if let Ok(dm) = fs::symlink_metadata(&p) {
+                                    if dm.file_type().is_dir() {
+                                        let fp = p.join("stderr.log");
+                                        if let Ok(fm) = fs::symlink_metadata(&fp) {
+                                            append_log(
+                                                &audit_out,
+                                                &format!(
+                                                    "dir_is_dir={}|dir_mode={:o}|file_is_file={}|file_mode={:o}|nlink={}",
+                                                    dm.file_type().is_dir(),
+                                                    dm.permissions().mode() & 0o777,
+                                                    fm.file_type().is_file(),
+                                                    fm.permissions().mode() & 0o777,
+                                                    fm.nlink()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if mode == "fail_worker" {
                     eprintln!("CUDA driver initialization failed: stub error 999");
                     std::process::exit(1);
@@ -2287,4 +2320,207 @@ fn inv10_1146_cue_blk1_worker_stdio_null_fallback_and_validnb_url_guards() {
     .unwrap();
     assert_eq!(pos_st["gpu_remote_status"], "online(cuda)");
     assert!(pos_st["gpu_remote_error"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn inv10_1146_muse_validnb1_worker_sidecar_symlink_preemption_and_permissions() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let h = MockHarness::new("inv10_muse_validnb1_sidecar");
+    let kb_buf = klaw_build_bin();
+    let kb = kb_buf.as_path();
+    let real_gpu = h
+        .rust_root
+        .join("target")
+        .join("release")
+        .join(format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX));
+    h.set_mode("klaw-gpu", "worker_remote_fallback");
+
+    let sentinel = "VICTIM_SENTINEL_MUST_SURVIVE_SHIM_AND_BUILD\n";
+    let victim = h.dir.join("victim_sentinel.txt");
+    fs::write(&victim, sentinel).unwrap();
+    let dangling_victim = h.dir.join("dangling_never_created.txt");
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Part 1: Direct subprocess shim boundary (`klaw-build worker` with Stdio::null() stderr)
+    //         when `KLAW_GPU_WORKER_STDERR_LOG` is pre-planted with:
+    //         (a) symlink to existing victim file -> must NOT truncate or append to victim,
+    //         (b) dangling symlink -> must NOT create target file,
+    //         (c) hardlink (nlink == 2) to victim file -> must NOT append to victim,
+    //         (d) permissive 0644 file with expected ID -> must reject and leave untouched,
+    //         (e) positive control: clean 0600 single-link file -> captures fallback stderr.
+    // ─────────────────────────────────────────────────────────────────────────
+    let run_worker_shim = |sidecar_log: &Path, expected_id: Option<&str>| {
+        let mut cmd = Command::new(kb);
+        cmd.arg("worker")
+            .env("KLAW_GPU_REAL_BIN", &real_gpu)
+            .env("KLAW_GPU_WORKER_STDERR_LOG", sidecar_log)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(eid) = expected_id {
+            cmd.env("KLAW_GPU_WORKER_STDERR_ID", eid);
+        } else {
+            cmd.env_remove("KLAW_GPU_WORKER_STDERR_ID");
+        }
+        let mut child = cmd.spawn().expect("spawn klaw-build worker shim");
+        {
+            let mut sin = child.stdin.take().unwrap();
+            let mut sout = child.stdout.take().unwrap();
+            sin.write_all(&[b'K', b'G', b'W', b'1', 1u8, 0, 0, 0, 0]).unwrap();
+            sin.flush().unwrap();
+            let mut resp1 = [0u8; 10];
+            sout.read_exact(&mut resp1).unwrap();
+            assert_eq!(&resp1[0..4], b"KGR1");
+
+            sin.write_all(&[b'K', b'G', b'W', b'1', 4u8, 0, 0, 0, 0]).unwrap();
+            sin.flush().unwrap();
+            let mut resp2 = [0u8; 10];
+            sout.read_exact(&mut resp2).unwrap();
+            assert_eq!(&resp2[0..4], b"KGR1");
+        }
+        let st = child.wait().unwrap();
+        assert!(st.success(), "worker shim subprocess failed: {st}");
+    };
+
+    let sym_live = h.dir.join("preplanted_live_sym.log");
+    symlink(&victim, &sym_live).unwrap();
+    run_worker_shim(&sym_live, None);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        sentinel,
+        "shim followed symlink and appended/clobbered victim file"
+    );
+
+    let sym_dangling = h.dir.join("preplanted_dangling_sym.log");
+    symlink(&dangling_victim, &sym_dangling).unwrap();
+    run_worker_shim(&sym_dangling, None);
+    assert!(
+        !dangling_victim.exists(),
+        "shim created file through dangling symlink"
+    );
+
+    let hardlink_log = h.dir.join("preplanted_hardlink.log");
+    fs::hard_link(&victim, &hardlink_log).unwrap();
+    run_worker_shim(&hardlink_log, None);
+    let _ = fs::remove_file(&hardlink_log);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        sentinel,
+        "shim wrote through hardlinked (nlink=2) file"
+    );
+
+    let perm_0644 = h.dir.join("permissive_0644.log");
+    fs::write(&perm_0644, "PERM_SENTINEL\n").unwrap();
+    fs::set_permissions(&perm_0644, fs::Permissions::from_mode(0o644)).unwrap();
+    let pmeta = fs::symlink_metadata(&perm_0644).unwrap();
+    let pid_str = format!("{}:{}", pmeta.dev(), pmeta.ino());
+    run_worker_shim(&perm_0644, Some(&pid_str));
+    assert_eq!(
+        fs::read_to_string(&perm_0644).unwrap(),
+        "PERM_SENTINEL\n",
+        "shim accepted world-readable 0644 sidecar when expected ID was bound"
+    );
+
+    // Positive control on direct shim subprocess with valid 0600 single-link file:
+    let clean_0600 = h.dir.join("valid_0600_sidecar.log");
+    fs::write(&clean_0600, "").unwrap();
+    fs::set_permissions(&clean_0600, fs::Permissions::from_mode(0o600)).unwrap();
+    let cmeta = fs::symlink_metadata(&clean_0600).unwrap();
+    let cid_str = format!("{}:{}", cmeta.dev(), cmeta.ino());
+    run_worker_shim(&clean_0600, Some(&cid_str));
+    let captured = fs::read_to_string(&clean_0600).unwrap();
+    assert!(
+        captured.contains("klaw-gpu remote: POST /v1/jobs HTTP 503; local fallback for 60s"),
+        "valid 0600 sidecar failed to capture worker stderr: {captured:?}"
+    );
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Part 2: End-to-end `klaw-build all --gpu remote` with isolated `TMPDIR` containing
+    //         pre-planted symlinks + live worker permission audit (0700 dir, 0600 file,
+    //         nlink == 1, RAII cleanup after stage exit, victim untouched).
+    // ─────────────────────────────────────────────────────────────────────────
+    let isolated_tmp = h.dir.join("isolated_shared_tmp");
+    fs::create_dir_all(&isolated_tmp).unwrap();
+    for seq in 0..8 {
+        let legacy = isolated_tmp.join(format!(
+            "klaw_gpu_worker_stderr_{}_{}.log",
+            std::process::id(),
+            seq
+        ));
+        let _ = symlink(&victim, &legacy);
+    }
+    let audit_log = h.dir.join("live_sidecar_audit.log");
+    let srv_online = MockRemoteWorkersServer::start_online_cuda();
+    h.set_mode("klaw-sem", "ok");
+    h.set_mode("klaw-norm", "ok");
+    h.set_mode("klaw-gpu", "worker_remote_fallback");
+
+    let out_e2e = h.dir.join("out_validnb1_e2e");
+    let o_e2e = Command::new(kb)
+        .env("TMPDIR", &isolated_tmp)
+        .env("KLAW_TEST_AUDIT_SIDECAR_TMP", &audit_log)
+        .env("KLAW_RUST_ROOT", &h.rust_root)
+        .env_remove("KLAW_GPU_REMOTE_URL")
+        .args([
+            "all",
+            "--raw",
+            &h.raw_law.to_string_lossy(),
+            "--out",
+            &out_e2e.to_string_lossy(),
+            "--date",
+            "20261220",
+            "--jobs",
+            "1",
+            "--no-lean",
+            "--gpu",
+            "remote",
+            "--gpu-remote-url",
+            &srv_online.base_url,
+        ])
+        .output()
+        .unwrap();
+    let e2e_txt = combined_out(&o_e2e);
+    assert!(o_e2e.status.success(), "e2e run failed:\n{e2e_txt}");
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        sentinel,
+        "pre-planted TMPDIR symlinks clobbered victim during klaw-build all"
+    );
+
+    let audit_txt = fs::read_to_string(&audit_log).unwrap_or_default();
+    assert!(
+        audit_txt.contains("dir_is_dir=true|dir_mode=700|file_is_file=true|file_mode=600|nlink=1"),
+        "live worker sidecar permissions must be 0700 dir + 0600 single-link file, got:\n{audit_txt}"
+    );
+
+    let leftover: Vec<_> = fs::read_dir(&isolated_tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with("klaw_gpu_worker_") && !s.starts_with("klaw_gpu_worker_stderr_")
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "TempWorkerStderrLog left behind private sidecar dirs after build exit: {leftover:?}"
+    );
+
+    let st_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_e2e.join("build_stages.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_json["gpu_remote_status"], "local-fallback");
+    assert!(
+        st_json["gpu_remote_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("POST /v1/jobs HTTP 503; local fallback for 60s"),
+        "worker fallback stderr lost after sidecar hardening: {st_json}"
+    );
 }

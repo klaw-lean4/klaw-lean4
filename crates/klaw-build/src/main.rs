@@ -1646,6 +1646,7 @@ fn run(args: &[&str]) -> R<String> {
 
 const ENV_GPU_REAL_BIN: &str = "KLAW_GPU_REAL_BIN";
 const ENV_GPU_WORKER_STDERR_LOG: &str = "KLAW_GPU_WORKER_STDERR_LOG";
+const ENV_GPU_WORKER_STDERR_ID: &str = "KLAW_GPU_WORKER_STDERR_ID";
 
 fn is_same_executable(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -1676,6 +1677,48 @@ fn resolve_env_klaw_gpu_override() -> Option<PathBuf> {
     None
 }
 
+/// worker shim 이 `KLAW_GPU_WORKER_STDERR_LOG` 를 열 때 새 파일을 만들거나(`create(false)`) 절단하지 않고,
+/// 심볼릭 링크·비정규 파일(FIFO·소켓·디바이스·디렉터리)·하드링크(`nlink != 1`) 추종 및
+/// `lstat`↔`fstat` TOCTOU 교체를 차단한다 (#1146 Muse validNB-1).
+fn open_verified_worker_stderr_log(lp: &Path, expected_id: Option<&str>) -> Option<File> {
+    let lmeta = fs::symlink_metadata(lp).ok()?;
+    if !lmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.nlink() != 1 {
+            return None;
+        }
+    }
+    let f = fs::OpenOptions::new().append(true).open(lp).ok()?;
+    let fmeta = f.metadata().ok()?;
+    if !fmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() || fmeta.nlink() != 1 {
+            return None;
+        }
+        if let Some(exp) = expected_id {
+            if !exp.is_empty() {
+                let actual = format!("{}:{}", fmeta.dev(), fmeta.ino());
+                if actual != exp || (fmeta.mode() & 0o077) != 0 {
+                    return None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_id;
+    }
+    Some(f)
+}
+
 /// 고정 `ksem-front` (`gpu_client.rs`)가 `$KLAW_GPU_BIN worker` 의 `stderr` 를 `Stdio::null()` 로 버리고
 /// 고정 `klaw-gpu` (`remote.rs`)는 원격 전송 실패·검증 불일치를 worker `stderr` 로만 기록하므로,
 /// `run_with_gpu` 가 `KLAW_GPU_BIN` 을 `klaw-build` 자신으로 감싸고 `worker` 호출 시 fd 2 를
@@ -1702,20 +1745,21 @@ fn maybe_exec_gpu_worker_shim() {
     let log_path_opt = std::env::var_os(ENV_GPU_WORKER_STDERR_LOG)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let expected_id_opt = std::env::var(ENV_GPU_WORKER_STDERR_ID)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let mut c = Command::new(&real_bin);
     c.arg("worker").args(args_os);
     c.env("KLAW_GPU_BIN", &real_bin);
     c.env_remove(ENV_GPU_REAL_BIN);
     c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    c.env_remove(ENV_GPU_WORKER_STDERR_ID);
     c.stdin(Stdio::inherit()).stdout(Stdio::inherit());
     if let Some(lp) = log_path_opt {
-        match fs::OpenOptions::new().create(true).append(true).open(&lp) {
-            Ok(f) => {
-                c.stderr(Stdio::from(f));
-            }
-            Err(_) => {
-                c.stderr(Stdio::inherit());
-            }
+        if let Some(f) = open_verified_worker_stderr_log(&lp, expected_id_opt.as_deref()) {
+            c.stderr(Stdio::from(f));
+        } else {
+            c.stderr(Stdio::inherit());
         }
     } else {
         c.stderr(Stdio::inherit());
@@ -2495,26 +2539,161 @@ fn log_gpu_startup_summary(
     }
 }
 
-struct TempWorkerStderrLog(PathBuf);
+fn worker_sidecar_random_hex_128() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut rand_bytes = [0u8; 16];
+    let urandom_ok = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rand_bytes))
+        .is_ok();
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stack_addr = (&rand_bytes as *const _ as usize) as u64;
+    let mut hasher = Sha256::new();
+    hasher.update(if urandom_ok { &[1u8][..] } else { &[0u8][..] });
+    hasher.update(rand_bytes);
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(stack_addr.to_le_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn create_private_sidecar_dir(dir: &Path) -> std::io::Result<()> {
+    let mut db = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_exclusive_sidecar_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
+struct TempWorkerStderrLog {
+    dir: PathBuf,
+    file_path: PathBuf,
+    file: File,
+    file_id: Option<String>,
+}
 
 impl TempWorkerStderrLog {
+    const MAX_ATTEMPTS: usize = 32;
+
     fn create() -> Option<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "klaw_gpu_worker_stderr_{}_{}.log",
-            std::process::id(),
-            seq
-        ));
-        File::create(&p).ok()?;
-        Some(Self(p))
+        let pid = std::process::id();
+        let base_dir = std::env::temp_dir();
+        let candidates = (0..Self::MAX_ATTEMPTS).map(|_| {
+            let nonce = worker_sidecar_random_hex_128();
+            base_dir.join(format!("klaw_gpu_worker_{pid}_{seq}_{nonce}"))
+        });
+        Self::create_from_candidates(candidates)
+    }
+
+    fn create_from_candidates<I>(candidates: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        for dir in candidates.into_iter().take(Self::MAX_ATTEMPTS) {
+            match create_private_sidecar_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+            let file_path = dir.join("stderr.log");
+            let file = match create_exclusive_sidecar_file(&file_path) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = fs::remove_dir(&dir);
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return None;
+                }
+            };
+            let fmeta = match file.metadata() {
+                Ok(m) if m.file_type().is_file() => m,
+                _ => {
+                    drop(file);
+                    let _ = fs::remove_file(&file_path);
+                    let _ = fs::remove_dir(&dir);
+                    return None;
+                }
+            };
+            #[cfg(unix)]
+            let file_id = {
+                use std::os::unix::fs::MetadataExt;
+                Some(format!("{}:{}", fmeta.dev(), fmeta.ino()))
+            };
+            #[cfg(not(unix))]
+            let file_id = {
+                let _ = fmeta;
+                None
+            };
+            return Some(Self {
+                dir,
+                file_path,
+                file,
+                file_id,
+            });
+        }
+        None
+    }
+
+    fn read_captured_bytes(&mut self) -> Vec<u8> {
+        if self.file.seek(SeekFrom::Start(0)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        let _ = self.file.read_to_end(&mut buf);
+        buf
     }
 }
 
 impl Drop for TempWorkerStderrLog {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::symlink_metadata(&self.file_path)
+            .map(|m| !m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.file_path);
+        }
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
@@ -2551,6 +2730,7 @@ fn run_with_gpu(
     }
     c.env_remove(ENV_GPU_REAL_BIN);
     c.env_remove(ENV_GPU_WORKER_STDERR_LOG);
+    c.env_remove(ENV_GPU_WORKER_STDERR_ID);
     let mut worker_log_guard: Option<TempWorkerStderrLog> = None;
     if let Some(rr) = rust_root {
         if let Some(gbin) = ensure_klaw_gpu_bin(rr, gpu) {
@@ -2564,7 +2744,10 @@ fn run_with_gpu(
             {
                 c.env("KLAW_GPU_BIN", &shim_exe);
                 c.env(ENV_GPU_REAL_BIN, &gbin);
-                c.env(ENV_GPU_WORKER_STDERR_LOG, &log_guard.0);
+                c.env(ENV_GPU_WORKER_STDERR_LOG, &log_guard.file_path);
+                if let Some(ref fid) = log_guard.file_id {
+                    c.env(ENV_GPU_WORKER_STDERR_ID, fid);
+                }
                 worker_log_guard = Some(log_guard);
             } else {
                 c.env("KLAW_GPU_BIN", &gbin);
@@ -2581,8 +2764,8 @@ fn run_with_gpu(
     c.stderr(Stdio::piped());
     let o = c.output().map_err(|x| format!("{name} 실행 실패: {x}"))?;
     let worker_stderr = worker_log_guard
-        .as_ref()
-        .and_then(|g| fs::read(&g.0).ok())
+        .as_mut()
+        .map(TempWorkerStderrLog::read_captured_bytes)
         .unwrap_or_default();
     drop(worker_log_guard);
     if !o.status.success() {
@@ -29424,5 +29607,137 @@ fn fixture() {}
         assert!(agg_missing.worker_error.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_1146_worker_sidecar_log_preempted_symlink_retry_and_permissions() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "klaw_test_1146_sidecar_sym_{}_{}",
+            std::process::id(),
+            worker_sidecar_random_hex_128()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sentinel = "VICTIM_SENTINEL_MUST_NOT_BE_TRUNCATED_OR_APPENDED\n";
+        let victim = root.join("victim.txt");
+        fs::write(&victim, sentinel).unwrap();
+        let dangling_target = root.join("dangling_never_created.txt");
+
+        // 1) Direct file helper negative controls: pre-planted symlink (live or dangling) must
+        //    fail with AlreadyExists (`O_CREAT | O_EXCL`) without truncating or creating target.
+        let direct_sym = root.join("direct_file_sym.log");
+        symlink(&victim, &direct_sym).unwrap();
+        let err_live = create_exclusive_sidecar_file(&direct_sym).unwrap_err();
+        assert_eq!(err_live.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+
+        let direct_dangling = root.join("direct_dangling_sym.log");
+        symlink(&dangling_target, &direct_dangling).unwrap();
+        let err_dangling = create_exclusive_sidecar_file(&direct_dangling).unwrap_err();
+        assert_eq!(err_dangling.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists());
+
+        // 2) Candidate-chain preemption: candidates 0..=3 are pre-planted (symlink to victim,
+        //    dangling symlink, existing regular file, and pre-planted directory containing a
+        //    symlink `stderr.log -> victim`). `create_from_candidates` must skip all 4 without
+        //    touching `victim` and succeed on candidate 4 with 0700 dir + 0600 file.
+        let cand0_sym = root.join("cand0_sym_to_victim");
+        symlink(&victim, &cand0_sym).unwrap();
+        let cand1_dangling = root.join("cand1_dangling_sym");
+        symlink(&dangling_target, &cand1_dangling).unwrap();
+        let cand2_reg = root.join("cand2_existing_file");
+        fs::write(&cand2_reg, "EXISTING_REG_CONTENT\n").unwrap();
+        let cand3_dir = root.join("cand3_preplanted_dir");
+        fs::create_dir(&cand3_dir).unwrap();
+        fs::set_permissions(&cand3_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&victim, cand3_dir.join("stderr.log")).unwrap();
+        let cand4_fresh = root.join("cand4_fresh_private");
+
+        // All-preempted exhaustion fails closed without touching victim.
+        assert!(TempWorkerStderrLog::create_from_candidates(vec![
+            cand0_sym.clone(),
+            cand1_dangling.clone(),
+            cand2_reg.clone(),
+            cand3_dir.clone(),
+        ])
+        .is_none());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+
+        // With an unpreempted fallback candidate, alternate path `cand4_fresh` is selected.
+        let mut guard = TempWorkerStderrLog::create_from_candidates(vec![
+            cand0_sym.clone(),
+            cand1_dangling.clone(),
+            cand2_reg.clone(),
+            cand3_dir.clone(),
+            cand4_fresh.clone(),
+        ])
+        .expect("must fall over to unpreempted candidate");
+        assert_eq!(guard.dir, cand4_fresh);
+        assert_eq!(guard.file_path, cand4_fresh.join("stderr.log"));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+        assert_eq!(fs::read_to_string(&cand2_reg).unwrap(), "EXISTING_REG_CONTENT\n");
+
+        let dir_meta = fs::symlink_metadata(&guard.dir).unwrap();
+        assert!(dir_meta.file_type().is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let file_meta = fs::symlink_metadata(&guard.file_path).unwrap();
+        assert!(file_meta.file_type().is_file());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(file_meta.nlink(), 1);
+
+        // 3) Shim opener negative & positive controls:
+        //    - Rejects symlink to victim, dangling symlink, hardlinked file (nlink == 2),
+        //      mismatched inode ID, permissive 0644 file under expected_id, directory, and missing path.
+        assert!(open_verified_worker_stderr_log(&direct_sym, None).is_none());
+        assert!(open_verified_worker_stderr_log(&direct_dangling, None).is_none());
+        assert!(open_verified_worker_stderr_log(&cand3_dir.join("stderr.log"), None).is_none());
+        assert!(open_verified_worker_stderr_log(&guard.dir, None).is_none());
+        assert!(open_verified_worker_stderr_log(&root.join("missing.log"), None).is_none());
+
+        let hardlink_p = root.join("hardlink_victim.log");
+        fs::hard_link(&victim, &hardlink_p).unwrap();
+        assert!(open_verified_worker_stderr_log(&hardlink_p, None).is_none());
+
+        let permissive_p = root.join("permissive_0644.log");
+        fs::write(&permissive_p, "").unwrap();
+        fs::set_permissions(&permissive_p, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_meta = fs::symlink_metadata(&permissive_p).unwrap();
+        let perm_id = format!("{}:{}", perm_meta.dev(), perm_meta.ino());
+        assert!(open_verified_worker_stderr_log(&permissive_p, Some(&perm_id)).is_none());
+        assert!(open_verified_worker_stderr_log(&guard.file_path, Some("0:0")).is_none());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+        assert!(!dangling_target.exists());
+
+        // Positive control: verified sidecar file opens for append and parent fd reads it back.
+        let mut shim_f =
+            open_verified_worker_stderr_log(&guard.file_path, guard.file_id.as_deref())
+                .expect("valid 0600 sidecar must open");
+        writeln!(
+            shim_f,
+            "klaw-gpu remote: POST /v1/jobs HTTP 503; local fallback for 60s"
+        )
+        .unwrap();
+        shim_f.flush().unwrap();
+        drop(shim_f);
+        let captured = String::from_utf8(guard.read_captured_bytes()).unwrap();
+        assert_eq!(
+            captured,
+            "klaw-gpu remote: POST /v1/jobs HTTP 503; local fallback for 60s\n"
+        );
+
+        let created_dir = guard.dir.clone();
+        let created_file = guard.file_path.clone();
+        drop(guard);
+        assert!(fs::symlink_metadata(&created_file).is_err());
+        assert!(fs::symlink_metadata(&created_dir).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
