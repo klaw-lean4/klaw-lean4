@@ -75,7 +75,7 @@ check "같은 모드 플래그 반복 허용" 0 "$(run --check-only --check-only
 
 # 최소 PATH (시스템 도구·rustup 가리기) 준비
 mkdir -p "$TMP/minbin"
-for t in bash uname sed head awk dirname pwd cat ls; do ln -sf "$(command -v $t)" "$TMP/minbin/$t" 2>/dev/null; done
+for t in bash uname sed head awk dirname pwd cat ls; do p="$(command -v "$t")"; case "$p" in /*) ln -sf "$p" "$TMP/minbin/$t" 2>/dev/null ;; esac; done
 run_min() { PATH="$TMP/bin:$TMP/minbin" bash "$TMP/repo/scripts/bootstrap.sh" "$@" >"$TMP/out.log" 2>&1; echo $?; }
 
 # python3 누락 시 설치 안내에 python3 가 포함돼야 한다.
@@ -193,10 +193,38 @@ esac
 rm "$TMP/bin/jq"
 # 시스템 jq가 있으면 PATH에서 가려야 하므로 최소 PATH로 실행
 mkdir -p "$TMP/minbin"
-for t in bash uname sed head awk printf dirname pwd cat ls; do ln -sf "$(command -v $t)" "$TMP/minbin/$t" 2>/dev/null; done
+for t in bash uname sed head awk printf dirname pwd cat ls; do p="$(command -v "$t")"; case "$p" in /*) ln -sf "$p" "$TMP/minbin/$t" 2>/dev/null ;; esac; done
 PATH="$TMP/bin:$TMP/minbin" bash "$TMP/repo/scripts/bootstrap.sh" --check-only >"$TMP/out.log" 2>&1
 check "도구 누락 시 실패" 1 "$?"
 grep -q "jq" "$TMP/out.log" && check "누락 안내 출력" 0 0 || check "누락 안내 출력" 0 1
+
+# jq 복구 후 macOS gcc=clang 'Configured with:' 접두 라인 필터 및 minbin 순환 심링크 방지 검증
+printf '#!/usr/bin/env bash
+[ "$1" = "--version" ] && echo "jq-1.7"
+exit 0
+' > "$TMP/bin/jq"
+chmod +x "$TMP/bin/jq"
+cat > "$TMP/bin/gcc" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "Configured with: --prefix=/Library/Developer/CommandLineTools/usr"
+  echo "Apple clang version 16.0.0 (clang-1600.0.26.3)"
+fi
+exit 0
+EOF
+chmod +x "$TMP/bin/gcc"
+check "macOS gcc Configured with 필터 통과" 0 "$(run_min --check-only)"
+grep -q "ok   gcc (Apple clang version 16.0.0" "$TMP/out.log" && check "macOS gcc 실제 버전 줄 출력" 0 0 || check "macOS gcc 실제 버전 줄 출력" 0 1
+grep -q "Configured with" "$TMP/out.log" && check "macOS gcc Configured with 제외" 0 1 || check "macOS gcc Configured with 제외" 0 0
+
+bad_link=0
+for b in printf pwd; do
+  if [ -L "$TMP/minbin/$b" ]; then
+    target="$(readlink "$TMP/minbin/$b")"
+    case "$target" in /*) ;; *) bad_link=1 ;; esac
+  fi
+done
+check "minbin 빌트인 순환 심링크 방지" 0 "$bad_link"
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

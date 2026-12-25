@@ -42,7 +42,7 @@ say() { printf '== %s\n' "$*"; }
 fail=0
 need() { # $1=명령 $2=설치 안내
   if command -v "$1" >/dev/null 2>&1; then
-    printf '  ok   %s (%s)\n' "$1" "$("$1" --version 2>/dev/null | head -1)"
+    printf '  ok   %s (%s)\n' "$1" "$("$1" --version 2>/dev/null | awk '!/Configured with/ { print; exit }')"
   else
     printf '  없음 %s — %s\n' "$1" "$2" >&2
     fail=1
