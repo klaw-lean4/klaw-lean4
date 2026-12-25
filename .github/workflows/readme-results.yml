@@ -1,0 +1,48 @@
+name: readme-results
+
+# Renders the klaw-results section of README.md from the committed
+# metrics JSON (metrics/readme-results.json). The metrics JSON itself is
+# produced on the corpus build host by scripts/extract_corpus_metrics.py
+# (build completion + periodic runs) and delivered as a commit/PR,
+# because GitHub-hosted runners cannot reach the corpus data.
+# Auto-commit to develop is a user-directed exception to the
+# no-direct-push rule, limited to README.md only.
+
+on:
+  push:
+    branches: [develop]
+    paths:
+      - "metrics/readme-results.json"
+      - "scripts/render_readme_results.py"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: readme-results
+  cancel-in-progress: false
+
+jobs:
+  render:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: develop
+      - name: Render README results section
+        run: python3 scripts/render_readme_results.py metrics/readme-results.json README.md
+      - name: Commit if changed
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "README unchanged"
+            exit 0
+          fi
+          git config user.name "klaw-results-bot"
+          git config user.email "noreply@github.com"
+          git add README.md
+          git commit -m "docs(readme): 빌드·분석 결과 지표 자동 갱신 [skip ci]"
+          git push origin develop
