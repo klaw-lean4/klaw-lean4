@@ -31,7 +31,7 @@ for a in "$@"; do
     -h|--help)
       # 헤더 주석 블록만 출력한다. 줄 번호에 결합하지 않아 주석이 늘거나 줄어도
       # 내부 코드가 새거나 사용법이 잘리지 않는다.
-      awk 'NR == 1 && /^#!/ { next } /^#/ { sub(/^#/, ""); sub(/^ /, ""); print; next } { exit }' "$0"
+      awk 'NR == 1 && /^#!/ { next } /^#/ { sub(/^#/, ""); sub(/^ /, ""); print; next } { exit }' "$ROOT/scripts/bootstrap.sh"
       exit 0 ;;
     *) echo "알 수 없는 인자: $a (--full|--deps|--check-only)" >&2; exit 2 ;;
   esac

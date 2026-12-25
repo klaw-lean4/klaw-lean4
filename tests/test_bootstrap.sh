@@ -59,6 +59,14 @@ grep -q "빌드 범위 밖" "$TMP/out.log" && check "help 헤더 감소 시 사�
 if grep -q "set -euo" "$TMP/out.log"; then check "help 헤더 감소 시 내부 코드 비노출" 0 1; else check "help 헤더 감소 시 내부 코드 비노출" 0 0; fi
 cp "$TMP/bootstrap.sh.orig" "$TMP/repo/scripts/bootstrap.sh"
 
+# 루트 외 디렉터리에서 상대 경로로 --help/-h 를 호출해도 cd "$ROOT" 뒤에 자기 파일을 열어 출력해야 한다.
+(cd "$TMP/repo/scripts" && PATH="$TMP/bin:/usr/bin:/bin" bash bootstrap.sh --help >"$TMP/out.log" 2>&1)
+check "help scripts 디렉터리 상대경로 통과" 0 "$?"
+grep -q "bash scripts/bootstrap.sh --full" "$TMP/out.log" && check "help scripts 상대경로 사용법 출력" 0 0 || check "help scripts 상대경로 사용법 출력" 0 1
+(cd "$TMP" && PATH="$TMP/bin:/usr/bin:/bin" bash repo/scripts/bootstrap.sh -h >"$TMP/out.log" 2>&1)
+check "help 상위 디렉터리 상대경로 통과" 0 "$?"
+if grep -q "set -euo" "$TMP/out.log"; then check "help 상대경로 내부 코드 비노출" 0 1; else check "help 상대경로 내부 코드 비노출" 0 0; fi
+
 # 모드 플래그 충돌은 조용한 last-wins 가 아니라 종료 코드 2로 거부한다.
 check "모드 플래그 충돌 거부" 2 "$(run --deps --check-only)"
 grep -q "하나만 지정" "$TMP/out.log" && check "충돌 거부 안내" 0 0 || check "충돌 거부 안내" 0 1
