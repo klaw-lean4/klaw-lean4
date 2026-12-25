@@ -3129,13 +3129,18 @@ fn flush_service_track(rel: &str, svc: &mut Option<ServiceTrack>, errs: &mut Vec
 }
 
 /// 워크플로 파일별로 허용된 쓰기 권한 스코프(#1001 validNB-1).
-/// 실재 워크플로(codeql.yml, repos-bump.yml, roadmap-digest.yml)가 필요로 하는 스코프만 허용하고
-/// 나머지 파일·스코프의 `write` 는 fail-closed로 차단한다.
+/// 실재 워크플로(codeql.yml, repos-bump.yml, roadmap-digest.yml, readme-results.yml)가
+/// 필요로 하는 스코프만 허용하고 나머지 파일·스코프의 `write` 는 fail-closed로 차단한다.
 fn allowed_write_scopes_for(rel: &str) -> &'static [&'static str] {
     match rel {
         ".github/workflows/codeql.yml" => &["security-events"],
         ".github/workflows/repos-bump.yml" => &["contents", "pull-requests"],
         ".github/workflows/roadmap-digest.yml" => &["issues"],
+        // readme-results.yml: metrics/readme-results.json 입력으로 README.md의
+        // klaw-results 마커 구간만 렌더링해 [skip ci] 커밋으로 develop에 반영하는
+        // 단일 목적 워크플로라 contents만 허용한다. actions/issues/pull-requests 등
+        // 다른 쓰기 스코프는 허용하지 않는다.
+        ".github/workflows/readme-results.yml" => &["contents"],
         _ => &[],
     }
 }
@@ -7291,6 +7296,11 @@ mod tests {
                 "permissions:\n  issues: write\n  contents: read\n",
                 "permissions:\n  contents: write\n",
             ),
+            (
+                ".github/workflows/readme-results.yml",
+                "permissions:\n  contents: write\n",
+                "permissions:\n  pull-requests: write\n",
+            ),
         ] {
             write(&tree.root, rel, &wf_with_top(allowed_perms));
             let errs = check_root(&tree.root);
@@ -7305,6 +7315,21 @@ mod tests {
                 "non-allowlisted write scope for `{rel}` must fail: {errs:?}"
             );
             fs::remove_file(tree.root.join(rel)).unwrap();
+        }
+
+        // readme-results.yml은 contents만 허용하고 다른 쓰기 스코프는 전부 차단한다.
+        for scope in ["actions", "issues", "pull-requests"] {
+            write(
+                &tree.root,
+                ".github/workflows/readme-results.yml",
+                &wf_with_top(&format!("permissions:\n  {scope}: write\n")),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["permissions", "허용목록에 없음"]),
+                "readme-results `{scope}: write` must fail closed: {errs:?}"
+            );
+            fs::remove_file(tree.root.join(".github/workflows/readme-results.yml")).unwrap();
         }
 
         // 허용 파일의 흐름 매핑·job-level 쓰기 스코프는 허용목록 안이면 통과한다.

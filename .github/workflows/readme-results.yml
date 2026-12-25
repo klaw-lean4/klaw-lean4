@@ -12,12 +12,16 @@ on:
   push:
     branches: [develop]
     paths:
-      - "metrics/readme-results.json"
-      - "scripts/render_readme_results.py"
+      - metrics/readme-results.json
+      - scripts/render_readme_results.py
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
+# contents: write only: renders the klaw-results marker section of
+# README.md from metrics/readme-results.json and auto-commits README.md
+# alone ([skip ci]) to develop. No other write scope is allowlisted
+# for this file in supply_chain.rs (#1001).
 permissions:
   contents: write
 
