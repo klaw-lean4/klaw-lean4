@@ -26,7 +26,8 @@ SENSITIVE = [
 
 
 def fmt_int(n):
-    return f"{n:,}" if isinstance(n, int) else str(n)
+    # bool is an int subclass; True/False are not counts.
+    return f"{n:,}" if isinstance(n, int) and not isinstance(n, bool) else "—"
 
 
 def esc(value):
@@ -78,7 +79,7 @@ def render(metrics):
         lines.append("|---|---:|---:|---|")
         for d in docs:
             cov = d.get("coverage")
-            cov_s = f"{cov:.4f}" if isinstance(cov, (int, float)) else "—"
+            cov_s = f"{cov:.4f}" if isinstance(cov, (int, float)) and not isinstance(cov, bool) else "—"
             lines.append(
                 f"| {esc(d['label'])} | {esc(fmt_int(d.get('count')))} | {cov_s} | {esc(d.get('note', ''))} |"
             )
@@ -93,7 +94,10 @@ def render(metrics):
         for p in problems:
             lines.append(f"| {esc(p['label'])} | {esc(fmt_int(p.get('count')))} |")
     else:
-        lines.append("현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.")
+        if status == "running":
+            lines.append("현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.")
+        else:
+            lines.append("유형별 통계가 없습니다.")
     lines.append("")
 
     cases = metrics.get("confirmed_cases") or []

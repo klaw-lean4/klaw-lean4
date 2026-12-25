@@ -69,6 +69,31 @@ def test_empty_problems_honest():
     m = dict(FIXTURE, problems_by_type=[], confirmed_cases=[])
     out = render(m)
     assert "확정 통계는 아직 없습니다" in out
+    # vNB-2: completed + 빈 problems는 진행 중이 아니다 (통계 0건 단정도 안 함).
+    done = dict(FIXTURE, build_status="completed", problems_by_type=[])
+    out_done = render(done)
+    assert "진행 중이라" not in out_done
+    assert "유형별 통계가 없습니다" in out_done
+
+
+def test_bool_coverage_count_rejected():
+    # vNB-3: bool은 int 서브클래스라 1/0으로 통과하면 안 된다.
+    m = dict(
+        FIXTURE,
+        documents=[{"label": "법률", "count": True, "coverage": True, "note": ""}],
+        problems_by_type=[{"label": "p", "count": False}],
+    )
+    out = render(m)
+    assert "| 법률 | — | — |" in out
+    assert "| p | — |" in out
+    assert "1.0000" not in out
+    # 대조군: 실제 int 1 / float 1.0은 그대로 표시된다.
+    ctrl = dict(
+        FIXTURE,
+        documents=[{"label": "법률", "count": 1, "coverage": 1.0, "note": ""}],
+        problems_by_type=[{"label": "p", "count": 1}],
+    )
+    assert "| 법률 | 1 | 1.0000 |" in render(ctrl)
 
 
 def test_sensitive_scan():
@@ -235,6 +260,7 @@ if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
     test_empty_problems_honest()
+    test_bool_coverage_count_rejected()
     test_sensitive_scan()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
