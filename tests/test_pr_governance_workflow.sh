@@ -280,6 +280,69 @@ assert_forced_pinned_install 'missing binary'
 # Offline CI cannot resolve a tag to a commit SHA, so the expected rev is a
 # fixed literal. A drift in any pin site fails closed.
 lock="$root/repos.lock.json"
+# Parse repos.lock.json with a real JSON parser and fail closed on any
+# duplicate object key at any nesting level. JSON decodes string escapes
+# before keys are compared, so "\u0074ag" (tag), "\u0072ev" (rev) and
+# "\u006blaw-spec" (klaw-spec) collide with the plain keys that the
+# line-based awk gate below cannot see (validNB-1). It also cross-checks the
+# decoded klaw-spec pin values against the awk-extracted ones so the gate and
+# JSON consumers (install-deps.sh, serde) agree on the same value.
+check_lock_json() {
+  local lock_file=$1 want_tag=$2 want_rev=$3 err
+  command -v python3 >/dev/null 2>&1 || fail 'python3 is required to parse repos.lock.json'
+  if ! err=$(python3 - "$lock_file" "$want_tag" "$want_rev" 2>&1 <<'PY'
+import json, sys
+
+lock_path, want_tag, want_rev = sys.argv[1], sys.argv[2], sys.argv[3]
+
+class Pairs(list):
+    pass
+
+def convert(node, path, dups):
+    if isinstance(node, Pairs):
+        obj = {}
+        seen = set()
+        for k, v in node:
+            child = f"{path}.{k}" if path else k
+            if k in seen:
+                dups.append(child)
+                continue
+            seen.add(k)
+            obj[k] = convert(v, child, dups)
+        return obj
+    if isinstance(node, list):
+        return [convert(v, f"{path}[{i}]", dups) for i, v in enumerate(node)]
+    return node
+
+try:
+    with open(lock_path, encoding="utf-8") as f:
+        raw = json.load(f, object_pairs_hook=Pairs)
+except (OSError, ValueError) as e:
+    sys.stderr.write(f"repos.lock.json is not valid JSON: {e}\n")
+    sys.exit(1)
+
+dups = []
+data = convert(raw, "", dups)
+if dups:
+    sys.stderr.write("repos.lock.json contains duplicate JSON object key(s): " + ", ".join(dups) + "\n")
+    sys.exit(1)
+repos = data.get("repos") if isinstance(data, dict) else None
+spec = repos.get("klaw-spec") if isinstance(repos, dict) else None
+if not isinstance(spec, dict):
+    sys.stderr.write("repos.lock.json has no klaw-spec JSON object\n")
+    sys.exit(1)
+if spec.get("tag") != want_tag:
+    sys.stderr.write(f"repos.lock.json klaw-spec tag JSON value {spec.get('tag')!r} != awk-extracted {want_tag!r}\n")
+    sys.exit(1)
+if spec.get("rev") != want_rev:
+    sys.stderr.write(f"repos.lock.json klaw-spec rev JSON value {spec.get('rev')!r} != awk-extracted {want_rev!r}\n")
+    sys.exit(1)
+PY
+  ); then
+    fail "$err"
+  fi
+}
+
 # Parse the klaw-spec pin and fail closed unless the klaw-spec block and both
 # the tag and rev keys each occur exactly once. A last-wins read would accept
 # duplicate tag/rev keys or a duplicate klaw-spec block whenever the unpinned
@@ -343,6 +406,7 @@ check_lock_pins() {
   lock_rev=$(printf '%s\n' "$report" | sed -n '8p')
   [ -n "$lock_tag" ] || fail 'repos.lock.json is missing the klaw-spec tag pin'
   [ -n "$lock_rev" ] || fail 'repos.lock.json is missing the klaw-spec rev pin'
+  check_lock_json "$lock_file" "$lock_tag" "$lock_rev"
 }
 check_lock_pins "$lock"
 
@@ -441,6 +505,72 @@ if dup_block_out=$(check_lock_pins "$dup_block" 2>&1); then
   fail 'INV-10 negative: duplicate klaw-spec block satisfied the pin check'
 fi
 printf '%s\n' "$dup_block_out" | grep -Fq 'must contain exactly one klaw-spec block' || fail "INV-10 dup_block failed for the wrong reason: $dup_block_out"
+
+# INV-10 negative controls for unicode-escaped duplicate keys (validNB-1):
+# JSON decodes "\u0074ag"/"\u0072ev"/"\u006blaw-spec" to tag/rev/klaw-spec
+# before object keys are compared, so the line-based awk gate above sees one
+# key while json.loads consumers resolve last-wins. Each escaped duplicate
+# must be rejected by the JSON layer instead of passing the pin check.
+esc_dup_tag="$tmp/lock-esc-dup-tag.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+    print
+    print "      \"\\u0074ag\": \"v0.1.1\","
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$esc_dup_tag"
+cmp -s "$lock" "$esc_dup_tag" && fail 'INV-10 esc_dup_tag fixture was not mutated'
+if esc_dup_tag_out=$(check_lock_pins "$esc_dup_tag" 2>&1); then
+  fail 'INV-10 negative: unicode-escaped duplicate tag key satisfied the pin check'
+fi
+printf '%s\n' "$esc_dup_tag_out" | grep -Fq 'duplicate JSON object key(s): repos.klaw-spec.tag' || fail "INV-10 esc_dup_tag failed for the wrong reason: $esc_dup_tag_out"
+
+esc_dup_rev="$tmp/lock-esc-dup-rev.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"rev"[[:space:]]*:[[:space:]]*"[^"]*",?[[:space:]]*$/ && !done {
+    print
+    print "      \"\\u0072ev\": \"0000000000000000000000000000000000000000\","
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$esc_dup_rev"
+cmp -s "$lock" "$esc_dup_rev" && fail 'INV-10 esc_dup_rev fixture was not mutated'
+if esc_dup_rev_out=$(check_lock_pins "$esc_dup_rev" 2>&1); then
+  fail 'INV-10 negative: unicode-escaped duplicate rev key satisfied the pin check'
+fi
+printf '%s\n' "$esc_dup_rev_out" | grep -Fq 'duplicate JSON object key(s): repos.klaw-spec.rev' || fail "INV-10 esc_dup_rev failed for the wrong reason: $esc_dup_rev_out"
+
+esc_dup_block="$tmp/lock-esc-dup-block.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*\},?[[:space:]]*$/ && !done {
+    print
+    print "    \"\\u006blaw-spec\": {"
+    print "      \"url\": \"https://github.com/klaw-lean4/klaw-spec.git\","
+    print "      \"tag\": \"v0.1.1\","
+    print "      \"rev\": \"a7d80a264507d6d41f9cc3a501ed2f58f3a134d3\","
+    print "      \"bins\": ["
+    print "        \"klaw-gov\""
+    print "      ]"
+    print "    },"
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$esc_dup_block"
+cmp -s "$lock" "$esc_dup_block" && fail 'INV-10 esc_dup_block fixture was not mutated'
+if esc_dup_block_out=$(check_lock_pins "$esc_dup_block" 2>&1); then
+  fail 'INV-10 negative: unicode-escaped duplicate klaw-spec block satisfied the pin check'
+fi
+printf '%s\n' "$esc_dup_block_out" | grep -Fq 'duplicate JSON object key(s): repos.klaw-spec' || fail "INV-10 esc_dup_block failed for the wrong reason: $esc_dup_block_out"
 
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
