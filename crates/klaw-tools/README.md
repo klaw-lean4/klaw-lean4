@@ -20,7 +20,6 @@ cargo test -p klaw-tools
 | `release-check <check|bump|prepare|notes> [options]` | 릴리스 버전·체인지로그·노트 점검 |
 | `guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]` | 해설서(정본: klaw-web `docs/guide`) 구조·링크·PDF 검사 |
 | `guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]` | 해설서 마크다운·PDF 빌드 |
-| `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]` | GitHub 멘션·응답 현황 감사 |
 | `compare-build OLD_OUT NEW_OUT` | 두 빌드 출력의 결정성·차이 비교 |
 | `make-brand <out-dir>` | 브랜드 SVG·에셋 생성 |
 | `render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]` | 원문 대조 리뷰 보고서 렌더링 |
@@ -30,3 +29,5 @@ cargo test -p klaw-tools
 | `propose-norm-rules <propose|gate> --build DIR --work DIR [options]` | 규범 규칙 후보 제안·게이트 검사 |
 | `supply-chain-check [--root DIR]` | 워크플로·툴체인·의존성 공급망 고정 검사 |
 | `pr-check (--event FILE \| --self-test)` | `docs/agents/PR_RULES.md` §2 PR 본문 6섹션·`mission:*` 라벨·이슈 연결 검사 |
+
+멘션 감사의 정본은 `klaw-spec`의 `klaw-gov mention-audit`입니다. 이 크레이트에는 사본을 두지 않습니다.
