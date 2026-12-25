@@ -2707,9 +2707,13 @@ mod tests {
         assert_eq!(ksem_label(&pj(r#"{"art":1900000000,"para":1}"#)).unwrap(), "제1900000조 제1항");
         assert_eq!(ksem_label(&pj(r#"{"art":9900000000}"#)).unwrap(), "제9900000조");
         assert!(ksem_label(&pj(r#"{"art":1800000000,"item":5}"#)).is_err());
-        // blk1 대조: 섹션 코드 + 유효 호(item>=1000)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
+        assert!(ksem_label(&pj(r#"{"art":1800000000,"item":999}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":1000,"item":999}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":999}"#)).is_err());
+        // blk1 대조: 섹션 코드 + 유효 호(item>=1000, 5자리 10000=제10호 포함)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
         assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"para":2,"item":1500}"#)).unwrap(), "판시사항 문단 2 제1호의500");
         assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"item":1000}"#)).unwrap(), "판시사항 제1호");
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"item":10000}"#)).unwrap(), "판시사항 제10호");
         assert_eq!(ksem_label(&pj(r#"{"art":600000000,"item":2000}"#)).unwrap(), "별표 제2호");
         // deleg 문자열은 전체가 원자이며, 규범 조건(conds)에 양의 조건으로 있어야 한다.
         assert_eq!(
