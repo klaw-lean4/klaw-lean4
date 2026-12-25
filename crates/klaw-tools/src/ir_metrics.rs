@@ -578,6 +578,17 @@ fn format_art_loc(
         if para > 0 {
             out.push_str(&format!(" 문단 {para}"));
         }
+        // 섹션 코드라도 호(item) 좌표는 침묵 탈락시키지 않고 접미 보존한다(INV-02/03).
+        if item > 0 {
+            let (iq, ir) = (item / 1000, item % 1000);
+            if iq == 0 {
+                out.push_str(&format!(" 제{item}호"));
+            } else if ir != 0 {
+                out.push_str(&format!(" 제{iq}호의{ir}"));
+            } else {
+                out.push_str(&format!(" 제{iq}호"));
+            }
+        }
         return out;
     }
     if art > 0 {
@@ -2211,6 +2222,19 @@ mod tests {
         assert_eq!(
             format_art_loc(Some(&json!(1002)), Some(&json!(1)), Some(&json!(2000))),
             "제1조의2 제1항 제2호"
+        );
+        // blk1 대조: 섹션 코드 + 유효 호(item>=1000)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
+        assert_eq!(
+            format_art_loc(Some(&json!(1_800_000_000i64)), Some(&json!(2)), Some(&json!(1500))),
+            "판시사항 문단 2 제1호의500"
+        );
+        assert_eq!(
+            format_art_loc(Some(&json!(1_800_000_000i64)), None, Some(&json!(1000))),
+            "판시사항 제1호"
+        );
+        assert_eq!(
+            format_art_loc(Some(&json!(600_000_000i64)), None, Some(&json!(2000))),
+            "별표 제2호"
         );
     }
 

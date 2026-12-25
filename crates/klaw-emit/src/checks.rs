@@ -280,6 +280,14 @@ fn ksem_label(r: &V) -> R<String> {
             if let Some(pc) = pc_opt {
                 out.push_str(&format!(" 문단 {}", pc));
             }
+            // 섹션 코드라도 유효한 호(item) 좌표는 침묵 탈락시키지 않고
+            // para(문단)와 같은 방식으로 접미 보존한다(INV-02/03).
+            if let Some((iq, irem)) = ic_opt {
+                out.push_str(&format!(" 제{}호", iq));
+                if irem != 0 {
+                    out.push_str(&format!("의{}", irem));
+                }
+            }
             return Ok(out);
         }
     }
@@ -2659,6 +2667,10 @@ mod tests {
         assert_eq!(ksem_label(&pj(r#"{"art":1700000001}"#)).unwrap(), "목록 1");
         assert_eq!(ksem_label(&pj(r#"{"art":1900000000,"para":1}"#)).unwrap(), "제1900000조 제1항");
         assert!(ksem_label(&pj(r#"{"art":1800000000,"item":5}"#)).is_err());
+        // blk1 대조: 섹션 코드 + 유효 호(item>=1000)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"para":2,"item":1500}"#)).unwrap(), "판시사항 문단 2 제1호의500");
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"item":1000}"#)).unwrap(), "판시사항 제1호");
+        assert_eq!(ksem_label(&pj(r#"{"art":600000000,"item":2000}"#)).unwrap(), "별표 제2호");
         // deleg 문자열은 전체가 원자이며, 규범 조건(conds)에 양의 조건으로 있어야 한다.
         assert_eq!(
             deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[["대통령령으로 정한다",false]]}"#))
