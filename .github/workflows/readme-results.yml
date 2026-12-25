@@ -1,0 +1,147 @@
+name: readme-results
+
+# Renders the klaw-results section of README.md from the committed
+# metrics JSON (metrics/readme-results.json). The metrics JSON itself is
+# produced on the corpus build host by scripts/extract_corpus_metrics.py
+# (build completion + periodic runs) and delivered as a commit/PR,
+# because GitHub-hosted runners cannot reach the corpus data.
+#
+# Update path (user decision 2026-12-25, option C): never push to
+# develop directly. Rendered changes go to the fixed bot branch
+# dev/docs-readme-results-bot (dev/<type>-<slug> per PR_RULES) and are
+# proposed as a single PR against develop, created or updated in
+# place. The human-review-required ruleset stays untouched; merging
+# the bot PR is a reviewed decision, not an automation side effect.
+# Bot commits carry no CI-skip marker, so PR CI is not suppressed by the
+# commit. Note: a PR opened/updated with the default GITHUB_TOKEN starts
+# its pull_request workflows in approval-required state, so the required
+# check/governance runs only after a user with write access approves the
+# workflow runs ("Approve workflows to run"). A GitHub App/PAT token can
+# avoid that pending-approval step.
+#
+# PR creation uses GH_TOKEN = secrets.GITHUB_TOKEN and relies on the
+# repository setting "Allow GitHub Actions to create and approve pull
+# requests" (Settings -> Actions -> General -> Workflow permissions),
+# which is enabled for this repository (2026-12-26). If that setting is
+# turned off or GH_TOKEN is switched to a token without permission,
+# `gh pr create` fails and the step exits non-zero (rc=1, fail-closed):
+# README changes reach only the bot branch and no PR proposal exists.
+
+on:
+  push:
+    branches: [develop]
+    paths:
+      - metrics/readme-results.json
+      - scripts/render_readme_results.py
+      - .github/workflows/readme-results.yml
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+# contents: write pushes only the fixed bot branch below;
+# pull-requests: write creates/updates/closes that branch's PR.
+# No other write scope is allowlisted for this file in
+# supply_chain.rs (#1001).
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: readme-results
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    env:
+      BOT_BRANCH: dev/docs-readme-results-bot
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: develop
+          fetch-depth: 0
+      - name: Render README results section
+        run: python3 scripts/render_readme_results.py metrics/readme-results.json README.md
+      - name: Open or update bot PR if changed
+        run: |
+          set -euo pipefail
+          existing="$(gh pr list --base develop --head "$BOT_BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if git diff --quiet -- README.md; then
+            echo "README unchanged"
+            if [ -n "$existing" ]; then
+              # Rendered develop already matches: the open bot PR is
+              # obsolete, close it instead of leaving a stale proposal.
+              gh pr close "$existing" --comment "Rendered README now matches develop, so this bot proposal is obsolete and is being closed automatically."
+            fi
+            exit 0
+          fi
+          git config user.name "readme-results (klaw agent)"
+          git config user.email "38514329+srain0626@users.noreply.github.com"
+          git checkout -B "$BOT_BRANCH"
+          git add README.md
+          git commit \
+            -m "docs(readme): 빌드·분석 결과 지표 자동 갱신 (#1015)" \
+            -m "metrics/readme-results.json 기준으로 klaw-results 구간을 렌더링했다. develop 직접 푸시 없이 고정 봇 브랜치 PR로 제안한다." \
+            -m "Agent-Session: readme-results-run-${{ github.run_id }}" \
+            -m "Verified-By: python3 scripts/render_readme_results.py metrics/readme-results.json README.md"
+          # The bot branch is rebuilt from current develop each run, so
+          # updating it needs a force push. Restrict that to this fixed
+          # bot branch with an explicit lease on the fetched remote tip;
+          # develop/main are never pushed by this workflow.
+          if git ls-remote --exit-code --heads origin "$BOT_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BOT_BRANCH"
+            lease="$(git rev-parse FETCH_HEAD)"
+            git push --force-with-lease="refs/heads/$BOT_BRANCH:$lease" origin "HEAD:refs/heads/$BOT_BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$BOT_BRANCH"
+          fi
+          body_file="$RUNNER_TEMP/readme-results-pr.md"
+          cat > "$body_file" <<'EOF'
+          ## 1. Issue & Mission
+          - Issue: Refs #1015
+          - Mission Track: M0 (`mission:M0-spec`)
+          - Automated proposal from the readme-results workflow: rendered build/analysis results for the README `klaw-results` section. No direct push to develop; this PR is the merge gate.
+
+          ## 2. 30s Human Review Brief
+          - What changed: `README.md` `klaw-results` marker section re-rendered deterministically from committed `metrics/readme-results.json`.
+          - Key risk / trade-off: figures are only as fresh as the committed metrics JSON; unconfirmed statistics are stated as such instead of guessed.
+          - Focus review on: the `klaw-results` section diff in `README.md` against `metrics/readme-results.json`.
+
+          ## 3. Spec Impact
+          - None. Display-only README section; no schema, CLI, or verification contract change.
+
+          ## 4. Silent-Bug Checklist
+          - [x] INV-01 single-schema: no schema change
+          - [x] INV-02 article/paragraph/item and unit notation preserved as rendered from source labels
+          - [x] INV-03 no vacuous pass: unchanged renders open no PR and close any obsolete bot PR
+          - [x] INV-06 determinism: same metrics JSON renders byte-identical section (idempotent)
+          - [x] INV-10 positive/negative pairs: renderer and workflow-shape tests in `tests/test_render_readme_results.py`
+
+          ## 5. Verification Evidence
+          - Workflow rendered with `python3 scripts/render_readme_results.py metrics/readme-results.json README.md` and produced a README diff.
+          - Repository CI (`check`, `governance`) on this PR is the merge evidence; a write-access user must approve the pending workflow run before those checks start (PRs opened with the default GITHUB_TOKEN). Review the rendered figures against the metrics JSON before merging.
+
+          ## 6. Security / Mention Clean
+          - [x] No secrets, raw corpus data, or XML dumps included; aggregate statistics and public-law cases only
+          - [x] No private IPs, internal paths, hostnames, or ports included
+          - [x] No unnecessary @mention spam included
+          EOF
+          title="docs(readme): auto-update build and analysis results section"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file "$body_file" --add-label "mission:M0-spec"
+            echo "Updated bot PR #$existing"
+          else
+            # Fail-closed prerequisite: PR creation uses the default
+            # GITHUB_TOKEN and relies on the repository setting "Allow
+            # GitHub Actions to create and approve pull requests" (Settings
+            # -> Actions -> General -> Workflow permissions), enabled for
+            # this repository (2026-12-26). If that setting is turned off
+            # or GH_TOKEN is switched to a token without permission, gh pr
+            # create fails and this branch exits 1 instead of reporting
+            # success.
+            if ! gh pr create --base develop --head "$BOT_BRANCH" --title "$title" --body-file "$body_file" --label "mission:M0-spec"; then
+              echo "ERROR: gh pr create failed; no PR proposal was opened (only the bot branch was pushed). Enable 'Allow GitHub Actions to create and approve pull requests' or use a GitHub App/PAT token in GH_TOKEN, then re-run this workflow." >&2
+              exit 1
+            fi
+          fi
