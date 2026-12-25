@@ -12,7 +12,20 @@ name: readme-results
 # proposed as a single PR against develop, created or updated in
 # place. The human-review-required ruleset stays untouched; merging
 # the bot PR is a reviewed decision, not an automation side effect.
-# Bot commits carry no CI-skip marker, so check/governance run on the PR.
+# Bot commits carry no CI-skip marker, so PR CI is not suppressed by the
+# commit. Note: a PR opened/updated with the default GITHUB_TOKEN starts
+# its pull_request workflows in approval-required state, so the required
+# check/governance runs only after a user with write access approves the
+# workflow runs ("Approve workflows to run"). A GitHub App/PAT token can
+# avoid that pending-approval step.
+#
+# PR creation uses GH_TOKEN = secrets.GITHUB_TOKEN and relies on the
+# repository setting "Allow GitHub Actions to create and approve pull
+# requests" (Settings -> Actions -> General -> Workflow permissions),
+# which is enabled for this repository (2026-12-26). If that setting is
+# turned off or GH_TOKEN is switched to a token without permission,
+# `gh pr create` fails and the step exits non-zero (rc=1, fail-closed):
+# README changes reach only the bot branch and no PR proposal exists.
 
 on:
   push:
@@ -107,7 +120,7 @@ jobs:
 
           ## 5. Verification Evidence
           - Workflow rendered with `python3 scripts/render_readme_results.py metrics/readme-results.json README.md` and produced a README diff.
-          - Repository CI (`check`, `governance`) on this PR is the merge evidence; review the rendered figures against the metrics JSON before merging.
+          - Repository CI (`check`, `governance`) on this PR is the merge evidence; a write-access user must approve the pending workflow run before those checks start (PRs opened with the default GITHUB_TOKEN). Review the rendered figures against the metrics JSON before merging.
 
           ## 6. Security / Mention Clean
           - [x] No secrets, raw corpus data, or XML dumps included; aggregate statistics and public-law cases only
@@ -119,5 +132,16 @@ jobs:
             gh pr edit "$existing" --title "$title" --body-file "$body_file" --add-label "mission:M0-spec"
             echo "Updated bot PR #$existing"
           else
-            gh pr create --base develop --head "$BOT_BRANCH" --title "$title" --body-file "$body_file" --label "mission:M0-spec"
+            # Fail-closed prerequisite: PR creation uses the default
+            # GITHUB_TOKEN and relies on the repository setting "Allow
+            # GitHub Actions to create and approve pull requests" (Settings
+            # -> Actions -> General -> Workflow permissions), enabled for
+            # this repository (2026-12-26). If that setting is turned off
+            # or GH_TOKEN is switched to a token without permission, gh pr
+            # create fails and this branch exits 1 instead of reporting
+            # success.
+            if ! gh pr create --base develop --head "$BOT_BRANCH" --title "$title" --body-file "$body_file" --label "mission:M0-spec"; then
+              echo "ERROR: gh pr create failed; no PR proposal was opened (only the bot branch was pushed). Enable 'Allow GitHub Actions to create and approve pull requests' or use a GitHub App/PAT token in GH_TOKEN, then re-run this workflow." >&2
+              exit 1
+            fi
           fi
