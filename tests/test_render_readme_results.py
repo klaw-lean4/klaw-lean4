@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import extract_corpus_metrics as extract  # noqa: E402
 import render_readme_results as render_mod  # noqa: E402
-from render_readme_results import apply_to_readme, render, scan_sensitive  # noqa: E402
+from render_readme_results import apply_to_readme, esc, render, scan_sensitive  # noqa: E402
 
 FIXTURE = {
     "snapshot_date": "2026-12-18",
@@ -105,7 +105,12 @@ def test_sensitive_scan():
 
 def test_backslash_sequences_preserved_verbatim():
     # BLK-1 (INV-10): re.Pattern.subn 평문 치환 시 \1(PatternError), \g<0>(이전 구간 복제),
-    # \n/\t/\\(이스케이프 변형) 재해석이 일어나지 않고 리터럴 그대로 보존되어야 한다.
+    # \n/\t/\\(이스케이프 변형) 재해석이 일어나지 않고 바이트 그대로 보존되어야 한다.
+    raw_section = "원시 \\1 \\g<0> \\n \\t \\\\ 끝\n"
+    raw_once = apply_to_readme(README, raw_section)
+    assert apply_to_readme(raw_once, raw_section) == raw_once
+    assert raw_section in raw_once
+
     m = dict(
         FIXTURE,
         documents=[
@@ -126,13 +131,14 @@ def test_backslash_sequences_preserved_verbatim():
     once = apply_to_readme(README, section)
     twice = apply_to_readme(once, section)
     assert once == twice
+    assert section in once
     assert "old" not in once
     assert once.count("<!-- klaw-results:start -->") == 1
     assert once.count("<!-- klaw-results:end -->") == 1
-    assert r"법령 \1 그룹" in once
-    assert r"줄\n바꿈아님 탭\t아님 역슬래시\\두개" in once
-    assert r"참조 \g<0> \\ 끝" in once
-    assert r"출처 \1 \g<0> \n \t \\" in once
+    assert r"법령 \\1 그룹" in once
+    assert r"줄\\n바꿈아님 탭\\t아님 역슬래시\\\\두개" in once
+    assert r"참조 \\g<0> \\\\ 끝" in once
+    assert r"출처 \\1 \\g<0> \\n \\t \\\\" in once
     # 음성 대조: 마커 누락 README는 여전히 거부되어야 한다.
     for broken in ("# no markers\n", "<!-- klaw-results:start -->\nonly start\n"):
         raised = False
@@ -141,6 +147,93 @@ def test_backslash_sequences_preserved_verbatim():
         except SystemExit:
             raised = True
         assert raised
+
+
+def _split_gfm_table_cells(row):
+    """GFM 테이블 행을 비이스케이프 파이프(직전 연속 역슬래시 수가 짝수인 `|`)로 분할한다."""
+    stripped = row.strip()
+    assert stripped.startswith("|") and stripped.endswith("|"), row
+    inner = stripped[1:-1]
+    cells = []
+    buf = []
+    bs_run = 0
+    for ch in inner:
+        if ch == "\\":
+            bs_run += 1
+            buf.append(ch)
+        elif ch == "|" and bs_run % 2 == 0:
+            cells.append("".join(buf).strip())
+            buf = []
+            bs_run = 0
+        else:
+            bs_run = 0
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def test_pre_escaped_pipes_and_backslashes_do_not_split_cells():
+    # validNB-2 (INV-10): 사전 이스케이프 `a\|b`·`a\\|b`·후행 `\`가 짝수 역슬래시+파이프로
+    # 변질돼 GFM 셀을 쪼개지 않아야 한다(백슬래시 선행 치환).
+    # 음성 대조(토크나이저 자체 검증): `a\\|b`는 짝수 역슬래시 뒤 파이프라 셀이 쪼개진다.
+    assert _split_gfm_table_cells(r"| a\\|b | 1 |") == [r"a\\", "b", "1"]
+    assert _split_gfm_table_cells(r"| a\\\|b | 1 |") == [r"a\\\|b", "1"]
+
+    assert esc("일반 텍스트") == "일반 텍스트"
+    assert esc("a|b") == r"a\|b"
+    assert esc(r"a\|b") == r"a\\\|b"
+    assert esc(r"a\\|b") == r"a\\\\\|b"
+    assert esc("tail\\") == "tail\\\\"
+
+    m = dict(
+        FIXTURE,
+        documents=[
+            {"label": r"a\|b", "count": 10, "coverage": 0.5, "note": "비고\\|1\\"},
+            {"label": r"c\\|d|e\\", "count": 20, "coverage": None, "note": "정상"},
+        ],
+        problems_by_type=[
+            {"label": r"문제\|유형", "count": 3},
+            {"label": r"이중\\|파이프\\", "count": 4},
+        ],
+        confirmed_cases=[
+            {"law": r"법\|명\\", "article": r"제1조\|제2항", "finding": r"사례\|내용\\|끝"}
+        ],
+    )
+    out = render(m)
+    section_cols = None
+    table_rows = 0
+    for line in out.splitlines():
+        if line.startswith("### 문서 종류별 건수"):
+            section_cols = 4
+        elif line.startswith("### 탐지된 문제 통계"):
+            section_cols = 2
+        elif line.startswith("### 원문 대조로 확인된 대표 사례"):
+            section_cols = 3
+        elif line.startswith("|"):
+            cells = _split_gfm_table_cells(line)
+            assert len(cells) == section_cols, (section_cols, line, cells)
+            table_rows += 1
+    assert table_rows == 11, table_rows
+    assert r"| a\\\|b | 10 | 0.5000 | 비고\\\|1\\ |" in out
+
+
+def test_document_note_none_renders_empty_cell():
+    # validNB-3 (INV-10): note=None(JSON null)은 리터럴 'None'이 아니라 키 누락/''과 동일하게 빈칸으로 렌더된다.
+    m = dict(
+        FIXTURE,
+        documents=[
+            {"label": "법률Null", "count": 10, "coverage": 0.95, "note": None},
+            {"label": "법률Omit", "count": 20, "coverage": None},
+            {"label": "법률Empty", "count": 30, "coverage": 1.0, "note": ""},
+            {"label": "법률Text", "count": 40, "coverage": 0.99, "note": "1차 확정치"},
+        ],
+    )
+    out = render(m)
+    assert "| 법률Null | 10 | 0.9500 |  |" in out
+    assert "| 법률Omit | 20 | — |  |" in out
+    assert "| 법률Empty | 30 | 1.0000 |  |" in out
+    assert "| 법률Text | 40 | 0.9900 | 1차 확정치 |" in out
+    assert "None" not in out
 
 FAILURES = []
 
@@ -327,9 +420,9 @@ with tempfile.TemporaryDirectory() as td_bs:
     check("cli-backslash-literal-accepted", r_bs.returncode == 0)
     check(
         "cli-backslash-literal-preserved",
-        r"문서\1" in rendered_bs
-        and r"\n\t\\" in rendered_bs
-        and r"근거 \1 \g<0> \n" in rendered_bs
+        r"문서\\1" in rendered_bs
+        and r"\\n\\t\\\\" in rendered_bs
+        and r"근거 \\1 \\g<0> \\n" in rendered_bs
         and "OLD_BODY" not in rendered_bs,
     )
     bad_bs = td_bs / "bad_bs.json"
@@ -505,6 +598,76 @@ def _workflow_pr_step_argv():
     return argvs
 
 
+def _assert_pr_create_fail_closed(wf_text):
+    """validNB-1 (M7): `gh pr create` 실패 시 오류 출력 후 `exit 1`로 닫히는 가드를 구조적으로 단언한다."""
+    block = _extract_step_run_block(wf_text, "Open or update bot PR if changed")
+    cmds = _shell_commands(block)
+    create_indices = [
+        i for i, c in enumerate(cmds)
+        if any(a[:3] == ["gh", "pr", "create"] for a in _argv_statements(c))
+    ]
+    assert len(create_indices) == 1, f"expected single gh pr create command, got: {create_indices}"
+    idx = create_indices[0]
+    guard_head = cmds[idx]
+    assert idx > 0 and cmds[idx - 1] == "else", f"gh pr create must live in else branch: {cmds[max(0, idx - 1):idx + 2]}"
+    assert guard_head.startswith("if ! gh pr create ") and guard_head.endswith("; then"), (
+        f"gh pr create must be wrapped in 'if ! gh pr create ...; then': {guard_head}"
+    )
+    assert "||" not in _split_top_level(guard_head, [";"])[0] and "||" not in guard_head, (
+        f"gh pr create guard must not swallow errors with ||: {guard_head}"
+    )
+    end_fi = None
+    depth = 1
+    for j in range(idx + 1, len(cmds)):
+        c = cmds[j]
+        if c.startswith("if ") or c.endswith("; then") or c == "then":
+            depth += 1
+        elif c == "fi":
+            depth -= 1
+            if depth == 0:
+                end_fi = j
+                break
+    assert end_fi is not None and end_fi > idx + 1, f"unclosed or empty fail-closed if block: {cmds[idx:]}"
+    guard_body = cmds[idx + 1:end_fi]
+    assert any("ERROR:" in c and ">&2" in c for c in guard_body), (
+        f"fail-closed block must log ERROR to stderr (>&2): {guard_body}"
+    )
+    body_argvs = []
+    for c in guard_body:
+        body_argvs.extend(_argv_statements(c))
+    assert ["exit", "1"] in body_argvs, f"fail-closed block must execute 'exit 1': {body_argvs}"
+    assert ["exit", "0"] not in body_argvs, f"fail-closed block must not exit 0: {body_argvs}"
+
+
+def test_workflow_pr_create_fail_closed_guard_mutations():
+    """INV-10: 실제 워크플로는 통과(양성)하고, M7 가드 제거/약화 변이 5종은 모두 거부(음성)된다."""
+    wf = (ROOT / ".github/workflows/readme-results.yml").read_text(encoding="utf-8")
+    _assert_pr_create_fail_closed(wf)
+
+    plain_cmd = '            gh pr create --base develop --head "$BOT_BRANCH" --title "$title" --body-file "$body_file" --label "mission:M0-spec"'
+    guard_re = re.compile(
+        r"^            if ! gh pr create [^\n]+\n(?:            [^\n]+\n)+?            fi$",
+        re.MULTILINE,
+    )
+    m7_stripped, n = guard_re.subn(lambda _m: plain_cmd, wf, count=1)
+    assert n == 1, "failed to locate fail-closed guard block in workflow for M7 self-check"
+    mutants = [
+        ("M7a-strip-if-guard", m7_stripped),
+        ("M7b-drop-negation", wf.replace("if ! gh pr create ", "if gh pr create ", 1)),
+        ("M7c-exit-0", guard_re.sub(lambda m: m.group(0).replace("exit 1", "exit 0"), wf, count=1)),
+        ("M7d-drop-exit-1", guard_re.sub(lambda m: m.group(0).replace("              exit 1\n", ""), wf, count=1)),
+        ("M7e-drop-stderr", guard_re.sub(lambda m: m.group(0).replace(" >&2", ""), wf, count=1)),
+    ]
+    for name, mutated in mutants:
+        assert mutated != wf, name
+        failed = False
+        try:
+            _assert_pr_create_fail_closed(mutated)
+        except AssertionError:
+            failed = True
+        assert failed, f"mutant SURVIVED: {name}"
+
+
 def test_workflow_opens_bot_pr_never_pushes_develop():
     """C안(2026-12-25): 고정 봇 브랜치 + PR 생성/갱신, develop 직푸시 금지."""
     wf = (ROOT / ".github/workflows/readme-results.yml").read_text(encoding="utf-8")
@@ -582,11 +745,13 @@ def test_workflow_opens_bot_pr_never_pushes_develop():
         ["git", "push", "origin", "HEAD:refs/heads/$BOT_BRANCH"],
     ], pushes
 
-    # 조용한 성공 금지: 단계 스크립트는 `set -euo pipefail`로 시작해 gh pr create
-    # 실패(예: 저장소 설정으로 PR 생성 거부)가 rc≠0으로 그대로 전파되어야 한다.
+    # 조용한 성공 금지: 단계 스크립트는 `set -euo pipefail`로 시작하고, `gh pr create`
+    # 실패는 명시적 `if ! gh pr create ...; then echo ERROR >&2; exit 1; fi` fail-closed
+    # 가드로 잡혀 rc=1로 종료되어야 한다(validNB-1 / M7).
     block = _extract_step_run_block(wf, "Open or update bot PR if changed")
     first = _argv_statements(_shell_commands(block)[0])
     assert first == [["set", "-euo", "pipefail"]], first
+    _assert_pr_create_fail_closed(wf)
 
 if __name__ == "__main__":
     test_render_tables()
@@ -595,7 +760,10 @@ if __name__ == "__main__":
     test_bool_coverage_count_rejected()
     test_sensitive_scan()
     test_backslash_sequences_preserved_verbatim()
+    test_pre_escaped_pipes_and_backslashes_do_not_split_cells()
+    test_document_note_none_renders_empty_cell()
     test_workflow_opens_bot_pr_never_pushes_develop()
+    test_workflow_pr_create_fail_closed_guard_mutations()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)

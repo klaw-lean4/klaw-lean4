@@ -33,11 +33,13 @@ def fmt_int(n):
 def esc(value):
     """Escape a value for a Markdown table cell / inline context.
 
-    Pipes would split the cell, newlines would break the row, and a
-    literal klaw-results marker would corrupt the auto-updated region
-    boundaries on the next run.
+    Backslashes are escaped first so pre-escaped inputs such as ``a\\|b``
+    or trailing ``\\`` cannot leave an even backslash run before ``|`` and
+    split the cell; pipes, newlines, and literal klaw-results markers are
+    then neutralized.
     """
     text = str(value)
+    text = text.replace("\\", "\\\\")
     text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     text = text.replace("<!--", "&lt;!--")
     text = text.replace("|", "\\|")
@@ -80,8 +82,10 @@ def render(metrics):
         for d in docs:
             cov = d.get("coverage")
             cov_s = f"{cov:.4f}" if isinstance(cov, (int, float)) and not isinstance(cov, bool) else "—"
+            note = d.get("note")
+            note_s = "" if note is None else note
             lines.append(
-                f"| {esc(d['label'])} | {esc(fmt_int(d.get('count')))} | {cov_s} | {esc(d.get('note', ''))} |"
+                f"| {esc(d['label'])} | {esc(fmt_int(d.get('count')))} | {cov_s} | {esc(note_s)} |"
             )
         lines.append("")
 
