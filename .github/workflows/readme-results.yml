@@ -12,6 +12,7 @@ name: readme-results
 # proposed as a single PR against develop, created or updated in
 # place. The human-review-required ruleset stays untouched; merging
 # the bot PR is a reviewed decision, not an automation side effect.
+# Bot commits carry no CI-skip marker, so check/governance run on the PR.
 
 on:
   push:
