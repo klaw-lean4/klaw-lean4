@@ -301,6 +301,8 @@ bash tests/test_lake_gate_unit.sh
 
 echo "[check] 4c. bash tests/test_check_abort_unit.sh"
 bash tests/test_check_abort_unit.sh
+echo "[check] 4d. bash tests/test_bootstrap.sh"
+bash tests/test_bootstrap.sh
 
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then

@@ -14,7 +14,7 @@
 
 **한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [개발자 가이드](docs/DEVELOPER.md)
 
-[핵심 검증 결과](#핵심-검증-결과) · [네 가지 검증 영역](#네-가지-검증-영역) · [실제 확인 사례](#원문-대조로-확인한-실제-사례) · [검증 원리](#검증-원리와-등급-체계) · [코퍼스 통계](#전체-코퍼스-상세-통계) · [모듈형 생태계](#모듈형-생태계와-안내)
+[핵심 검증 결과](#핵심-검증-결과) · [네 가지 검증 영역](#네-가지-검증-영역) · [실제 확인 사례](#원문-대조로-확인한-실제-사례) · [검증 원리](#검증-원리와-등급-체계) · [코퍼스 통계](#전체-코퍼스-상세-통계) · [빠른 시작](#빠른-시작) · [모듈형 생태계](#모듈형-생태계와-안내)
 
 </div>
 
@@ -226,6 +226,67 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 - Lean 4 `KLawC` 커널 및 `pilot/` 시범판 빌드·공리 감사·`leanchecker --fresh` 통과
 
 </details>
+
+---
+
+## 빠른 시작
+
+처음 온 사람도 클론 후 한 번의 명령으로 코드 빌드와 테스트를 성공시킬 수 있습니다.
+
+> [!IMPORTANT]
+> 코퍼스(법령 원본·스냅샷·빌드 산출물)는 비공개이며 공개 빌드 범위 밖입니다.
+> 이 저장소만으로 동작하는 범위는 코드 빌드, 단위 테스트, 골든 케이스 검증입니다.
+> 위 통계는 집계 결과만 공개한 것입니다.
+
+### 전제 조건
+
+- Git, gcc, jq, curl, Python 3
+- Rust: `rust-toolchain.toml`에 고정된 채널 (rustup이 있으면 자동 설치)
+- Lean 4: 전체 검증(`--full`)을 돌릴 때만 필요 (`lean/lean-toolchain` 고정판, elan 사용)
+
+Linux에서는 `bash scripts/install.sh`가 고정판 해시를 검증한 뒤 Rust·Lean 툴체인을 자동 설치합니다.
+macOS는 Homebrew와 Xcode Command Line Tools로 전제 조건을 갖추세요.
+Windows는 WSL2(Ubuntu) 안에서 실행하세요. 네이티브 Windows 셸은 지원하지 않습니다.
+
+### 빌드와 테스트
+
+```bash
+git clone https://github.com/klaw-lean4/klaw-lean4.git
+cd klaw-lean4
+bash scripts/bootstrap.sh
+```
+
+전제 조건 검사, Rust 워크스페이스 빌드(`cargo build --locked --workspace`),
+빠른 테스트(`cargo test --locked --workspace`)까지 한 번에 실행합니다.
+부족한 도구가 있으면 설치 안내와 함께 멈춥니다.
+
+선택 단계:
+
+```bash
+bash scripts/bootstrap.sh --full   # Lean 커널 빌드 + scripts/check.sh 전체 게이트
+bash scripts/bootstrap.sh --deps   # repos.lock.json 고정 바이너리를 .klaw-bin/bin에 설치
+bash scripts/bootstrap.sh --check-only  # 전제 조건만 검사
+```
+
+모드 플래그(`--full`/`--deps`/`--check-only`)는 하나만 지정할 수 있습니다.
+둘 이상 함께 주면 조용히 덮어쓰지 않고 종료 코드 2로 거부합니다.
+
+Docker가 있으면 툴체인 설치 없이도 됩니다.
+
+```bash
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4 bash scripts/check.sh
+```
+
+### 흔한 실패와 해결
+
+- **`cargo`가 없음**: https://rustup.rs 에서 rustup을 설치한 뒤 다시 실행하세요. Linux에서는 `bash scripts/install.sh`가 대신 설치합니다.
+- **rustc 판이 다름**: `rust-toolchain.toml` 채널과 일치해야 합니다. rustup이 있으면 bootstrap이 자동 설치하고, 없으면 안내대로 설치하세요.
+- **`lake`가 없음 (`--full`)**: elan을 설치하세요. 빠른 시작 기본 모드는 Lean 없이 동작합니다.
+- **Windows에서 셸 스크립트 오류**: WSL2(Ubuntu) 안에서 클론부터 다시 하세요. 줄바꿈이 CRLF로 바뀐 클론은 `git config core.autocrlf false` 후 다시 클론하세요.
+- **메모리 부족으로 빌드 중단**: `CARGO_BUILD_JOBS=2 bash scripts/bootstrap.sh`처럼 병렬도를 낮추세요.
+
+자세한 개발 안내는 [개발자 가이드](docs/DEVELOPER.md)와 [기여 안내](CONTRIBUTING.md)를 보세요.
 
 ---
 
