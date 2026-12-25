@@ -5,6 +5,8 @@
 실행: python3 tests/test_render_readme_results.py
 """
 import json
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -343,6 +345,166 @@ with tempfile.TemporaryDirectory() as td_bs:
     check("cli-backslash-with-sensitive-rejected", r_bad_bs.returncode != 0 and "192.168.1.9" not in rm_bs.read_text(encoding="utf-8"))
 
 
+def _extract_step_run_block(wf, step_name):
+    """워크플로 YAML의 `- name: <step_name>` 단계에서 `run:` 블록만 디덴트해 뽑는다."""
+    lines = wf.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.strip() == f"- name: {step_name}":
+            start = i
+            break
+    assert start is not None, f"step not found: {step_name}"
+    run_at = None
+    for i in range(start + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped == "run: |":
+            run_at = i
+            break
+        if stripped.startswith("- name: "):
+            break
+    assert run_at is not None, f"run block not found: {step_name}"
+    run_indent = len(lines[run_at]) - len(lines[run_at].lstrip())
+    block = []
+    for line in lines[run_at + 1:]:
+        if line.strip() and (len(line) - len(line.lstrip())) <= run_indent:
+            break
+        block.append(line)
+    content = [l for l in block if l.strip()]
+    assert content, f"empty run block: {step_name}"
+    indent = min(len(l) - len(l.lstrip()) for l in content)
+    return [l[indent:] if l.strip() else "" for l in block]
+
+
+def _split_top_level(text, operators):
+    """따옴표 밖의 최상위 연산자(&& || ;)로 셸 텍스트를 분리한다."""
+    out = []
+    buf = []
+    quote = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(text):
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        matched = next((op for op in operators if text.startswith(op, i)), None)
+        if matched:
+            out.append("".join(buf).strip())
+            buf = []
+            i += len(matched)
+            continue
+        buf.append(ch)
+        i += 1
+    out.append("".join(buf).strip())
+    return [s for s in out if s]
+
+
+def _command_substitutions(text):
+    """`$( ... )` 명령 치환의 내부 텍스트를 추출한다(따옴표·괄호 균형 추적)."""
+    subs = []
+    i = 0
+    while True:
+        k = text.find("$(", i)
+        if k < 0:
+            break
+        depth = 0
+        quote = None
+        j = k + 1
+        while j < len(text):
+            ch = text[j]
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        assert j < len(text), f"unbalanced $() in: {text}"
+        subs.append(text[k + 2:j])
+        i = j + 1
+    return subs
+
+
+def _shell_commands(block_lines):
+    """히어독 본문·주석을 제외한 논리 셸 줄(백슬래시 연결 병합)을 돌려준다."""
+    commands = []
+    heredoc_end = None
+    buf = ""
+    for line in block_lines:
+        if heredoc_end is not None:
+            if line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        if not buf and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        piece = line.rstrip()
+        if piece.endswith("\\"):
+            buf += piece[:-1].rstrip() + " "
+            continue
+        buf += piece
+        cmd = buf.strip()
+        buf = ""
+        m = re.search(r"<<-?\s*'?([A-Za-z_][A-Za-z0-9_]*)'?", cmd)
+        if m:
+            heredoc_end = m.group(1)
+        commands.append(cmd)
+    assert not buf, "dangling line continuation in workflow run block"
+    assert heredoc_end is None, f"unterminated heredoc: {heredoc_end}"
+    return commands
+
+
+_CONTROL_WORDS = {
+    "if", "then", "else", "elif", "while", "until", "do", "done", "fi", "!", "{", "}",
+}
+
+
+def _argv_statements(shell_text):
+    """셸 텍스트를 최상위 연산자로 나눠 shlex argv 목록으로 만든다."""
+    out = []
+    for seg in _split_top_level(shell_text, ["&&", "||", ";"]):
+        tokens = shlex.split(seg)
+        while tokens and tokens[0] in _CONTROL_WORDS:
+            tokens = tokens[1:]
+        while tokens and tokens[-1] in _CONTROL_WORDS:
+            tokens = tokens[:-1]
+        if tokens:
+            out.append(tokens)
+    return out
+
+
+def _workflow_pr_step_argv():
+    """봇 PR 단계의 모든 셸 명령을 구조화된 argv로 돌려준다(히어독 본문 제외)."""
+    wf = (ROOT / ".github/workflows/readme-results.yml").read_text(encoding="utf-8")
+    block = _extract_step_run_block(wf, "Open or update bot PR if changed")
+    argvs = []
+    for cmd in _shell_commands(block):
+        argvs.extend(_argv_statements(cmd))
+        for sub in _command_substitutions(cmd):
+            argvs.extend(_argv_statements(sub))
+    return argvs
+
+
 def test_workflow_opens_bot_pr_never_pushes_develop():
     """C안(2026-12-25): 고정 봇 브랜치 + PR 생성/갱신, develop 직푸시 금지."""
     wf = (ROOT / ".github/workflows/readme-results.yml").read_text(encoding="utf-8")
@@ -375,6 +537,56 @@ def test_workflow_opens_bot_pr_never_pushes_develop():
     # 봇 커밋 트레일러·작성자 규칙(COMMIT_RULES §4~§5).
     assert "Agent-Session:" in wf and "Verified-By:" in wf
     assert "noreply@github.com" not in wf
+
+    # validNB-1: 부분 문자열이 아니라 argv 전체를 구조적으로 고정한다.
+    # (P7 --base main, P8 --state closed, P15/P16 라벨 인자 제거,
+    #  P6b/P6c 라벨 값 변경, P18 checkout -B→-b, P19 새 브랜치 푸시 --force)
+    argvs = _workflow_pr_step_argv()
+    pr_list = [a for a in argvs if a[:3] == ["gh", "pr", "list"]]
+    assert pr_list == [[
+        "gh", "pr", "list",
+        "--base", "develop",
+        "--head", "$BOT_BRANCH",
+        "--state", "open",
+        "--json", "number",
+        "--jq", ".[0].number // empty",
+    ]], pr_list
+    pr_create = [a for a in argvs if a[:3] == ["gh", "pr", "create"]]
+    assert pr_create == [[
+        "gh", "pr", "create",
+        "--base", "develop",
+        "--head", "$BOT_BRANCH",
+        "--title", "$title",
+        "--body-file", "$body_file",
+        "--label", "mission:M0-spec",
+    ]], pr_create
+    pr_edit = [a for a in argvs if a[:3] == ["gh", "pr", "edit"]]
+    assert pr_edit == [[
+        "gh", "pr", "edit", "$existing",
+        "--title", "$title",
+        "--body-file", "$body_file",
+        "--add-label", "mission:M0-spec",
+    ]], pr_edit
+    pr_close = [a for a in argvs if a[:3] == ["gh", "pr", "close"]]
+    assert len(pr_close) == 1 and pr_close[0][:4] == ["gh", "pr", "close", "$existing"], pr_close
+    assert len(pr_close[0]) == 6 and pr_close[0][4] == "--comment", pr_close
+    checkouts = [a for a in argvs if a[:2] == ["git", "checkout"]]
+    assert checkouts == [["git", "checkout", "-B", "$BOT_BRANCH"]], checkouts
+    pushes = [a for a in argvs if a[:2] == ["git", "push"]]
+    assert pushes == [
+        [
+            "git", "push",
+            "--force-with-lease=refs/heads/$BOT_BRANCH:$lease",
+            "origin", "HEAD:refs/heads/$BOT_BRANCH",
+        ],
+        ["git", "push", "origin", "HEAD:refs/heads/$BOT_BRANCH"],
+    ], pushes
+
+    # 조용한 성공 금지: 단계 스크립트는 `set -euo pipefail`로 시작해 gh pr create
+    # 실패(예: 저장소 설정으로 PR 생성 거부)가 rc≠0으로 그대로 전파되어야 한다.
+    block = _extract_step_run_block(wf, "Open or update bot PR if changed")
+    first = _argv_statements(_shell_commands(block)[0])
+    assert first == [["set", "-euo", "pipefail"]], first
 
 if __name__ == "__main__":
     test_render_tables()
