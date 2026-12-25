@@ -220,8 +220,8 @@ if LC_ALL=C grep -n $'\xef\xbf\xbd' "$root/crates/klaw-tools/src/pr_check.rs"; t
 fi
 
 # Exercise the installer against every pre-existing-binary state. klaw-spec
-# v0.1.2's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
-# no genuine pinned binary can claim 'klaw-gov 0.1.2'; the installer must
+# v1.0.0's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
+# no genuine pinned binary can claim 'klaw-gov 1.0.0'; the installer must
 # force-install unconditionally and grant no state a skip.
 mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
 for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
@@ -234,13 +234,13 @@ done
 # Impostor claiming exactly the pinned version string: must not be trusted.
 cat > "$tmp/claim/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
-printf '%s\n' 'klaw-gov 0.1.2'
+printf '%s\n' 'klaw-gov 1.0.0'
 GOV
 cat > "$tmp/mismatch/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 printf '%s\n' 'klaw-gov 9.9.9'
 GOV
-# Genuine v0.1.2 behaviour: --version is an unknown subcommand (exit 2).
+# Genuine v1.0.0 behaviour: --version is an unknown subcommand (exit 2).
 cat > "$tmp/unqueryable/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 echo 'unknown subcommand: --version' >&2
@@ -252,7 +252,7 @@ export CARGO_LOG="$tmp/cargo.log"
 assert_forced_pinned_install() {
   grep -Fxq -- '--force' "$CARGO_LOG" || fail "$1 was not replaced with --force"
   grep -Fxq -- '--locked' "$CARGO_LOG" || fail "$1 install lost --locked"
-  grep -Fxq -- 'v0.1.2' "$CARGO_LOG" || fail "$1 install lost the v0.1.2 tag pin"
+  grep -Fxq -- 'v1.0.0' "$CARGO_LOG" || fail "$1 install lost the v1.0.0 tag pin"
 }
 
 : > "$CARGO_LOG"
@@ -274,9 +274,9 @@ assert_forced_pinned_install 'missing binary'
 # Cross-pin consistency (INV-03, non-vacuous): the four governance pin sites
 # must agree with one another, not just with an isolated assertion.
 #  - repos.lock.json klaw-spec.tag == install_klaw_gov.sh GOV_TAG ==
-#    governance.yml install step label (klaw-spec@<tag>) == the v0.1.2 literal
+#    governance.yml install step label (klaw-spec@<tag>) == the v1.0.0 literal
 #    asserted by assert_forced_pinned_install above.
-#  - repos.lock.json klaw-spec.rev == the reviewed immutable v0.1.2 commit SHA.
+#  - repos.lock.json klaw-spec.rev == the reviewed immutable v1.0.0 commit SHA.
 # Offline CI cannot resolve a tag to a commit SHA, so the expected rev is a
 # fixed literal. A drift in any pin site fails closed.
 lock="$root/repos.lock.json"
@@ -421,8 +421,8 @@ label_tag=$(printf '%s\n' "$label_tags" | sed -n '1p')
 
 [ "$lock_tag" = "$gov_tag" ] || fail "pin drift: repos.lock.json klaw-spec tag '$lock_tag' != GOV_TAG '$gov_tag'"
 [ "$label_tag" = "$gov_tag" ] || fail "pin drift: governance.yml install step label 'klaw-spec@$label_tag' != GOV_TAG '$gov_tag'"
-[ "$gov_tag" = 'v0.1.2' ] || fail "pin drift: GOV_TAG '$gov_tag' != reviewed v0.1.2"
-[ "$lock_rev" = 'b82ff1edfcaba23eefd9629c0c438e42a83b6963' ] || fail "pin drift: repos.lock.json klaw-spec rev '$lock_rev' != reviewed v0.1.2 rev b82ff1edfcaba23eefd9629c0c438e42a83b6963"
+[ "$gov_tag" = 'v1.0.0' ] || fail "pin drift: GOV_TAG '$gov_tag' != reviewed v1.0.0"
+[ "$lock_rev" = 'e306db9d48a75a3acb31eee8856f19605e1f319a' ] || fail "pin drift: repos.lock.json klaw-spec rev '$lock_rev' != reviewed v1.0.0 rev e306db9d48a75a3acb31eee8856f19605e1f319a"
 
 # INV-10 negative controls for the unique-key gate (validNB-1): each mutant
 # copy of repos.lock.json must be rejected by check_lock_pins, including the
@@ -430,7 +430,7 @@ label_tag=$(printf '%s\n' "$label_tags" | sed -n '1p')
 dup_tag_evil="$tmp/lock-dup-tag-evil-first.json"
 awk '
   /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
-  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v1\.0\.0",?[[:space:]]*$/ && !done {
     print "      \"tag\": \"v0.1.1\","
     print
     done = 1
@@ -448,7 +448,7 @@ printf '%s\n' "$dup_tag_evil_out" | grep -Fq 'must contain exactly one tag key' 
 dup_tag_good="$tmp/lock-dup-tag-good-first.json"
 awk '
   /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
-  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v1\.0\.0",?[[:space:]]*$/ && !done {
     print
     print "      \"tag\": \"v0.1.1\","
     done = 1
@@ -514,7 +514,7 @@ printf '%s\n' "$dup_block_out" | grep -Fq 'must contain exactly one klaw-spec bl
 esc_dup_tag="$tmp/lock-esc-dup-tag.json"
 awk '
   /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
-  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v1\.0\.0",?[[:space:]]*$/ && !done {
     print
     print "      \"\\u0074ag\": \"v0.1.1\","
     done = 1
@@ -574,15 +574,15 @@ printf '%s\n' "$esc_dup_block_out" | grep -Fq 'duplicate JSON object key(s): rep
 
 # INV-10 negative controls for awk/JSON pin-value disagreement (validNB-1):
 # the line-based awk gate reads the raw text while json.loads decodes string
-# escapes, so "\u0076..." in the tag value or "\u0062..." in the rev value
+# escapes, so "\u0076..." in the tag value or "\u0065..." in the rev value
 # reaches check_lock_json as two different strings (no duplicate keys). Each
 # mismatch must be rejected by the decoded-vs-awk cross-check, not slip past
 # on the strength of one layer alone.
 esc_val_tag="$tmp/lock-esc-val-tag.json"
 awk '
   /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
-  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
-    print "      \"tag\": \"\\u00760.1.2\","
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v1\.0\.0",?[[:space:]]*$/ && !done {
+    print "      \"tag\": \"\\u00761.0.0\","
     done = 1
     inblock = 0
     next
@@ -593,13 +593,13 @@ cmp -s "$lock" "$esc_val_tag" && fail 'INV-10 esc_val_tag fixture was not mutate
 if esc_val_tag_out=$(check_lock_pins "$esc_val_tag" 2>&1); then
   fail 'INV-10 negative: awk/JSON tag value mismatch satisfied the pin check'
 fi
-printf '%s\n' "$esc_val_tag_out" | grep -Fq "klaw-spec tag JSON value 'v0.1.2' != awk-extracted" || fail "INV-10 esc_val_tag failed for the wrong reason: $esc_val_tag_out"
+printf '%s\n' "$esc_val_tag_out" | grep -Fq "klaw-spec tag JSON value 'v1.0.0' != awk-extracted" || fail "INV-10 esc_val_tag failed for the wrong reason: $esc_val_tag_out"
 
 esc_val_rev="$tmp/lock-esc-val-rev.json"
 awk '
   /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
   inblock && /^[[:space:]]*"rev"[[:space:]]*:[[:space:]]*"[^"]*",?[[:space:]]*$/ && !done {
-    print "      \"rev\": \"\\u006282ff1edfcaba23eefd9629c0c438e42a83b6963\","
+    print "      \"rev\": \"\\u0065306db9d48a75a3acb31eee8856f19605e1f319a\","
     done = 1
     inblock = 0
     next
@@ -610,7 +610,7 @@ cmp -s "$lock" "$esc_val_rev" && fail 'INV-10 esc_val_rev fixture was not mutate
 if esc_val_rev_out=$(check_lock_pins "$esc_val_rev" 2>&1); then
   fail 'INV-10 negative: awk/JSON rev value mismatch satisfied the pin check'
 fi
-printf '%s\n' "$esc_val_rev_out" | grep -Fq "klaw-spec rev JSON value 'b82ff1edfcaba23eefd9629c0c438e42a83b6963' != awk-extracted" || fail "INV-10 esc_val_rev failed for the wrong reason: $esc_val_rev_out"
+printf '%s\n' "$esc_val_rev_out" | grep -Fq "klaw-spec rev JSON value 'e306db9d48a75a3acb31eee8856f19605e1f319a' != awk-extracted" || fail "INV-10 esc_val_rev failed for the wrong reason: $esc_val_rev_out"
 
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
