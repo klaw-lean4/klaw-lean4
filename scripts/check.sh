@@ -302,6 +302,9 @@ bash tests/test_lake_gate_unit.sh
 echo "[check] 4c. bash tests/test_check_abort_unit.sh"
 bash tests/test_check_abort_unit.sh
 
+echo "[check] 4d. python3 tests/test_render_readme_results.py"
+python3 tests/test_render_readme_results.py
+
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
   tmp_log="$(mktemp)" || { echo "ERROR: 임시 로그 생성 실패" >&2; exit 1; }

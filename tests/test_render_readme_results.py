@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
+"""render_readme_results / extract_corpus_metrics 테스트.
+
+기존 렌더 검사 + INV-10 대조 검사(양성/음성 쌍, 뮤턴트 사망 대조).
+실행: python3 tests/test_render_readme_results.py
+"""
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from render_readme_results import apply_to_readme, render, scan_sensitive
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import extract_corpus_metrics as extract  # noqa: E402
+import render_readme_results as render_mod  # noqa: E402
+from render_readme_results import apply_to_readme, render, scan_sensitive  # noqa: E402
 
 FIXTURE = {
     "snapshot_date": "2026-12-18",
@@ -64,10 +75,168 @@ def test_sensitive_scan():
     assert scan_sensitive(render(FIXTURE)) == []
     assert scan_sensitive("host 192.168.0.1 path /data/klaw/x") != []
 
+FAILURES = []
+
+
+def check(name, cond):
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond:
+        FAILURES.append(name)
+
+
+BASE = {
+    "snapshot_date": "2026-12-18",
+    "build_status": "completed",
+    "updated_at": "2026-12-25",
+    "documents": [{"label": "법률", "count": 1234, "coverage": 0.99, "note": ""}],
+    "problems_by_type": [{"label": "인용오류", "count": 45}],
+    "confirmed_cases": [],
+    "source_note": "법제처 공식 원문 스냅샷 집계",
+}
+
+# (a) running 한정어: 양성=running에 1차 확정치 명시, 음성=completed에는 없음
+running = render_mod.render({**BASE, "build_status": "running"})
+check("running-qualifier-present", "1차 확정치" in running)
+check("completed-qualifier-absent", "1차 확정치" not in render_mod.render(BASE))
+
+# (e) 셀 이스케이프: |, 개행, 마커
+evil = {
+    **BASE,
+    "documents": [
+        {"label": "a|b\nc", "count": 1, "coverage": None,
+         "note": "<!-- klaw-results:end -->"},
+    ],
+    "problems_by_type": [{"label": "x|y", "count": 2}],
+    "confirmed_cases": [
+        {"law": "법|률", "article": "제1조\n제2조", "finding": "f|g"},
+    ],
+}
+out = render_mod.render(evil)
+check("cell-pipe-escaped", "a\\|b" in out and "x\\|y" in out and "f\\|g" in out)
+check("cell-newline-removed", "a\\|b c" in out and "제1조 제2조" in out)
+check("cell-marker-escaped", "&lt;!-- klaw-results:end -->" in out)
+
+# (e) SENSITIVE: 10.x 4옥텟만, github_pat_
+check("sensitive-10-4octet", bool(render_mod.scan_sensitive("host 10.1.2.3 x")))
+check("sensitive-10-3octet-ok", not render_mod.scan_sensitive("ver 10.1.2 x"))
+check("sensitive-172-private", bool(render_mod.scan_sensitive("172.16.0.1")))
+check("sensitive-172-public-ok", not render_mod.scan_sensitive("172.32.0.1"))
+check(
+    "sensitive-github-pat",
+    bool(render_mod.scan_sensitive("github_pat_" + "A" * 24)),
+)
+check(
+    "sensitive-ghp",
+    bool(render_mod.scan_sensitive("ghp_" + "A" * 24)),
+)
+
+# (b) M1: main 민감패턴 거부 (음성) / 정상 metrics 통과 (양성)
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    readme = td / "README.md"
+    readme.write_text(
+        "head\n<!-- klaw-results:start -->\nold\n<!-- klaw-results:end -->\ntail\n",
+        encoding="utf-8",
+    )
+    bad = td / "bad.json"
+    bad.write_text(
+        json.dumps({**BASE, "source_note": "see 10.1.2.3"}), encoding="utf-8"
+    )
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+         str(bad), str(readme)],
+        capture_output=True, text=True,
+    )
+    check("main-sensitive-rejected", r.returncode != 0)
+    check("main-sensitive-readme-untouched", "old" in readme.read_text(encoding="utf-8"))
+
+    # (b) M4: 마커 밖 바이트 보존
+    before = "머리말 | 그대로\n\n<!-- klaw-results:start -->\nold\n"
+    after = "<!-- klaw-results:end -->\n\n꼬리말\t그대로\n"
+    readme.write_text(before + after, encoding="utf-8")
+    good = td / "good.json"
+    good.write_text(json.dumps(BASE, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+         str(good), str(readme)],
+        capture_output=True, text=True,
+    )
+    text = readme.read_text(encoding="utf-8")
+    check("main-good-accepted", r.returncode == 0)
+    check(
+        "outside-marker-bytes-preserved",
+        text.startswith("머리말 | 그대로\n\n<!-- klaw-results:start -->\n")
+        and text.endswith("<!-- klaw-results:end -->\n\n꼬리말\t그대로\n"),
+    )
+    # 멱등성
+    r2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+         str(good), str(readme)],
+        capture_output=True, text=True,
+    )
+    check("render-idempotent", readme.read_text(encoding="utf-8") == text and r2.returncode == 0)
+
+    # (b) M5 + (d): confirmed 엄격판정, 키투영, JSON sensitive scan
+    summary = td / "summary.json"
+    summary.write_text(json.dumps({
+        "documents": [{"label": "법률", "count": 3, "coverage": 1.0,
+                       "note": "n", "internal_path": "/data/x/", "extra": 1}],
+        "problems_by_type": [{"label": "p", "count": 2, "debug": "y"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    findings = td / "findings.jsonl"
+    findings.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in [
+        {"law": "A", "article": "1", "finding": "ok", "confirmed": True},
+        {"law": "B", "article": "2", "finding": "int", "confirmed": 1},
+        {"law": "C", "article": "3", "finding": "str", "confirmed": "true"},
+        {"law": "D", "article": "4", "finding": "none"},
+    ]) + "\n", encoding="utf-8")
+    metrics = td / "metrics.json"
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/extract_corpus_metrics.py"),
+         "--snapshot-date", "2026-12-18", "--build-status", "running",
+         "--summary", str(summary), "--findings", str(findings),
+         "--out", str(metrics)],
+        capture_output=True, text=True,
+    )
+    check("extract-accepted", r.returncode == 0)
+    data = json.loads(metrics.read_text(encoding="utf-8"))
+    check(
+        "confirmed-strict-true-only",
+        [c["law"] for c in data["confirmed_cases"]] == ["A"],
+    )
+    check(
+        "documents-key-projection",
+        data["documents"] == [
+            {"label": "법률", "count": 3, "coverage": 1.0, "note": "n"}
+        ],
+    )
+    check(
+        "problems-key-projection",
+        data["problems_by_type"] == [{"label": "p", "count": 2}],
+    )
+
+    # (d) JSON sensitive scan: 투영 후에도 남는 민감값은 거부, 파일 미생성
+    summary.write_text(json.dumps({
+        "documents": [{"label": "host 192.168.0.1", "count": 1}],
+        "problems_by_type": [],
+    }), encoding="utf-8")
+    metrics2 = td / "metrics2.json"
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/extract_corpus_metrics.py"),
+         "--snapshot-date", "2026-12-18",
+         "--summary", str(summary), "--out", str(metrics2)],
+        capture_output=True, text=True,
+    )
+    check("extract-sensitive-rejected", r.returncode != 0 and not metrics2.exists())
+
+check("extract-scan-parity", bool(extract.scan_sensitive("github_pat_" + "B" * 24)))
 
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
     test_empty_problems_honest()
     test_sensitive_scan()
+    if FAILURES:
+        print(f"{len(FAILURES)} FAILURES: {FAILURES}")
+        raise SystemExit(1)
     print("all tests passed")

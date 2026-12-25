@@ -13,9 +13,13 @@ START = "<!-- klaw-results:start -->"
 END = "<!-- klaw-results:end -->"
 
 SENSITIVE = [
-    re.compile(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+\b"),
+    re.compile(
+        r"\b(?:10(?:\.\d+){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2}"
+        r"|192\.168(?:\.\d+){2})\b"
+    ),
     re.compile(r"\.ts\.net\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"/(?:home|data|opt|srv|var)/[A-Za-z0-9_.-]+/"),
     re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
 ]
@@ -23,6 +27,20 @@ SENSITIVE = [
 
 def fmt_int(n):
     return f"{n:,}" if isinstance(n, int) else str(n)
+
+
+def esc(value):
+    """Escape a value for a Markdown table cell / inline context.
+
+    Pipes would split the cell, newlines would break the row, and a
+    literal klaw-results marker would corrupt the auto-updated region
+    boundaries on the next run.
+    """
+    text = str(value)
+    text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    text = text.replace("<!--", "&lt;!--")
+    text = text.replace("|", "\\|")
+    return text
 
 
 def render(metrics):
@@ -39,12 +57,18 @@ def render(metrics):
     }.get(status, status)
     meta = []
     if snap:
-        meta.append(f"입력 스냅샷 기준일: **{snap}**")
-    meta.append(f"상태: **{status_ko}**")
+        meta.append(f"입력 스냅샷 기준일: **{esc(snap)}**")
+    meta.append(f"상태: **{esc(status_ko)}**")
     if updated:
-        meta.append(f"지표 갱신: {updated}")
+        meta.append(f"지표 갱신: {esc(updated)}")
     lines.append(" · ".join(meta))
     lines.append("")
+    if status == "running":
+        lines.append(
+            "> 빌드 진행 중이므로 아래 수치는 1차 확정치 기준이며, "
+            "빌드 완료 후 최종 수치로 갱신됩니다."
+        )
+        lines.append("")
 
     docs = metrics.get("documents") or []
     if docs:
@@ -56,7 +80,7 @@ def render(metrics):
             cov = d.get("coverage")
             cov_s = f"{cov:.4f}" if isinstance(cov, (int, float)) else "—"
             lines.append(
-                f"| {d['label']} | {fmt_int(d.get('count'))} | {cov_s} | {d.get('note', '')} |"
+                f"| {esc(d['label'])} | {esc(fmt_int(d.get('count')))} | {cov_s} | {esc(d.get('note', ''))} |"
             )
         lines.append("")
 
@@ -67,7 +91,7 @@ def render(metrics):
         lines.append("| 문제 유형 | 건수 |")
         lines.append("|---|---:|")
         for p in problems:
-            lines.append(f"| {p['label']} | {fmt_int(p.get('count'))} |")
+            lines.append(f"| {esc(p['label'])} | {esc(fmt_int(p.get('count')))} |")
     else:
         lines.append("현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.")
     lines.append("")
@@ -79,13 +103,15 @@ def render(metrics):
         lines.append("| 대상 법령 | 조문 | 확인된 사실 |")
         lines.append("|---|---|---|")
         for c in cases:
-            lines.append(f"| {c['law']} | `{c['article']}` | {c['finding']} |")
+            lines.append(
+                f"| {esc(c['law'])} | `{esc(c['article'])}` | {esc(c['finding'])} |"
+            )
     else:
         lines.append("확정 사례는 분석 완료 후 자동 반영됩니다.")
     lines.append("")
     src = metrics.get("source_note")
     if src:
-        lines.append(f"> 출처: {src}")
+        lines.append(f"> 출처: {esc(src)}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
