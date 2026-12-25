@@ -4,8 +4,8 @@
   "repos": {
     "klaw-spec": {
       "url": "https://github.com/klaw-lean4/klaw-spec.git",
-      "tag": "v0.1.2",
-      "rev": "b82ff1edfcaba23eefd9629c0c438e42a83b6963",
+      "tag": "v1.0.0",
+      "rev": "e306db9d48a75a3acb31eee8856f19605e1f319a",
       "bins": [
         "klaw-gov"
       ]
