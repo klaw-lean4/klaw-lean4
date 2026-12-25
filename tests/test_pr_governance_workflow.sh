@@ -572,6 +572,46 @@ if esc_dup_block_out=$(check_lock_pins "$esc_dup_block" 2>&1); then
 fi
 printf '%s\n' "$esc_dup_block_out" | grep -Fq 'duplicate JSON object key(s): repos.klaw-spec' || fail "INV-10 esc_dup_block failed for the wrong reason: $esc_dup_block_out"
 
+# INV-10 negative controls for awk/JSON pin-value disagreement (validNB-1):
+# the line-based awk gate reads the raw text while json.loads decodes string
+# escapes, so "\u0076..." in the tag value or "\u0062..." in the rev value
+# reaches check_lock_json as two different strings (no duplicate keys). Each
+# mismatch must be rejected by the decoded-vs-awk cross-check, not slip past
+# on the strength of one layer alone.
+esc_val_tag="$tmp/lock-esc-val-tag.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"v0\.1\.2",?[[:space:]]*$/ && !done {
+    print "      \"tag\": \"\\u00760.1.2\","
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$esc_val_tag"
+cmp -s "$lock" "$esc_val_tag" && fail 'INV-10 esc_val_tag fixture was not mutated'
+if esc_val_tag_out=$(check_lock_pins "$esc_val_tag" 2>&1); then
+  fail 'INV-10 negative: awk/JSON tag value mismatch satisfied the pin check'
+fi
+printf '%s\n' "$esc_val_tag_out" | grep -Fq "klaw-spec tag JSON value 'v0.1.2' != awk-extracted" || fail "INV-10 esc_val_tag failed for the wrong reason: $esc_val_tag_out"
+
+esc_val_rev="$tmp/lock-esc-val-rev.json"
+awk '
+  /"klaw-spec"[[:space:]]*:[[:space:]]*\{/ { inblock = 1 }
+  inblock && /^[[:space:]]*"rev"[[:space:]]*:[[:space:]]*"[^"]*",?[[:space:]]*$/ && !done {
+    print "      \"rev\": \"\\u006282ff1edfcaba23eefd9629c0c438e42a83b6963\","
+    done = 1
+    inblock = 0
+    next
+  }
+  { print }
+' "$lock" > "$esc_val_rev"
+cmp -s "$lock" "$esc_val_rev" && fail 'INV-10 esc_val_rev fixture was not mutated'
+if esc_val_rev_out=$(check_lock_pins "$esc_val_rev" 2>&1); then
+  fail 'INV-10 negative: awk/JSON rev value mismatch satisfied the pin check'
+fi
+printf '%s\n' "$esc_val_rev_out" | grep -Fq "klaw-spec rev JSON value 'b82ff1edfcaba23eefd9629c0c438e42a83b6963' != awk-extracted" || fail "INV-10 esc_val_rev failed for the wrong reason: $esc_val_rev_out"
+
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
 # mktemp first in PATH; a child-only argument stops the child from recursing.
@@ -602,4 +642,22 @@ if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
   done
 fi
 
-echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install, mktemp fail-closed negative controls)'
+# Negative control (INV-10): without python3 on PATH the JSON layer must fail
+# closed at the presence guard with its distinct diagnostic instead of
+# silently skipping the cross-check (validNB-1). Re-run this script with a
+# PATH that symlinks every tool it needs except python3; a child-only
+# argument stops the child from recursing into this control.
+if [ "${1:-}" != "--python3-absent-negative-control-child" ]; then
+  nopy_bin="$tmp/no-python3-bin"
+  mkdir -p "$nopy_bin"
+  for tool in bash dirname mktemp rm awk grep sed cmp mkdir chmod cat; do
+    tool_path=$(command -v "$tool") || fail "python3-absent negative control could not locate $tool"
+    ln -sf "$tool_path" "$nopy_bin/$tool"
+  done
+  if nopy_out=$(PATH="$nopy_bin" bash "$root/tests/test_pr_governance_workflow.sh" --python3-absent-negative-control-child 2>&1); then
+    fail 'python3-absent negative control unexpectedly passed the pin check'
+  fi
+  printf '%s\n' "$nopy_out" | grep -Fq 'python3 is required to parse repos.lock.json' || fail "python3-absent negative control missing guard diagnostic: $nopy_out"
+fi
+
+echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install, mktemp and python3-absent fail-closed negative controls)'
