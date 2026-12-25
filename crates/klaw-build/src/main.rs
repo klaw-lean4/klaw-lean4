@@ -8716,6 +8716,26 @@ fn doc_shard_max_for(kind: &str, ordin_shard_max: usize) -> usize {
     }
 }
 
+/// 다음 빌드부터 `klaw-build full` 기본 doc 루프에서 제외하는 `kdocs` 유형.
+/// `kdocs::KINDS`(90종)·파싱 레시피는 그대로 보존하고 기본 선택에서만 뺀다(`--docs` 로 명시하면 허용).
+/// `eflaw_current`/`eflaw_upcoming` 은 M3 별도 적재, `lstrmRltJo` 는 핵심 경로 미사용 판정이다.
+const DEFERRED_DOC_KINDS: &[&str] = &["eflaw_current", "eflaw_upcoming", "lstrmRltJo"];
+
+/// `klaw-build full` 기본 doc 루프가 `kind` 를 실행할지 판정한다.
+/// 우선순위: `--no-bulk`(bulk 스킵) > 명시 `--docs` 필터 > 기본 제외(`DEFERRED_DOC_KINDS`).
+/// - `--docs` 미지정: `DEFERRED_DOC_KINDS` 3종만 스킵하고 `elaw` 등 나머지는 포함한다.
+/// - `--docs` 명시: 지정된 유형만 허용하므로 제외 대상 3종도 명시하면 허용된다.
+/// - `--no-bulk`: bulk 유형(`lstrmRltJo` 포함)은 `--docs` 명시 여부와 무관하게 스킵된다.
+fn doc_kind_selected(kind: &str, no_bulk: bool, docs_filter: Option<&[String]>) -> bool {
+    if no_bulk && klaw_xml::kdocs::is_bulk_kind(kind) {
+        return false;
+    }
+    match docs_filter {
+        Some(df) => df.iter().any(|x| x == kind),
+        None => !DEFERRED_DOC_KINDS.contains(&kind),
+    }
+}
+
 fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -11698,7 +11718,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap.filter(|v| !v.is_empty()), out.filter(|v| !v.is_empty())) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD] (--docs 미지정 시 eflaw_current,eflaw_upcoming,lstrmRltJo 제외; 명시 시 허용)");
         return 2;
     };
     if snap.contains(',') {
@@ -12334,13 +12354,8 @@ fn run_full(argv: &[String]) -> i32 {
         };
         let law_state = law_out.join("state.json");
         for &kind in klaw_xml::kdocs::KINDS {
-            if no_bulk && klaw_xml::kdocs::is_bulk_kind(kind) {
+            if !doc_kind_selected(kind, no_bulk, docs_filter.as_deref()) {
                 continue;
-            }
-            if let Some(df) = &docs_filter {
-                if !df.iter().any(|x| x == kind) {
-                    continue;
-                }
             }
             let (mut doc_raw, is_list_fallback) = match resolve_doc_source(&snap_p, &raw_dirs, kind) {
                 Ok(Some(v)) => v,
@@ -15146,6 +15161,52 @@ mod tests {
         assert_eq!(doc_shard_max_for("ordinbyl", 8_000), 8_000);
         assert_eq!(doc_shard_max_for("nlrc", 8_000), 8_000);
         assert_eq!(doc_shard_max_for("prec", 8_000), 8_000);
+    }
+
+    #[test]
+    fn deferred_doc_kinds_skipped_by_default_and_allowed_when_docs_explicit() {
+        // 제외 목록은 실제 kdocs 유형이어야 한다(오타로 인한 무해한 미제외 방지).
+        for kind in DEFERRED_DOC_KINDS {
+            assert!(
+                klaw_xml::kdocs::is_valid_doc(kind),
+                "DEFERRED_DOC_KINDS contains unknown kdocs kind: {kind}"
+            );
+        }
+
+        // 기본(--docs 미지정, --no-bulk 없음): 제외 3종만 빠지고 elaw 등 나머지는 포함.
+        let default_selected: Vec<&str> = klaw_xml::kdocs::KINDS
+            .iter()
+            .copied()
+            .filter(|&k| doc_kind_selected(k, false, None))
+            .collect();
+        assert_eq!(default_selected.len(), klaw_xml::kdocs::KINDS.len() - DEFERRED_DOC_KINDS.len());
+        for kind in DEFERRED_DOC_KINDS {
+            assert!(!doc_kind_selected(kind, false, None), "default must skip deferred kind: {kind}");
+            assert!(!default_selected.contains(kind));
+        }
+        assert!(doc_kind_selected("elaw", false, None), "elaw must stay in default doc loop");
+        assert!(default_selected.contains(&"elaw"));
+        assert!(doc_kind_selected("eflaw_history", false, None));
+        assert!(doc_kind_selected("lstrmRlt", false, None));
+
+        // 명시 --docs: 제외 대상 3종도 허용되고, 지정하지 않은 유형은 제외된다.
+        let explicit_one = vec!["eflaw_upcoming".to_string()];
+        assert!(doc_kind_selected("eflaw_upcoming", false, Some(&explicit_one)));
+        assert!(!doc_kind_selected("elaw", false, Some(&explicit_one)));
+        let explicit_all: Vec<String> = DEFERRED_DOC_KINDS.iter().map(|s| s.to_string()).collect();
+        for kind in DEFERRED_DOC_KINDS {
+            assert!(doc_kind_selected(kind, false, Some(&explicit_all)), "explicit --docs must allow: {kind}");
+        }
+
+        // --no-bulk 상호작용: bulk 유형(lstrmRltJo) 스킵이 명시 --docs 허용보다 우선한다.
+        let explicit_lstrm = vec!["lstrmRltJo".to_string()];
+        assert!(doc_kind_selected("lstrmRltJo", false, Some(&explicit_lstrm)));
+        assert!(!doc_kind_selected("lstrmRltJo", true, Some(&explicit_lstrm)));
+        assert!(!doc_kind_selected("lstrmRltJo", true, None));
+        assert!(klaw_xml::kdocs::is_bulk_kind("lstrmRltJo"));
+        // 비-bulk 제외 대상(eflaw_upcoming)은 --no-bulk 여부와 무관하게 기본 스킵·명시 허용.
+        assert!(!doc_kind_selected("eflaw_upcoming", true, None));
+        assert!(doc_kind_selected("eflaw_upcoming", true, Some(&explicit_one)));
     }
 
     #[test]
