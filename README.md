@@ -268,6 +268,9 @@ bash scripts/bootstrap.sh --deps   # repos.lock.json 고정 바이너리를 .kla
 bash scripts/bootstrap.sh --check-only  # 전제 조건만 검사
 ```
 
+모드 플래그(`--full`/`--deps`/`--check-only`)는 하나만 지정할 수 있습니다.
+둘 이상 함께 주면 조용히 덮어쓰지 않고 종료 코드 2로 거부합니다.
+
 Docker가 있으면 툴체인 설치 없이도 됩니다.
 
 ```bash

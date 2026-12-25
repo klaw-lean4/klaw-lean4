@@ -5,7 +5,8 @@
 #   bash scripts/bootstrap.sh --full     위 + Lean 빌드 + scripts/check.sh 전체 게이트
 #   bash scripts/bootstrap.sh --deps     위(기본) + repos.lock.json 고정 바이너리 설치
 #   bash scripts/bootstrap.sh --check-only   전제 조건만 검사하고 종료
-#
+#   모드 플래그(--full/--deps/--check-only)는 하나만 지정할 수 있다.
+#   둘 이상 함께 주면 종료 코드 2로 거부한다 (조용한 덮어쓰기 없음).
 # 코퍼스(법령 원본·스냅샷·빌드 산출물)는 비공개이며 이 스크립트와 공개
 # 빌드 범위 밖이다. 이 스크립트는 코드 빌드·단위 테스트·골든 케이스만 다룬다.
 set -euo pipefail
@@ -13,16 +14,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-mode="quick"
+mode=""
+set_mode() { # $1=모드 이름 $2=플래그
+  if [ -n "$mode" ] && [ "$mode" != "$1" ]; then
+    echo "오류: 모드 플래그는 하나만 지정할 수 있습니다 ($2 를 이미 지정한 모드와 함께 쓸 수 없음)" >&2
+    echo "사용법: bash scripts/bootstrap.sh [--full|--deps|--check-only]" >&2
+    exit 2
+  fi
+  mode="$1"
+}
 for a in "$@"; do
   case "$a" in
-    --full) mode="full" ;;
-    --deps) mode="deps" ;;
-    --check-only) mode="check" ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --full) set_mode full --full ;;
+    --deps) set_mode deps --deps ;;
+    --check-only) set_mode check --check-only ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "알 수 없는 인자: $a (--full|--deps|--check-only)" >&2; exit 2 ;;
   esac
 done
+[ -n "$mode" ] || mode="quick"
 
 say() { printf '== %s\n' "$*"; }
 fail=0
@@ -39,10 +49,10 @@ os="$(uname -s)"
 say "전제 조건 검사 ($os)"
 case "$os" in
   Linux)
-    hint="패키지 관리자 설치 예: sudo apt install git gcc jq curl"
+    hint="패키지 관리자 설치 예: sudo apt install git gcc jq curl python3"
     ;;
   Darwin)
-    hint="Homebrew 설치 예: brew install git jq (gcc는 Xcode Command Line Tools)"
+    hint="Homebrew 설치 예: brew install git jq curl python3 (gcc는 Xcode Command Line Tools)"
     ;;
   *)
     echo "지원하지 않는 OS입니다: $os" >&2
@@ -57,15 +67,21 @@ need curl "$hint"
 need python3 "$hint"
 
 # Rust: rust-toolchain.toml 채널과 일치해야 한다. rustup이 있으면 자동 설치된다.
-want_rust="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -1)"
+want_rust="$({ sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null || true; } | head -1)"
 if command -v cargo >/dev/null 2>&1; then
-  have_rust="$(rustc --version 2>/dev/null | awk '{print $2}')"
+  # rustc --version 이 실패해도(rustup 프록시+미설치 툴체인 등) pipefail 로
+  # 조용히 죽지 않고 아래 설치·안내 분기로 들어가야 한다.
+  have_rust="$({ rustc --version 2>/dev/null || true; } | awk '{print $2}')"
   if [ -n "$want_rust" ] && [ "$have_rust" != "$want_rust" ]; then
     if command -v rustup >/dev/null 2>&1; then
       say "Rust 툴체인 $want_rust 설치 (rustup)"
       rustup toolchain install "$want_rust" --component rustfmt --component clippy
     else
-      echo "  rustc 판($have_rust)이 rust-toolchain.toml 채널($want_rust)과 다릅니다." >&2
+      if [ -n "$have_rust" ]; then
+        echo "  rustc 판($have_rust)이 rust-toolchain.toml 채널($want_rust)과 다릅니다." >&2
+      else
+        echo "  rustc 판을 확인할 수 없습니다 (rustc --version 실패). rust-toolchain.toml 채널($want_rust)이 필요합니다." >&2
+      fi
       echo "  rustup 설치: https://rustup.rs 후 다시 실행하세요." >&2
       fail=1
     fi
@@ -79,7 +95,7 @@ else
 fi
 
 if [ "$mode" = "full" ]; then
-  want_lean="$(sed -e 's/^[^:]*://' -e 's/[[:space:]]//g' lean/lean-toolchain 2>/dev/null | head -1)"
+  want_lean="$({ sed -e 's/^[^:]*://' -e 's/[[:space:]]//g' lean/lean-toolchain 2>/dev/null || true; } | head -1)"
   if command -v lake >/dev/null 2>&1; then
     printf '  ok   lake (Lean %s)\n' "$want_lean"
   else
