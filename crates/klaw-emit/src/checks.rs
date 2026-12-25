@@ -2661,11 +2661,51 @@ mod tests {
         // ksem_label: 음수 조 거부, 호 가지번호 보존, 섹션 코드(1..=18) 라벨 동기화.
         assert!(ksem_label(&pj(r#"{"art":-1000}"#)).is_err());
         assert_eq!(ksem_label(&pj(r#"{"art":1000,"item":1500}"#)).unwrap(), "제1조 제1호의500");
+        for (k, expected) in [
+            (1i64, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+        ] {
+            let base = k * 100_000_000i64;
+            assert_eq!(ksem_label(&pj(&format!(r#"{{"art":{base}}}"#))).unwrap(), expected);
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{}}}"#, base + 1))).unwrap(),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{}}}"#, base + 1000))).unwrap(),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{},"para":2}}"#, base + 1002))).unwrap(),
+                format!("{expected} 1의2 문단 2")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{base},"para":2,"item":1500}}"#))).unwrap(),
+                format!("{expected} 문단 2 제1호의500")
+            );
+        }
         assert_eq!(ksem_label(&pj(r#"{"art":1800000000}"#)).unwrap(), "판시사항");
         assert_eq!(ksem_label(&pj(r#"{"art":1800000001,"para":2}"#)).unwrap(), "판시사항 1 문단 2");
         assert_eq!(ksem_label(&pj(r#"{"art":600001002}"#)).unwrap(), "별표 1의2");
         assert_eq!(ksem_label(&pj(r#"{"art":1700000001}"#)).unwrap(), "목록 1");
         assert_eq!(ksem_label(&pj(r#"{"art":1900000000,"para":1}"#)).unwrap(), "제1900000조 제1항");
+        assert_eq!(ksem_label(&pj(r#"{"art":9900000000}"#)).unwrap(), "제9900000조");
         assert!(ksem_label(&pj(r#"{"art":1800000000,"item":5}"#)).is_err());
         // blk1 대조: 섹션 코드 + 유효 호(item>=1000)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
         assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"para":2,"item":1500}"#)).unwrap(), "판시사항 문단 2 제1호의500");
