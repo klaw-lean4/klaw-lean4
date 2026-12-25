@@ -342,6 +342,40 @@ with tempfile.TemporaryDirectory() as td_bs:
     )
     check("cli-backslash-with-sensitive-rejected", r_bad_bs.returncode != 0 and "192.168.1.9" not in rm_bs.read_text(encoding="utf-8"))
 
+
+def test_workflow_opens_bot_pr_never_pushes_develop():
+    """C안(2026-12-25): 고정 봇 브랜치 + PR 생성/갱신, develop 직푸시 금지."""
+    wf = (ROOT / ".github/workflows/readme-results.yml").read_text(encoding="utf-8")
+    # 양성: 최소 권한 2종, 고정 봇 브랜치(dev/<type>-<slug>), PR 생성/갱신/종료,
+    # mission 라벨, 6섹션 본문, lease 제한 force push, diff 없음 처리.
+    assert "contents: write" in wf
+    assert "pull-requests: write" in wf
+    assert "dev/docs-readme-results-bot" in wf
+    assert "gh pr create" in wf and "gh pr edit" in wf and "gh pr close" in wf
+    assert "gh pr list" in wf  # 중복 PR 방지: 기존 봇 PR 조회 후 갱신
+    assert "mission:M0-spec" in wf
+    for section in [
+        "## 1. Issue & Mission",
+        "## 2. 30s Human Review Brief",
+        "## 3. Spec Impact",
+        "## 4. Silent-Bug Checklist",
+        "## 5. Verification Evidence",
+        "## 6. Security / Mention Clean",
+    ]:
+        assert section in wf, section
+    assert "--force-with-lease" in wf
+    assert "git diff --quiet -- README.md" in wf
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in wf
+    assert "concurrency:" in wf
+    # 음성: develop/main 직푸시, [skip ci](봇 PR CI 차단), 무제한 force 금지.
+    assert "git push origin develop" not in wf
+    assert "git push origin main" not in wf
+    assert "[skip ci]" not in wf
+    assert "git push --force " not in wf and "git push -f" not in wf
+    # 봇 커밋 트레일러·작성자 규칙(COMMIT_RULES §4~§5).
+    assert "Agent-Session:" in wf and "Verified-By:" in wf
+    assert "noreply@github.com" not in wf
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -349,6 +383,7 @@ if __name__ == "__main__":
     test_bool_coverage_count_rejected()
     test_sensitive_scan()
     test_backslash_sequences_preserved_verbatim()
+    test_workflow_opens_bot_pr_never_pushes_develop()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)

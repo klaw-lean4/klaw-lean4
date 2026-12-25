@@ -3137,10 +3137,11 @@ fn allowed_write_scopes_for(rel: &str) -> &'static [&'static str] {
         ".github/workflows/repos-bump.yml" => &["contents", "pull-requests"],
         ".github/workflows/roadmap-digest.yml" => &["issues"],
         // readme-results.yml: metrics/readme-results.json 입력으로 README.md의
-        // klaw-results 마커 구간만 렌더링해 [skip ci] 커밋으로 develop에 반영하는
-        // 단일 목적 워크플로라 contents만 허용한다. actions/issues/pull-requests 등
-        // 다른 쓰기 스코프는 허용하지 않는다.
-        ".github/workflows/readme-results.yml" => &["contents"],
+        // klaw-results 마커 구간만 렌더링해 고정 봇 브랜치에 푸시하고 develop
+        // 대상 PR을 생성/갱신/종료하는 단일 목적 워크플로라 contents와
+        // pull-requests만 허용한다(2026-12-25 사용자 결정 C안, develop 직푸시
+        // 금지·ruleset 유지). actions/issues 등 다른 쓰기 스코프는 허용하지 않는다.
+        ".github/workflows/readme-results.yml" => &["contents", "pull-requests"],
         _ => &[],
     }
 }
@@ -7298,8 +7299,8 @@ mod tests {
             ),
             (
                 ".github/workflows/readme-results.yml",
-                "permissions:\n  contents: write\n",
-                "permissions:\n  pull-requests: write\n",
+                "permissions:\n  contents: write\n  pull-requests: write\n",
+                "permissions:\n  issues: write\n",
             ),
         ] {
             write(&tree.root, rel, &wf_with_top(allowed_perms));
@@ -7317,8 +7318,9 @@ mod tests {
             fs::remove_file(tree.root.join(rel)).unwrap();
         }
 
-        // readme-results.yml은 contents만 허용하고 다른 쓰기 스코프는 전부 차단한다.
-        for scope in ["actions", "issues", "pull-requests"] {
+        // readme-results.yml은 contents+pull-requests만 허용하고 다른 쓰기
+        // 스코프는 전부 차단한다(C안 봇 브랜치 PR 방식).
+        for scope in ["actions", "issues"] {
             write(
                 &tree.root,
                 ".github/workflows/readme-results.yml",
