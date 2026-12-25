@@ -100,6 +100,46 @@ def test_sensitive_scan():
     assert scan_sensitive(render(FIXTURE)) == []
     assert scan_sensitive("host 192.168.0.1 path /data/klaw/x") != []
 
+
+def test_backslash_sequences_preserved_verbatim():
+    # BLK-1 (INV-10): re.Pattern.subn 평문 치환 시 \1(PatternError), \g<0>(이전 구간 복제),
+    # \n/\t/\\(이스케이프 변형) 재해석이 일어나지 않고 리터럴 그대로 보존되어야 한다.
+    m = dict(
+        FIXTURE,
+        documents=[
+            {
+                "label": r"법령 \1 그룹",
+                "count": 7,
+                "coverage": 0.5,
+                "note": r"줄\n바꿈아님 탭\t아님 역슬래시\\두개",
+            }
+        ],
+        problems_by_type=[{"label": r"유형 \g<0>", "count": 2}],
+        confirmed_cases=[
+            {"law": r"법\1", "article": r"제5조\n아님", "finding": r"참조 \g<0> \\ 끝"}
+        ],
+        source_note=r"출처 \1 \g<0> \n \t \\",
+    )
+    section = render(m)
+    once = apply_to_readme(README, section)
+    twice = apply_to_readme(once, section)
+    assert once == twice
+    assert "old" not in once
+    assert once.count("<!-- klaw-results:start -->") == 1
+    assert once.count("<!-- klaw-results:end -->") == 1
+    assert r"법령 \1 그룹" in once
+    assert r"줄\n바꿈아님 탭\t아님 역슬래시\\두개" in once
+    assert r"참조 \g<0> \\ 끝" in once
+    assert r"출처 \1 \g<0> \n \t \\" in once
+    # 음성 대조: 마커 누락 README는 여전히 거부되어야 한다.
+    for broken in ("# no markers\n", "<!-- klaw-results:start -->\nonly start\n"):
+        raised = False
+        try:
+            apply_to_readme(broken, section)
+        except SystemExit:
+            raised = True
+        assert raised
+
 FAILURES = []
 
 
@@ -256,12 +296,59 @@ with tempfile.TemporaryDirectory() as td:
 
 check("extract-scan-parity", bool(extract.scan_sensitive("github_pat_" + "B" * 24)))
 
+# (f) BLK-1 CLI 종단간 백슬래시 리터럴 보존(양성) 및 민감정보 동시 포함 거부(음성)
+with tempfile.TemporaryDirectory() as td_bs:
+    td_bs = Path(td_bs)
+    rm_bs = td_bs / "README.md"
+    rm_bs.write_text(
+        "head\n<!-- klaw-results:start -->\nOLD_BODY\n<!-- klaw-results:end -->\ntail\n",
+        encoding="utf-8",
+    )
+    m_bs = td_bs / "bs.json"
+    m_bs.write_text(
+        json.dumps(
+            {
+                **BASE,
+                "documents": [{"label": r"문서\1", "count": 1, "coverage": 1.0, "note": r"\n\t\\"}],
+                "source_note": r"근거 \1 \g<0> \n",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    r_bs = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"), str(m_bs), str(rm_bs)],
+        capture_output=True,
+        text=True,
+    )
+    rendered_bs = rm_bs.read_text(encoding="utf-8")
+    check("cli-backslash-literal-accepted", r_bs.returncode == 0)
+    check(
+        "cli-backslash-literal-preserved",
+        r"문서\1" in rendered_bs
+        and r"\n\t\\" in rendered_bs
+        and r"근거 \1 \g<0> \n" in rendered_bs
+        and "OLD_BODY" not in rendered_bs,
+    )
+    bad_bs = td_bs / "bad_bs.json"
+    bad_bs.write_text(
+        json.dumps({**BASE, "source_note": r"\1 leak 192.168.1.9"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    r_bad_bs = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"), str(bad_bs), str(rm_bs)],
+        capture_output=True,
+        text=True,
+    )
+    check("cli-backslash-with-sensitive-rejected", r_bad_bs.returncode != 0 and "192.168.1.9" not in rm_bs.read_text(encoding="utf-8"))
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
     test_empty_problems_honest()
     test_bool_coverage_count_rejected()
     test_sensitive_scan()
+    test_backslash_sequences_preserved_verbatim()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)

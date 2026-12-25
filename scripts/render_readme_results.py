@@ -127,7 +127,7 @@ def apply_to_readme(readme_text, section):
         re.escape(START) + r".*?" + re.escape(END), re.DOTALL
     )
     replacement = f"{START}\n{section}{END}"
-    new_text, n = pattern.subn(replacement, readme_text, count=1)
+    new_text, n = pattern.subn(lambda _m: replacement, readme_text, count=1)
     if n != 1:
         raise SystemExit("failed to replace klaw-results section")
     return new_text
