@@ -28,7 +28,11 @@ for a in "$@"; do
     --full) set_mode full --full ;;
     --deps) set_mode deps --deps ;;
     --check-only) set_mode check --check-only ;;
-    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      # 헤더 주석 블록만 출력한다. 줄 번호에 결합하지 않아 주석이 늘거나 줄어도
+      # 내부 코드가 새거나 사용법이 잘리지 않는다.
+      awk 'NR == 1 && /^#!/ { next } /^#/ { sub(/^#/, ""); sub(/^ /, ""); print; next } { exit }' "$0"
+      exit 0 ;;
     *) echo "알 수 없는 인자: $a (--full|--deps|--check-only)" >&2; exit 2 ;;
   esac
 done
@@ -68,14 +72,29 @@ need python3 "$hint"
 
 # Rust: rust-toolchain.toml 채널과 일치해야 한다. rustup이 있으면 자동 설치된다.
 want_rust="$({ sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null || true; } | head -1)"
+if [ -z "$want_rust" ]; then
+  # 채널을 읽지 못하면 아래 비교가 통째로 건너뛰어 침묵 통과한다 (INV-03).
+  echo "  rust-toolchain.toml 에서 Rust 채널을 읽을 수 없습니다 (파일 누락·읽기 실패·channel 항목 없음)." >&2
+  fail=1
+fi
 if command -v cargo >/dev/null 2>&1; then
   # rustc --version 이 실패해도(rustup 프록시+미설치 툴체인 등) pipefail 로
   # 조용히 죽지 않고 아래 설치·안내 분기로 들어가야 한다.
   have_rust="$({ rustc --version 2>/dev/null || true; } | awk '{print $2}')"
-  if [ -n "$want_rust" ] && [ "$have_rust" != "$want_rust" ]; then
+  if [ -z "$want_rust" ]; then
+    : # 위에서 실패로 표시했다. 빈 rustc 로 통과한 것처럼 보이지 않게 한다.
+  elif [ "$have_rust" != "$want_rust" ]; then
     if command -v rustup >/dev/null 2>&1; then
       say "Rust 툴체인 $want_rust 설치 (rustup)"
       rustup toolchain install "$want_rust" --component rustfmt --component clippy
+      # 설치 명령이 0으로 끝나도 실제 rustc 가 그 채널을 보고하지 못하면 통과시키지 않는다.
+      have_rust="$({ rustc --version 2>/dev/null || true; } | awk '{print $2}')"
+      if [ "$have_rust" != "$want_rust" ]; then
+        echo "  rustup 설치 후에도 rustc 판(${have_rust:-확인 불가})이 rust-toolchain.toml 채널($want_rust)과 맞지 않습니다." >&2
+        fail=1
+      else
+        printf '  ok   cargo (rustc %s)\n' "$have_rust"
+      fi
     else
       if [ -n "$have_rust" ]; then
         echo "  rustc 판($have_rust)이 rust-toolchain.toml 채널($want_rust)과 다릅니다." >&2
