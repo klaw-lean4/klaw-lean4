@@ -560,6 +560,8 @@ fn format_art_loc(
             16 => "용어연계",
             17 => "목록",
             18 => "판시사항",
+            19 => "이유",
+            20 => "전문",
             _ => "본문",
         };
         let n = art % 100_000_000;
@@ -2184,7 +2186,7 @@ mod tests {
     }
 
     #[test]
-    fn m2s1_format_art_loc_maps_all_18_sections_and_preserves_unknown_fallback() {
+    fn m2s1_format_art_loc_maps_all_20_sections_and_preserves_unknown_fallback() {
         for (k, expected) in [
             (1, "주문"),
             (2, "판결요지"),
@@ -2204,6 +2206,8 @@ mod tests {
             (16, "용어연계"),
             (17, "목록"),
             (18, "판시사항"),
+            (19, "이유"),
+            (20, "전문"),
         ] {
             let base = k * 100_000_000i64;
             assert_eq!(format_art_loc(Some(&json!(base)), None, None), expected);
@@ -2216,8 +2220,15 @@ mod tests {
                 format!("{expected} 1의2 문단 2")
             );
         }
-        // 음성 대조(INV-10): 미지원 섹션(19·99)은 "본문" 폴백을 유지하고 일반 조문 코드는 "제N조"를 유지한다.
-        assert_eq!(format_art_loc(Some(&json!(1_900_000_000i64)), None, None), "본문");
+        // 양성 대조(INV-10): 19=이유·20=전문은 섹션 라벨과 순번·문단을 보존한다.
+        assert_eq!(format_art_loc(Some(&json!(1_900_000_000i64)), None, None), "이유");
+        assert_eq!(format_art_loc(Some(&json!(2_000_000_000i64)), None, None), "전문");
+        assert_eq!(
+            format_art_loc(Some(&json!(1_900_001_002i64)), Some(&json!(2)), None),
+            "이유 1의2 문단 2"
+        );
+        // 음성 대조(INV-10): 미지원 섹션(21·99)은 "본문" 폴백을 유지하고 일반 조문 코드는 "제N조"를 유지한다.
+        assert_eq!(format_art_loc(Some(&json!(2_100_000_000i64)), None, None), "본문");
         assert_eq!(format_art_loc(Some(&json!(9_900_000_000i64)), None, None), "본문");
         assert_eq!(
             format_art_loc(Some(&json!(1002)), Some(&json!(1)), Some(&json!(2000))),
