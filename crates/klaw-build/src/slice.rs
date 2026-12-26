@@ -616,9 +616,12 @@ fn load_one_base(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, 
         );
     }
 
+    // 고정 위치 슬롯(0..=9: pipeline_ver, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer)을
+    // 건너뛰어 raw/context/detc 인자가 `prec:` 로 시작할 때의 접두 도메인 충돌을 차단한다 (#1181).
     let base_prec = st
         .args_sig
         .iter()
+        .skip(10)
         .find_map(|v| v.as_str()?.strip_prefix("prec:"))
         .unwrap_or("")
         .to_string();

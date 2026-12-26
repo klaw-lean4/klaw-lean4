@@ -11897,6 +11897,17 @@ fn run_full(argv: &[String]) -> i32 {
         Ok(false) => {}
         Err(msg) => fail_full!("{msg}"),
     }
+    // `full --prec` 에서 사용자가 명시한 `--nts-prec` 경로가 없거나 디렉터리가 아니면
+    // 스냅샷 `prec/body` 만으로 부분 코퍼스 검사가 조용히 돌지 않도록 조기 실패시킨다 (INV-05, #1181).
+    // 반면 `<snap>/prec/body` 자체는 `--detc` 와 동일하게 선택적 스냅샷 하위 디렉터리로 프로빙한다.
+    let prec_dir_opt = if prec {
+        match resolve_full_prec_dirs(&snap_p, nts_prec.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => fail_full!("{msg}"),
+        }
+    } else {
+        None
+    };
 
     let mut shard_names: Vec<String> = Vec::new();
     let mut shard_dirs: Vec<PathBuf> = Vec::new();
@@ -12065,30 +12076,6 @@ fn run_full(argv: &[String]) -> i32 {
             Ok(true) => Some(p.to_string_lossy().into_owned()),
             Ok(false) => None,
             Err(msg) => fail_full!("{msg}"),
-        }
-    } else {
-        None
-    };
-    let prec_dir_opt = if prec {
-        let mut dirs = Vec::new();
-        let p = snap_p.join("prec").join("body");
-        match check_optional_dir(&p) {
-            Ok(true) => dirs.push(p.to_string_lossy().into_owned()),
-            Ok(false) => {}
-            Err(msg) => fail_full!("{msg}"),
-        }
-        if let Some(np) = &nts_prec {
-            let np_p = Path::new(np);
-            match check_optional_dir(np_p) {
-                Ok(true) => dirs.push(np.clone()),
-                Ok(false) => {}
-                Err(msg) => fail_full!("{msg}"),
-            }
-        }
-        if dirs.is_empty() {
-            None
-        } else {
-            Some(dirs.join(","))
         }
     } else {
         None
@@ -12881,6 +12868,29 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
     rc
+}
+
+/// `full --prec` 용 판례 디렉터리 목록을 확정한다 (#1181).
+/// `<snap>/prec/body` 는 선택적 스냅샷 하위 디렉터리로 프로빙하되,
+/// 사용자가 명시적으로 지정한 `--nts-prec` 가 존재하지 않으면 침묵 탈락 없이 `Err` 로 거부한다 (INV-05).
+fn resolve_full_prec_dirs(snap_p: &Path, nts_prec: Option<&str>) -> R<Option<String>> {
+    let mut dirs = Vec::new();
+    let p = snap_p.join("prec").join("body");
+    if check_optional_dir(&p)? {
+        dirs.push(p.to_string_lossy().into_owned());
+    }
+    if let Some(np) = nts_prec {
+        if check_optional_dir(Path::new(np))? {
+            dirs.push(np.to_string());
+        } else {
+            return Err(format!("명시한 --nts-prec 디렉터리가 없습니다: {np}"));
+        }
+    }
+    if dirs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(dirs.join(",")))
+    }
 }
 
 /// 선택적 스냅샷 하위 디렉터리 존재 여부를 확인한다 (#865).
@@ -30335,6 +30345,158 @@ fn main() {
             validate_summary_shard(&bad_neg, "p_neg").is_err(),
             "negative prec_faults in shard summary must be rejected"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_m2s3b_validnb_slice_skip10_domain_separation_and_nts_prec_fail_closed() {
+        let dir = mk_temp_dir("inv10_m2s3b_validnb");
+
+        // (1) validNB-2 (INV-10 pair): `slice::load_bases` must skip fixed positional slots 0..=9
+        //     so `raw`/`context`/`detc` values starting with `"prec:"` never masquerade as `--prec`.
+        let law_dir = dir.join("law_raw");
+        fs::create_dir_all(&law_dir).unwrap();
+        let law_file = law_dir.join("001181.xml");
+        let law_xml = r#"<법령><기본정보><법령ID>001181</법령ID><법령명_한글>위임입법시험법 시행령</법령명_한글><법종구분>대통령령</법종구분><시행일자>20260101</시행일자><공포일자>20251201</공포일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문제목>목적</조문제목><조문내용>제1조(목적) 이 영은 위임 범위를 정한다.</조문내용></조문단위></조문></법령>"#;
+        fs::write(&law_file, law_xml).unwrap();
+        let law_sha = sha256_file(&law_file.to_string_lossy()).unwrap();
+
+        let write_mock_state = |base_out: &Path, detc_slot: &str, tail: &[Value]| {
+            fs::create_dir_all(base_out).unwrap();
+            let mut args_sig = vec![
+                json!("p1"),
+                json!("prec:shadow_raw"),
+                json!(""),
+                json!("prec:shadow_ctx"),
+                json!("20261219"),
+                json!("20261219"),
+                json!(detc_slot),
+                json!(true),
+                json!(true),
+                Value::Null,
+            ];
+            args_sig.extend_from_slice(tail);
+            let st = json!({
+                "args_sig": args_sig,
+                "files_sha256": {
+                    law_file.to_string_lossy().into_owned(): law_sha
+                },
+                "laws": {
+                    "001181": [law_sha]
+                },
+                "edges": []
+            });
+            fs::write(base_out.join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+        };
+
+        // Negative control: slots 1 (`raw`), 3 (`context`), 6 (`detc`) all start with `"prec:"`,
+        // while `--prec` was NOT passed (no `"prec:..."` in slots >= 10). `loaded_prec` MUST be `""`.
+        let base_no_prec = dir.join("base_no_prec");
+        write_mock_state(
+            &base_no_prec,
+            "prec:shadow_detc",
+            &[json!("python:python3"), json!("ksem:")],
+        );
+        let (_, _, _, (d0, detc0, prec0)) =
+            slice::load_bases(&base_no_prec, PARSE_CTX_VER_BASE, 1).expect("load_bases no_prec");
+        assert_eq!(d0, "20261219");
+        assert_eq!(detc0, "prec:shadow_detc");
+        assert_eq!(
+            prec0, "",
+            "prec:-prefixed fixed positional slots 0..=9 must not be misread as --prec"
+        );
+
+        // Positive control: slot 6 (`detc`) starts with `"prec:"` AND slot 10 holds the real `"prec:<dirs>"`.
+        let base_with_prec = dir.join("base_with_prec");
+        write_mock_state(
+            &base_with_prec,
+            "prec:shadow_detc",
+            &[json!("prec:real_prec_dir_a,real_prec_dir_b"), json!("python:python3")],
+        );
+        let (_, _, _, (_, detc1, prec1)) =
+            slice::load_bases(&base_with_prec, PARSE_CTX_VER_BASE, 1).expect("load_bases with_prec");
+        assert_eq!(detc1, "prec:shadow_detc");
+        assert_eq!(prec1, "real_prec_dir_a,real_prec_dir_b");
+
+        // (2) validNB-3 & invalidNB-1 (INV-05 / INV-10 pair):
+        //     - Implicit `<snap>/prec/body` absence without `--nts-prec` returns `Ok(None)` (invalidNB-1 preserved).
+        //     - Explicit `--nts-prec` pointing to a missing path or regular file MUST fail closed (`Err` / `rc=1`
+        //       + `build_status.json` `"result": "failed"`), even when `<snap>/prec/body` exists.
+        let snap = dir.join("20261219");
+        let snap_law = snap.join("law").join("body");
+        fs::create_dir_all(&snap_law).unwrap();
+        fs::write(snap_law.join("001181.xml"), law_xml).unwrap();
+
+        // invalidNB-1 preserved: no `<snap>/prec/body` and no `--nts-prec` -> `Ok(None)`
+        assert_eq!(resolve_full_prec_dirs(&snap, None).unwrap(), None);
+
+        let nts_valid = dir.join("nts_prec_valid");
+        fs::create_dir_all(&nts_valid).unwrap();
+        let nts_valid_s = nts_valid.to_string_lossy().into_owned();
+        // Positive A: `<snap>/prec/body` absent + valid `--nts-prec` -> `Ok(Some(nts_valid))`
+        assert_eq!(
+            resolve_full_prec_dirs(&snap, Some(&nts_valid_s)).unwrap(),
+            Some(nts_valid_s.clone())
+        );
+
+        let snap_prec = snap.join("prec").join("body");
+        fs::create_dir_all(&snap_prec).unwrap();
+        // Positive B: `<snap>/prec/body` present + valid `--nts-prec` -> joined in deterministic order
+        assert_eq!(
+            resolve_full_prec_dirs(&snap, Some(&nts_valid_s)).unwrap(),
+            Some(format!("{},{nts_valid_s}", snap_prec.display()))
+        );
+
+        // Negative A: `<snap>/prec/body` present + explicit `--nts-prec` missing -> fail closed (no silent partial run!)
+        let missing_nts = dir.join("nts_prec_missing");
+        let missing_nts_s = missing_nts.to_string_lossy().into_owned();
+        let err_missing = resolve_full_prec_dirs(&snap, Some(&missing_nts_s))
+            .expect_err("missing explicit --nts-prec must fail closed");
+        assert!(err_missing.contains("--nts-prec"), "unexpected err: {err_missing}");
+
+        let out_missing = dir.join("out_full_missing_nts");
+        let rc_missing = run_full(&[
+            "--snap".into(),
+            snap.to_string_lossy().into(),
+            "--out".into(),
+            out_missing.to_string_lossy().into(),
+            "--date".into(),
+            "20261219".into(),
+            "--prec".into(),
+            "--nts-prec".into(),
+            missing_nts_s,
+            "--no-sem".into(),
+            "--no-lean".into(),
+        ]);
+        assert_eq!(rc_missing, 1, "run_full --prec --nts-prec <missing> must exit 1");
+        let st_missing: Value =
+            serde_json::from_str(&fs::read_to_string(out_missing.join("build_status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st_missing["result"], "failed");
+
+        // Negative B: explicit `--nts-prec` pointing to a regular file -> fail closed (`rc=1`, `"failed"`)
+        let file_nts = dir.join("nts_prec_not_a_dir.xml");
+        fs::write(&file_nts, b"<x/>").unwrap();
+        let out_file = dir.join("out_full_file_nts");
+        let rc_file = run_full(&[
+            "--snap".into(),
+            snap.to_string_lossy().into(),
+            "--out".into(),
+            out_file.to_string_lossy().into(),
+            "--date".into(),
+            "20261219".into(),
+            "--prec".into(),
+            "--nts-prec".into(),
+            file_nts.to_string_lossy().into(),
+            "--no-sem".into(),
+            "--no-lean".into(),
+        ]);
+        assert_eq!(rc_file, 1, "run_full --prec --nts-prec <regular_file> must exit 1");
+        let st_file: Value =
+            serde_json::from_str(&fs::read_to_string(out_file.join("build_status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st_file["result"], "failed");
 
         let _ = fs::remove_dir_all(&dir);
     }
