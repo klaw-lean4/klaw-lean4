@@ -665,6 +665,7 @@ pub struct StageSigInputs<'a> {
     pub date: &'a str,
     pub eff_date: &'a str,
     pub detc: &'a str,
+    pub prec: &'a str,
     pub trty: &'a str,
     pub has_trty: bool,
     pub no_lean: bool,
@@ -744,6 +745,7 @@ impl StageSigs {
             "sig.check.v2",
             &resolve,
             inp.detc,
+            inp.prec,
             if inp.has_trty { inp.trty } else { "" },
             inp.date,
             inp.eff_date,
@@ -1121,6 +1123,7 @@ pub fn compute_slice_key(b: &Build) -> String {
         &b.a.context,
         &b.a.doc,
         &b.a.detc,
+        &b.a.prec,
         &b.a.trty,
         &b.a.date,
         &b.eff_date,
@@ -1503,6 +1506,7 @@ pub fn init_runtime(b: &mut Build) {
 
     let mut all_in = b.all_files();
     all_in.extend(b.detc_files.iter().cloned());
+    all_in.extend(b.prec_files.iter().cloned());
     all_in.extend(b.trty_files.iter().cloned());
 
     // BLK-8: 이전 빌드가 중간 실패(prev_incomplete)여도 매니페스트에 남은 슬라이스는 해시 검증 후 재사용한다.
@@ -3123,6 +3127,7 @@ mod tests {
             date: "20261219",
             eff_date: "20261219",
             detc: "",
+            prec: "",
             trty: if has_trty { "trty_dir" } else { "" },
             has_trty,
             no_lean: false,
@@ -5206,5 +5211,311 @@ mod tests {
             strict_stage_ckpt_enabled(),
             "non-UTF-8 KLAW_STRICT_STAGE_CKPT value must fail closed to strict mode"
         );
+    }
+
+    #[test]
+    fn inv10_m2s3b_prec_rotates_check_emit_store_without_invalidating_upstream() {
+        let bs = sample_bin_sigs();
+        let mk = |prec: &str, detc: &str| {
+            StageSigs::compute(&StageSigInputs {
+                parse_cache_ver_base: "pv1",
+                parse_ctx_ver_base: "cv1",
+                build_src_hash: "bsh1",
+                raw: "raw_dir",
+                part: "",
+                context: "",
+                date: "20261219",
+                eff_date: "20261219",
+                detc,
+                prec,
+                trty: "",
+                has_trty: false,
+                no_lean: false,
+                no_sem: false,
+                np_layer: Some(false),
+                latest_mst: false,
+                doc: "",
+                ordin_shard: None,
+                gpu_mode: "off",
+                python: "python3",
+                ksem: "",
+                parse_cache: "",
+                parse_cache_readonly: false,
+                files_sha: "",
+                cache_dir: "cache",
+                ord_deleg_sig: "",
+                knp_hash: "knp1",
+                kiwi_args_json: "null",
+                kb_salt_hex: "",
+                lean_src: "",
+                lean_toolchain: "leanprover/lean4:v4.35.0",
+                group_schema: "2",
+                store_dir: Some("store"),
+                bin_sigs: &bs,
+            })
+        };
+        let base = mk("", "");
+        let with_prec_a = mk("snap/prec/body", "");
+        let with_prec_b = mk("snap/prec2/body", "");
+        let with_detc_only = mk("", "snap/detc/body");
+
+        // Upstream stages and `tables` must NOT be invalidated by `--prec` changes.
+        assert_eq!(base.parse_raw, with_prec_a.parse_raw);
+        assert_eq!(base.parse_ctx, with_prec_a.parse_ctx);
+        assert_eq!(base.laws_set, with_prec_a.laws_set);
+        assert_eq!(base.resolve, with_prec_a.resolve);
+        assert_eq!(base.tables, with_prec_a.tables);
+
+        // `check` and downstream consumers (`emit_laws`, `sem`, `rec`, `norm`, `lake`, `store`) MUST rotate.
+        assert_ne!(base.check, with_prec_a.check, "--prec must rotate StageSigs.check (INV-04)");
+        assert_ne!(with_prec_a.check, with_prec_b.check, "distinct --prec paths must not collide");
+        assert_ne!(
+            with_prec_a.check, with_detc_only.check,
+            "--prec and --detc positions in sig.check.v2 must be domain-separated"
+        );
+        assert_ne!(base.emit_laws, with_prec_a.emit_laws);
+        assert_ne!(base.store, with_prec_a.store);
+    }
+
+    #[test]
+    fn inv10_issue1182_check_detc_prec_positions_anchored() {
+        // `sig.check.v2` must hash `detc` in slot 2 and `prec` in slot 3 (after `resolve`,
+        // before trty/date/eff_date/binary digests). The rotation test above only asserts
+        // inequality, which still passes when the two arguments are swapped; here the
+        // expected digest is independently recomputed with `sha256_strs` in exact slot order.
+        let bs = sample_bin_sigs();
+        let mk = |detc: &str, prec: &str| {
+            StageSigs::compute(&StageSigInputs {
+                parse_cache_ver_base: "pv1",
+                parse_ctx_ver_base: "cv1",
+                build_src_hash: "bsh1",
+                raw: "raw_dir",
+                part: "",
+                context: "",
+                date: "20261219",
+                eff_date: "20261219",
+                detc,
+                prec,
+                trty: "",
+                has_trty: false,
+                no_lean: false,
+                no_sem: false,
+                np_layer: Some(false),
+                latest_mst: false,
+                doc: "",
+                ordin_shard: None,
+                gpu_mode: "off",
+                python: "python3",
+                ksem: "",
+                parse_cache: "",
+                parse_cache_readonly: false,
+                files_sha: "",
+                cache_dir: "cache",
+                ord_deleg_sig: "",
+                knp_hash: "knp1",
+                kiwi_args_json: "null",
+                kb_salt_hex: "",
+                lean_src: "",
+                lean_toolchain: "leanprover/lean4:v4.35.0",
+                group_schema: "2",
+                store_dir: Some("store"),
+                bin_sigs: &bs,
+            })
+        };
+        // Independent recomputation of `sig.check.v2` with `has_trty == false`.
+        let anchored_check = |resolve: &str, detc: &str, prec: &str| {
+            sha256_strs(&[
+                "sig.check.v2",
+                resolve,
+                detc,
+                prec,
+                "",
+                "20261219",
+                "20261219",
+                &bs.full_digest("klaw-check"),
+                "no_trty",
+            ])
+        };
+
+        // 1. Positive anchor: each input lands in its exact slot.
+        let base = mk("", "");
+        assert_eq!(base.check, anchored_check(&base.resolve, "", ""));
+        let detc_only = mk("snap/detc/body", "");
+        let prec_only = mk("", "snap/prec/body");
+        assert_eq!(
+            detc_only.check,
+            anchored_check(&detc_only.resolve, "snap/detc/body", ""),
+            "detc must hash into the slot right after resolve"
+        );
+        assert_eq!(
+            prec_only.check,
+            anchored_check(&prec_only.resolve, "", "snap/prec/body"),
+            "prec must hash into the slot right after detc"
+        );
+        // Swapped slots must NOT match the anchored digest.
+        assert_ne!(
+            detc_only.check,
+            anchored_check(&detc_only.resolve, "", "snap/detc/body"),
+            "detc hashed in the prec slot (mutant E) must mismatch the anchored digest"
+        );
+        assert_ne!(
+            prec_only.check,
+            anchored_check(&prec_only.resolve, "snap/prec/body", ""),
+            "prec hashed in the detc slot (mutant E) must mismatch the anchored digest"
+        );
+
+        // 2. Equivalence: detc == prec is order-independent and still matches the anchor.
+        let shared = "snap/shared/body";
+        let same = mk(shared, shared);
+        assert_eq!(same.check, anchored_check(&same.resolve, shared, shared));
+        assert_ne!(same.check, base.check);
+        assert_ne!(same.check, detc_only.check);
+        assert_ne!(same.check, prec_only.check);
+
+        // 3. Single-side negatives: changing only detc or only prec must rotate `check`
+        //    without leaking into `resolve`/upstream stages.
+        assert_ne!(base.check, detc_only.check, "detc-only change must rotate check");
+        assert_ne!(base.check, prec_only.check, "prec-only change must rotate check");
+        assert_ne!(
+            detc_only.check, prec_only.check,
+            "detc-only and prec-only must not collide"
+        );
+        for (name, sig) in [
+            ("base", &base),
+            ("detc_only", &detc_only),
+            ("prec_only", &prec_only),
+            ("same", &same),
+        ] {
+            assert_eq!(sig.resolve, base.resolve, "{name}: check inputs must not leak into resolve");
+            assert_eq!(sig.parse_raw, base.parse_raw, "{name}: parse_raw must stay unchanged");
+            assert_eq!(sig.laws_set, base.laws_set, "{name}: laws_set must stay unchanged");
+            assert_eq!(sig.tables, base.tables, "{name}: tables must stay unchanged");
+        }
+    }
+
+    #[test]
+    fn inv10_m2s3b_validnb_compute_slice_key_rotates_on_prec_and_separates_detc() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_slice_key_prec_inv10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        let prec_a = dir.join("prec_a");
+        let prec_b = dir.join("prec_b");
+        let shared = dir.join("shared_detc_prec");
+        for d in [&raw_dir, &out_dir, &cache_dir, &prec_a, &prec_b, &shared] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_key = |detc_opt: Option<&Path>, prec_opt: Option<&Path>| -> String {
+            let mut argv = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261219".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            if let Some(dp) = detc_opt {
+                argv.push("--detc".into());
+                argv.push(dp.to_string_lossy().into());
+            }
+            if let Some(pp) = prec_opt {
+                argv.push("--prec".into());
+                argv.push(pp.to_string_lossy().into());
+            }
+            let args = crate::parse_args(&argv);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let b = Build::new(args, env).unwrap();
+            compute_slice_key(&b)
+        };
+
+        let k_base = mk_key(None, None);
+        let k_base_repeat = mk_key(None, None);
+        let k_prec_a = mk_key(None, Some(&prec_a));
+        let k_prec_b = mk_key(None, Some(&prec_b));
+        let k_prec_shared = mk_key(None, Some(&shared));
+        let k_detc_shared = mk_key(Some(&shared), None);
+        let k_both_shared = mk_key(Some(&shared), Some(&shared));
+
+        // Determinism (INV-06): identical inputs yield identical 64-hex slice_key.
+        assert_eq!(k_base.len(), 64);
+        assert_eq!(k_base, k_base_repeat);
+
+        // Positive rotation (M1182_2): adding or changing `--prec` MUST rotate slice_key.
+        assert_ne!(k_base, k_prec_a, "--prec must rotate compute_slice_key");
+        assert_ne!(
+            k_prec_a, k_prec_b,
+            "distinct --prec directories must produce distinct slice_keys"
+        );
+
+        // Negative collision / slot anchor: identical path in `--detc` vs `--prec` must NOT collide,
+        // and each input must land in its exact `slice_key_v2` slot (`detc` right before `prec`).
+        let out_norm = out_dir.to_string_lossy().replace('\\', "/");
+        let raw_s = raw_dir.to_string_lossy().into_owned();
+        let shared_s = shared.to_string_lossy().into_owned();
+        let anchored_slice_key = |detc: &str, prec: &str| {
+            sha256_strs(&[
+                "slice_key_v2",
+                &out_norm,
+                "",
+                &raw_s,
+                "",
+                "",
+                "",
+                detc,
+                prec,
+                "",
+                "20261219",
+                "20261219",
+                "no_lean:1",
+                "no_sem:1",
+                "",
+                "off",
+                "latest_mst:0",
+            ])
+        };
+        assert_eq!(k_base, anchored_slice_key("", ""));
+        assert_eq!(
+            k_detc_shared,
+            anchored_slice_key(&shared_s, ""),
+            "detc must hash into the slot right before prec in slice_key_v2"
+        );
+        assert_eq!(
+            k_prec_shared,
+            anchored_slice_key("", &shared_s),
+            "prec must hash into the slot right after detc in slice_key_v2"
+        );
+        assert_ne!(
+            k_detc_shared, k_prec_shared,
+            "--detc and --prec slots in slice_key_v2 must be domain-separated"
+        );
+        assert_ne!(k_both_shared, k_detc_shared);
+        assert_ne!(k_both_shared, k_prec_shared);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
