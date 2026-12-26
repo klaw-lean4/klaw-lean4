@@ -665,6 +665,7 @@ pub struct StageSigInputs<'a> {
     pub date: &'a str,
     pub eff_date: &'a str,
     pub detc: &'a str,
+    pub prec: &'a str,
     pub trty: &'a str,
     pub has_trty: bool,
     pub no_lean: bool,
@@ -744,6 +745,7 @@ impl StageSigs {
             "sig.check.v2",
             &resolve,
             inp.detc,
+            inp.prec,
             if inp.has_trty { inp.trty } else { "" },
             inp.date,
             inp.eff_date,
@@ -1121,6 +1123,7 @@ pub fn compute_slice_key(b: &Build) -> String {
         &b.a.context,
         &b.a.doc,
         &b.a.detc,
+        &b.a.prec,
         &b.a.trty,
         &b.a.date,
         &b.eff_date,
@@ -1503,6 +1506,7 @@ pub fn init_runtime(b: &mut Build) {
 
     let mut all_in = b.all_files();
     all_in.extend(b.detc_files.iter().cloned());
+    all_in.extend(b.prec_files.iter().cloned());
     all_in.extend(b.trty_files.iter().cloned());
 
     // BLK-8: 이전 빌드가 중간 실패(prev_incomplete)여도 매니페스트에 남은 슬라이스는 해시 검증 후 재사용한다.
@@ -3123,6 +3127,7 @@ mod tests {
             date: "20261219",
             eff_date: "20261219",
             detc: "",
+            prec: "",
             trty: if has_trty { "trty_dir" } else { "" },
             has_trty,
             no_lean: false,
@@ -5206,5 +5211,69 @@ mod tests {
             strict_stage_ckpt_enabled(),
             "non-UTF-8 KLAW_STRICT_STAGE_CKPT value must fail closed to strict mode"
         );
+    }
+
+    #[test]
+    fn inv10_m2s3b_prec_rotates_check_emit_store_without_invalidating_upstream() {
+        let bs = sample_bin_sigs();
+        let mk = |prec: &str, detc: &str| {
+            StageSigs::compute(&StageSigInputs {
+                parse_cache_ver_base: "pv1",
+                parse_ctx_ver_base: "cv1",
+                build_src_hash: "bsh1",
+                raw: "raw_dir",
+                part: "",
+                context: "",
+                date: "20261219",
+                eff_date: "20261219",
+                detc,
+                prec,
+                trty: "",
+                has_trty: false,
+                no_lean: false,
+                no_sem: false,
+                np_layer: Some(false),
+                latest_mst: false,
+                doc: "",
+                ordin_shard: None,
+                gpu_mode: "off",
+                python: "python3",
+                ksem: "",
+                parse_cache: "",
+                parse_cache_readonly: false,
+                files_sha: "",
+                cache_dir: "cache",
+                ord_deleg_sig: "",
+                knp_hash: "knp1",
+                kiwi_args_json: "null",
+                kb_salt_hex: "",
+                lean_src: "",
+                lean_toolchain: "leanprover/lean4:v4.35.0",
+                group_schema: "2",
+                store_dir: Some("store"),
+                bin_sigs: &bs,
+            })
+        };
+        let base = mk("", "");
+        let with_prec_a = mk("snap/prec/body", "");
+        let with_prec_b = mk("snap/prec2/body", "");
+        let with_detc_only = mk("", "snap/detc/body");
+
+        // Upstream stages and `tables` must NOT be invalidated by `--prec` changes.
+        assert_eq!(base.parse_raw, with_prec_a.parse_raw);
+        assert_eq!(base.parse_ctx, with_prec_a.parse_ctx);
+        assert_eq!(base.laws_set, with_prec_a.laws_set);
+        assert_eq!(base.resolve, with_prec_a.resolve);
+        assert_eq!(base.tables, with_prec_a.tables);
+
+        // `check` and downstream consumers (`emit_laws`, `sem`, `rec`, `norm`, `lake`, `store`) MUST rotate.
+        assert_ne!(base.check, with_prec_a.check, "--prec must rotate StageSigs.check (INV-04)");
+        assert_ne!(with_prec_a.check, with_prec_b.check, "distinct --prec paths must not collide");
+        assert_ne!(
+            with_prec_a.check, with_detc_only.check,
+            "--prec and --detc positions in sig.check.v2 must be domain-separated"
+        );
+        assert_ne!(base.emit_laws, with_prec_a.emit_laws);
+        assert_ne!(base.store, with_prec_a.store);
     }
 }

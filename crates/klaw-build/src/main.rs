@@ -1,8 +1,8 @@
 //! klaw-build: Rust 단일 파이프라인 구동기 (#180, #366).
 //!
 //!   klaw-build all --raw D[,D…] --out OUT [--context D,…] [--jobs N] [--incremental] [--no-lean] [--no-sem]
-//!                  [--part N/K] [--detc D,…] [--date YYYYMMDD]
-//!   klaw-build full --snap DIR --out OUT [--jobs N] [--lake] [--lake-batch N] [--detc] [--law-only] [--no-sem]
+//!                  [--part N/K] [--detc D,…] [--prec D,…] [--date YYYYMMDD]
+//!   klaw-build full --snap DIR --out OUT [--jobs N] [--lake] [--lake-batch N] [--detc] [--prec] [--law-only] [--no-sem]
 //!   klaw-build --build-info
 //!
 //! 단계마다 Rust 실행 파일(klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num,
@@ -351,6 +351,7 @@ struct Args {
     incremental: bool,
     part: String,
     detc: String,
+    prec: String,
     trty: String,
     ordinance_delegations: String,
     date: String,
@@ -382,7 +383,7 @@ fn removed_flag_error(flag: &str) -> Option<&'static str> {
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE] [--verify-input-sha] [--cache-dir DIR]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--prec PREC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE] [--verify-input-sha] [--cache-dir DIR]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -513,6 +514,13 @@ fn parse_args(argv: &[String]) -> Args {
                 a.part = format!("{p_k}/{p_n}");
             }
             "--detc" => a.detc = val(&mut i),
+            "--prec" => {
+                let v = val(&mut i);
+                if v.trim().is_empty() {
+                    usage_exit("argument --prec: 빈 값은 허용되지 않습니다");
+                }
+                a.prec = v;
+            }
             "--trty" => a.trty = val(&mut i),
             "--cases" | "--trty-norms" => {
                 usage_exit(removed_flag_error(k.as_str()).expect("removed flag message"))
@@ -3690,6 +3698,8 @@ struct Build {
     part: Option<(i64, i64)>,
     detc_dirs: Vec<String>,
     detc_files: Vec<String>,
+    prec_dirs: Vec<String>,
+    prec_files: Vec<String>,
     trty_dirs: Vec<String>,
     trty_files: Vec<String>,
     eff_date: String,
@@ -3804,6 +3814,8 @@ impl Build {
         };
         let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let detc_files = xml_files(&a.detc)?;
+        let prec_dirs: Vec<String> = a.prec.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        let prec_files = xml_files(&a.prec)?;
         let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let trty_files = xml_files(&a.trty)?;
         // files_meta 는 해시·파싱 전에 찍는다 (#865 리뷰). state 기록 시점에 다시 재면
@@ -3814,6 +3826,7 @@ impl Build {
                 .iter()
                 .chain(ctx_files.iter())
                 .chain(detc_files.iter())
+                .chain(prec_files.iter())
                 .chain(trty_files.iter()),
         );
         let mut eff_date = a.date.clone();
@@ -3987,6 +4000,9 @@ impl Build {
             opt_s(&eff_date), opt_s(&a.detc), Value::Bool(a.no_lean), Value::Bool(a.no_sem),
             match np_layer { None => Value::Null, Some(x) => Value::Bool(x) },
         ];
+        if !prec_dirs.is_empty() {
+            sig_v.push(Value::String(format!("prec:{}", a.prec)));
+        }
         if !trty_dirs.is_empty() {
             sig_v.push(Value::String(format!("trty:{}", a.trty)));
         }
@@ -4031,6 +4047,7 @@ impl Build {
             date: &a.date,
             eff_date: &eff_date,
             detc: &a.detc,
+            prec: &a.prec,
             trty: &a.trty,
             has_trty: !trty_dirs.is_empty(),
             no_lean: a.no_lean,
@@ -4075,7 +4092,7 @@ impl Build {
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
-            files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
+            files, ctx_files, part, detc_dirs, detc_files, prec_dirs, prec_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             stage_sigs, ckpt: stage_ckpt::StageCkptRuntime::default(),
             prev_incomplete: false, outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), files_meta, nfuture: 0,
@@ -4326,6 +4343,10 @@ fn parse_valid_summary_json(path: &Path) -> Option<Map<String, Value>> {
         "detc_faults",
         "detc_unreadable",
         "detc_skipped",
+        "prec_seen",
+        "prec_faults",
+        "prec_unreadable",
+        "prec_skipped",
     ] {
         if let Some(v) = obj.get(k) {
             if !v.is_null() {
@@ -5000,6 +5021,7 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
+        hf.extend(b.prec_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
         let (cur, n_reused, n_hashed) = hash_files_with_meta_guard(
             &hf,
@@ -6241,7 +6263,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
-    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.trty_files.iter()).cloned().collect();
+    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.prec_files.iter()).chain(b.trty_files.iter()).cloned().collect();
     for df in extra_hash_files {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
             b.files_sha256.insert(df.clone(), h.clone());
@@ -6408,6 +6430,11 @@ fn stage_check(b: &mut Build) -> R<bool> {
     if !b.detc_dirs.is_empty() {
         cmd.extend(["--detc".into(), b.detc_dirs.join(","), "--snapshot".into(), b.eff_date.clone()]);
     }
+    if !b.prec_dirs.is_empty() {
+        // `--snapshot` 은 `klaw-check` 가 `once("--snapshot")` 로 단일 인자만 허용하고,
+        // `--prec` 단독 실행에는 `--snapshot` 이 필요 없으므로 `--detc` 와 동시 지정 시 중복 전달하지 않는다 (#1181).
+        cmd.extend(["--prec".into(), b.prec_dirs.join(",")]);
+    }
     if let Some(cc) = sub_cache_dir(b.a.cache_dir.as_deref(), "check") {
         cmd.extend(["--cache-dir".into(), cc]);
     }
@@ -6418,6 +6445,9 @@ fn stage_check(b: &mut Build) -> R<bool> {
     println!("[3 check] Rust(klaw-check)로 인용 {}개 검사", s(&st, "refs"));
     if !b.detc_dirs.is_empty() {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
+    }
+    if !b.prec_dirs.is_empty() {
+        println!("[3c prec] 대법원 판례 {}건 대조, 위임입법 일탈·무효 조문 현존 신호 {}", s(&st, "prec_seen"), s(&st, "prec_faults"));
     }
     let mut trty_stats: Option<Value> = None;
     let mut trty_faults = 0usize;
@@ -6531,6 +6561,10 @@ fn stage_check(b: &mut Build) -> R<bool> {
         "detc_faults",
         "detc_unreadable",
         "detc_skipped",
+        "prec_seen",
+        "prec_faults",
+        "prec_unreadable",
+        "prec_skipped",
     ] {
         if let Some(v) = st.get(k) {
             summary.insert(k.into(), v.clone());
@@ -9591,6 +9625,10 @@ fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
         "detc_faults",
         "detc_unreadable",
         "detc_skipped",
+        "prec_seen",
+        "prec_faults",
+        "prec_unreadable",
+        "prec_skipped",
         "parse_failed_count",
         "duplicate_skipped_count",
         "superseded_skipped_count",
@@ -9858,8 +9896,12 @@ fn summary_articles_total(s: &Value) -> i64 {
 fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) -> R<()> {
     for (k, v) in src {
         match k.as_str() {
-            // 샤드마다 문맥 법령을 함께 세므로 laws·context_laws 는 최대값을 유지해 N배 중복 집계를 막는다.
-            "laws" | "context_laws" => {
+            // 샤드마다 문맥 법령·헌재결정례·대법원판례 코퍼스를 함께 세므로 laws·context_laws 및
+            // detc_seen/unreadable/skipped, prec_seen/unreadable/skipped 는 최대값을 유지해 N배 중복 집계를 막는다.
+            // (detc_faults·prec_faults 는 비문맥 대상 샤드에만 귀속되므로 일반 합산을 유지한다.)
+            "laws" | "context_laws"
+            | "detc_seen" | "detc_unreadable" | "detc_skipped"
+            | "prec_seen" | "prec_unreadable" | "prec_skipped" => {
                 let b = as_nonneg_i64(v, k)?;
                 match dst.get_mut(k) {
                     Some(dv) => {
@@ -11564,6 +11606,7 @@ fn run_full(argv: &[String]) -> i32 {
     let mut ordin_shard_max: usize = DEFAULT_ORDIN_SHARD_MAX;
     let mut max_parallel: usize = 0;
     let mut detc = false;
+    let mut prec = false;
     let mut no_trty = false;
     let mut law_only = false;
     let mut no_docs = false;
@@ -11639,6 +11682,7 @@ fn run_full(argv: &[String]) -> i32 {
             "--ordin-shard-max" => ordin_shard_max = num!(usize),
             "--max-parallel" => max_parallel = num!(usize),
             "--detc" => { flag!(); detc = true }
+            "--prec" => { flag!(); prec = true }
             "--law-only" => { flag!(); law_only = true }
             "--no-docs" => { flag!(); no_docs = true }
             "--no-bulk" => { flag!(); no_bulk = true }
@@ -11718,7 +11762,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap.filter(|v| !v.is_empty()), out.filter(|v| !v.is_empty())) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD] (--docs 미지정 시 eflaw_current,eflaw_upcoming,lstrmRltJo 제외; 명시 시 허용)");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--prec] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD] (--docs 미지정 시 eflaw_current,eflaw_upcoming,lstrmRltJo 제외; 명시 시 허용)");
         return 2;
     };
     if snap.contains(',') {
@@ -12025,6 +12069,30 @@ fn run_full(argv: &[String]) -> i32 {
     } else {
         None
     };
+    let prec_dir_opt = if prec {
+        let mut dirs = Vec::new();
+        let p = snap_p.join("prec").join("body");
+        match check_optional_dir(&p) {
+            Ok(true) => dirs.push(p.to_string_lossy().into_owned()),
+            Ok(false) => {}
+            Err(msg) => fail_full!("{msg}"),
+        }
+        if let Some(np) = &nts_prec {
+            let np_p = Path::new(np);
+            match check_optional_dir(np_p) {
+                Ok(true) => dirs.push(np.clone()),
+                Ok(false) => {}
+                Err(msg) => fail_full!("{msg}"),
+            }
+        }
+        if dirs.is_empty() {
+            None
+        } else {
+            Some(dirs.join(","))
+        }
+    } else {
+        None
+    };
     let task_uses_gpu = gpu_mode.is_active() && !no_sem;
     let gpu_arg_s = gpu_mode.as_str().to_string();
     let gpu_law = gpu_arg_s.clone();
@@ -12040,6 +12108,7 @@ fn run_full(argv: &[String]) -> i32 {
         None
     };
     let trty_for_law = trty_dir_opt.clone();
+    let prec_dir_opt_law = prec_dir_opt.clone();
     tasks.push(DagTask {
         name: "law".into(),
         deps: vec![],
@@ -12071,6 +12140,9 @@ fn run_full(argv: &[String]) -> i32 {
             if no_lean { args.push("--no-lean".into()); }
             if let Some(d) = detc_dir_opt {
                 args.extend(["--detc".into(), d]);
+            }
+            if let Some(p) = prec_dir_opt_law {
+                args.extend(["--prec".into(), p]);
             }
             if let Some(t) = trty_for_law {
                 args.extend(["--trty".into(), t]);
@@ -12135,6 +12207,7 @@ fn run_full(argv: &[String]) -> i32 {
             let date_o = date.clone();
             let ord_deleg_o = ord_deleg_path.clone();
             let trty_for_ord = trty_dir_opt.clone();
+            let prec_for_ord = prec_dir_opt.clone();
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
@@ -12165,6 +12238,9 @@ fn run_full(argv: &[String]) -> i32 {
                     }
                     if let Some(t) = trty_for_ord {
                         args.extend(["--trty".into(), t]);
+                    }
+                    if let Some(p) = prec_for_ord {
+                        args.extend(["--prec".into(), p]);
                     }
                     if !date_o.is_empty() {
                         args.extend(["--date".into(), date_o]);
@@ -12237,6 +12313,7 @@ fn run_full(argv: &[String]) -> i32 {
                 let date_s = date.clone();
                 let ord_deleg_s = ord_deleg_path.clone();
                 let trty_for_shard = trty_dir_opt.clone();
+                let prec_for_shard = prec_dir_opt.clone();
                 let shard_cache_dir = cache_dir.as_ref().map(|d| {
                     PathBuf::from(d)
                         .join("ordin")
@@ -12281,6 +12358,9 @@ fn run_full(argv: &[String]) -> i32 {
                         }
                         if let Some(t) = trty_for_shard {
                             args.extend(["--trty".into(), t]);
+                        }
+                        if let Some(p) = prec_for_shard {
+                            args.extend(["--prec".into(), p]);
                         }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
@@ -17882,6 +17962,7 @@ mod tests {
                 "refs_external": 1, "refs_fault": 0, "refs_unverifiable": 0,
                 "refs_ambig": 0, "junyong": 1, "check_faults": 0,
                 "detc_seen": 0, "detc_faults": 0, "detc_unreadable": 0, "detc_skipped": 0,
+                "prec_seen": 0, "prec_faults": 0, "prec_unreadable": 0, "prec_skipped": 0,
                 "deleg": {"edges": 1},
                 "treaty_faults": 0, "faults_total": 1,
                 "treaties": {"treaties": 3, "treaties_with_articles": 2, "treaties_contiguous": 2, "cites": 1},
@@ -29804,5 +29885,457 @@ fn fixture() {}
         assert_eq!(fs::read_to_string(&victim).unwrap(), sentinel);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_m2s3b_prec_wiring_single_snapshot_cache_invalidation_and_slice_forwarding() {
+        let dir = mk_temp_dir("inv10_m2s3b_prec");
+        let snap = dir.join("20261219");
+        let law_dir = snap.join("law").join("body");
+        let ord_dir = snap.join("ordin").join("body");
+        let detc_dir = snap.join("detc").join("body");
+        let prec_dir = snap.join("prec").join("body");
+        for d in [&law_dir, &ord_dir, &detc_dir, &prec_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let law_xml = r#"<법령><기본정보><법령ID>001181</법령ID><법령명_한글>위임입법시험법 시행령</법령명_한글><법종구분>대통령령</법종구분><시행일자>20260101</시행일자><공포일자>20251201</공포일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문제목>목적</조문제목><조문내용>제1조(목적) 이 영은 위임 범위를 정한다.</조문내용></조문단위></조문></법령>"#;
+        let ord_xml = r#"<자치법규><자치법규기본정보><자치법규ID>201181</자치법규ID><자치법규명>서울특별시 위임시험조례</자치법규명><자치법규종류>조례</자치법규종류><시행일자>20260101</시행일자><공포일자>20251201</공포일자><지자체기관명>서울특별시</지자체기관명></자치법규기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용>제1조(목적) 「위임입법시험법 시행령」 제1조에 따른 사항을 정한다.</조문내용></조문단위></조문></자치법규>"#;
+        fs::write(law_dir.join("001181.xml"), law_xml).unwrap();
+        fs::write(ord_dir.join("201181.xml"), ord_xml).unwrap();
+        fs::write(
+            detc_dir.join("D0001.xml"),
+            "<DetcService><헌재결정례일련번호>1</헌재결정례일련번호><사건번호>2025헌가1</사건번호><종국일자>20250601</종국일자><주문>기각한다.</주문></DetcService>",
+        )
+        .unwrap();
+        let prec_file = prec_dir.join("P0001.xml");
+        fs::write(
+            &prec_file,
+            "<PrecService><판례정보일련번호>1</판례정보일련번호><사건번호>2025두1181</사건번호><선고일자>20250701</선고일자><법원명>대법원</법원명><판결요지>위임입법시험법 시행령 제1조는 위임범위를 일탈하여 무효이다.</판결요지></PrecService>",
+        )
+        .unwrap();
+
+        let mock_src = dir.join("mock_m2s3b.rs");
+        let check_log = dir.join("klaw_check_invocations.log");
+        fs::write(
+            &mock_src,
+            r####"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn main() {
+    let exe = env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--cache-sig") {
+        println!("{{\"bin\":\"{stem}\",\"schema\":1,\"code_sem_hash\":\"{stem}_m2s3b_v1\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}");
+        return;
+    }
+    match stem {
+        "klaw-xml" => {
+            let xlog = fs::read_to_string(format!("{}.xmllog", exe.display())).unwrap_or_default();
+            let xlog = xlog.trim();
+            if !xlog.is_empty() {
+                let mut xfh = OpenOptions::new().create(true).append(true).open(xlog).unwrap();
+                writeln!(xfh, "xml_parse").unwrap();
+            }
+            let lst = arg_val(&args, "--list").unwrap();
+            let txt = fs::read_to_string(&lst).unwrap();
+            for fpath in txt.lines().filter(|l| !l.is_empty()) {
+                let raw = fs::read(fpath).unwrap();
+                let h = format!("{:016x}{:016x}{:016x}{:016x}", fnv1a64(&raw), raw.len(), fnv1a64(fpath.as_bytes()), 0x1181u64);
+                let bname = Path::new(fpath).file_name().and_then(|s| s.to_str()).unwrap_or("0.xml");
+                let (id, name, kind) = if bname.starts_with("201181") {
+                    ("201181", "서울특별시 위임시험조례", "조례")
+                } else {
+                    ("001181", "위임입법시험법 시행령", "대통령령")
+                };
+                println!(
+                    "{{\"file\":{fpath:?},\"err\":null,\"law\":{{\"file\":{bname:?},\"sha256\":{h:?},\"id\":{id:?},\"name\":{name:?},\"kind\":{kind:?},\"effective\":\"20260101\",\"prom_date\":\"20251201\",\"org\":\"법제처\",\"articles\":[{{\"no\":1000,\"code\":1000,\"title\":\"목적\",\"effective\":\"20260101\",\"text\":\"제1조 테스트.\",\"paras\":[]}}],\"amendment\":\"\",\"roundtrip_checked\":1,\"roundtrip_ok\":1,\"structure\":\"law\",\"eff_clause\":null,\"addendum\":\"\",\"addendum_date\":\"\",\"base_date\":\"20251201\",\"annex_known\":true,\"annexes\":[],\"expiry\":{{\"targets\":[],\"skipped\":[]}}}}}}"
+                );
+            }
+        }
+        "klaw-resolve" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+                fs::write(out_d.join(f), b"").unwrap();
+            }
+        }
+        "klaw-check" => {
+            let log_p = fs::read_to_string(format!("{}.logpath", exe.display())).unwrap_or_default();
+            let log_p = log_p.trim();
+            for flag in ["--detc", "--prec", "--snapshot", "--date"] {
+                let c = args.iter().filter(|a| a.as_str() == flag).count();
+                if c > 1 {
+                    eprintln!("duplicate flag {flag} count={c}");
+                    std::process::exit(2);
+                }
+            }
+            let detc = arg_val(&args, "--detc");
+            let prec = arg_val(&args, "--prec");
+            let snap = arg_val(&args, "--snapshot");
+            if detc.is_some() && snap.as_deref().unwrap_or("").trim().is_empty() {
+                eprintln!("--detc requires non-empty --snapshot");
+                std::process::exit(2);
+            }
+            if detc.is_none() && prec.is_none() && snap.is_some() {
+                eprintln!("--snapshot without --detc/--prec");
+                std::process::exit(2);
+            }
+            let mut detc_seen = 0usize;
+            if let Some(ref dd) = detc {
+                for part in dd.split(',') {
+                    if part.is_empty() {
+                        eprintln!("empty --detc entry");
+                        std::process::exit(2);
+                    }
+                    for ent in fs::read_dir(part).unwrap().flatten() {
+                        if ent.path().extension().and_then(|s| s.to_str()) == Some("xml") {
+                            detc_seen += 1;
+                        }
+                    }
+                }
+            }
+            let mut prec_seen = 0usize;
+            let mut prec_faults = 0usize;
+            let mut fault_lines = String::new();
+            if let Some(ref pd) = prec {
+                for part in pd.split(',') {
+                    if part.is_empty() {
+                        eprintln!("empty --prec entry");
+                        std::process::exit(2);
+                    }
+                    let mut entries: Vec<_> = fs::read_dir(part).unwrap().flatten().collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for ent in entries {
+                        let p = ent.path();
+                        if p.extension().and_then(|s| s.to_str()) == Some("xml") {
+                            prec_seen += 1;
+                            let txt = fs::read_to_string(&p).unwrap();
+                            if txt.contains("무효") {
+                                prec_faults += 1;
+                                let tag = if txt.contains("AMENDED_AFTER") {
+                                    "ultraViresAmendedAfter"
+                                } else {
+                                    "ultraViresInForce"
+                                };
+                                fault_lines.push_str(&format!(
+                                    "{{\"grade\":\"M\",\"kind\":\"{tag}\",\"law_id\":\"001181\",\"law_name\":\"위임입법시험법 시행령\",\"art\":1000,\"ruling\":\"위임일탈무효\",\"case_no\":\"2025두1181\"}}\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if !log_p.is_empty() {
+                let mut fh = OpenOptions::new().create(true).append(true).open(log_p).unwrap();
+                writeln!(
+                    fh,
+                    "detc={}|prec={}|snap_cnt={}|snap={}|prec_seen={prec_seen}|prec_faults={prec_faults}",
+                    detc.as_deref().unwrap_or(""),
+                    prec.as_deref().unwrap_or(""),
+                    args.iter().filter(|a| a.as_str() == "--snapshot").count(),
+                    snap.as_deref().unwrap_or("")
+                )
+                .unwrap();
+            }
+            fs::write(arg_val(&args, "--faults-out").unwrap(), fault_lines.as_bytes()).unwrap();
+            fs::write(arg_val(&args, "--refs-out").unwrap(), b"").unwrap();
+            let stats = format!(
+                "{{\"laws\":1,\"refs\":0,\"refs_ok\":0,\"refs_external\":0,\"refs_fault\":0,\"refs_unverifiable\":0,\"refs_ambig\":0,\"junyong\":0,\"check_faults\":{prec_faults},\"detc_seen\":{detc_seen},\"detc_faults\":0,\"detc_unreadable\":0,\"detc_skipped\":0,\"prec_seen\":{prec_seen},\"prec_faults\":{prec_faults},\"prec_unreadable\":0,\"prec_skipped\":0,\"detc_dup_dirs\":0,\"prec_dup_dirs\":0,\"deleg\":{{\"rows\":0}}}}\n"
+            );
+            fs::write(arg_val(&args, "--stats-out").unwrap(), stats.as_bytes()).unwrap();
+        }
+        "klaw-tables" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            for f in [
+                "brackets.jsonl", "equiv.jsonl", "surcharges.jsonl", "amend_impact.jsonl",
+                "quorum.jsonl", "deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl",
+            ] {
+                fs::write(out_d.join(f), b"").unwrap();
+            }
+            println!("{}", r#"{"run":{"tmods":[],"emods":[],"mmods":[],"equiv":{"pairs":0,"ok":0,"counterexample":0,"hold":0},"mirror":{"paired":0,"items":0,"unmatched":0,"articlesFlagged":0,"sunsetPassed":0,"noCounterpart":0},"tax":{"tables":0,"read":0,"rows":0,"row_failed":0,"faults":0},"tax_grades":[]},"deleg":{"mods":[],"line":"[4d deleg] ok"},"surch":{"mods":[],"line":"[4e surch] ok"},"limit":{"mods":[],"line":"[4g limit] ok"},"amend":{"ais":0,"ast":{"classifications":{}},"amods":[]},"quorum":{"mods":[],"line":"[4h quorum] ok"},"hours":{"mods":[],"line":"[4i hours] ok"}}"#);
+        }
+        "klaw-num" => {
+            if args.first().map(String::as_str) == Some("caps") {
+                let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+                fs::create_dir_all(&out_d).unwrap();
+                fs::write(out_d.join("caps.jsonl"), b"").unwrap();
+                println!("{}", r#"{"mods":[],"why":{}}"#);
+            }
+        }
+        _ => {}
+    }
+}
+"####,
+        )
+        .unwrap();
+
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let base_mock = dir.join(format!("mock_m2s3b_bin{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new(&rustc)
+                .args(["--edition=2021"])
+                .arg(&mock_src)
+                .arg("-o")
+                .arg(&base_mock)
+                .status()
+                .unwrap()
+                .success(),
+            "compile mock_m2s3b.rs failed"
+        );
+        let rust_root = dir.join("rust_root");
+        let rel_dir = rust_root.join("target").join("release");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let mut bins = HashMap::new();
+        for tool in ["klaw-xml", "klaw-resolve", "klaw-check", "klaw-tables", "klaw-num"] {
+            let dst = rel_dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(&base_mock, &dst).unwrap();
+            if tool == "klaw-check" {
+                fs::write(
+                    format!("{}.logpath", dst.display()),
+                    check_log.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            }
+            let leak: &'static str = Box::leak(tool.to_string().into_boxed_str());
+            bins.insert(leak, dst.to_string_lossy().into_owned());
+        }
+        let mk_env = || Env {
+            rust_root: rust_root.clone(),
+            bins: bins.clone(),
+            probe: json!({
+                "pipeline_ver": "p1",
+                "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                "sem_version": "s1",
+                "rec_ver": "r1",
+                "knp_hash": "k1",
+                "kiwi_args": Value::Null,
+                "orjson": true,
+                "lean_src": "",
+                "lean_toolchain": "",
+                "group_schema": 2,
+                "np_avail": false
+            }),
+        };
+
+        // (A) Negative boundary: `--prec ,,` rejected before build mutates outputs (INV-10).
+        let bad_comma = Build::new(
+            parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                law_dir.to_string_lossy().into(),
+                "--out".into(),
+                dir.join("out_bad").to_string_lossy().into(),
+                "--prec".into(),
+                format!("{},,", prec_dir.display()),
+                "--no-sem".into(),
+                "--no-lean".into(),
+            ]),
+            mk_env(),
+        );
+        assert!(bad_comma.is_err(), "empty comma item in --prec must fail closed");
+
+        // (B) Trap 2 + Positive 1: `--detc` + `--prec` co-enabled passes `--snapshot` ONCE (never twice)
+        //     and propagates `prec_seen`/`prec_faults`/`prec_unreadable`/`prec_skipped` into `summary.json`.
+        let out_co = dir.join("out_co");
+        let cache_dir = dir.join("cache_shared");
+        let run_co = |prec_arg: Option<String>| {
+            let mut argv = vec![
+                "all".into(),
+                "--raw".into(),
+                law_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_co.to_string_lossy().into(),
+                "--detc".into(),
+                detc_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261219".into(),
+                "--incremental".into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--no-sem".into(),
+                "--no-lean".into(),
+            ];
+            if let Some(p) = prec_arg {
+                argv.extend(["--prec".into(), p]);
+            }
+            let mut b = Build::new(parse_args(&argv), mk_env()).unwrap();
+            run_build(&mut b).expect("run_build failed")
+        };
+        assert_eq!(run_co(None), None);
+        let sum0: Value = serde_json::from_str(&fs::read_to_string(out_co.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(sum0["prec_faults"], 0);
+        assert_eq!(sum0["faults_total"], 0);
+
+        assert_eq!(run_co(Some(prec_dir.to_string_lossy().into_owned())), None);
+        let log_after_enable = fs::read_to_string(&check_log).unwrap();
+        let lines_en: Vec<&str> = log_after_enable.lines().collect();
+        assert_eq!(lines_en.len(), 2, "enabling --prec must re-run klaw-check (got {lines_en:?})");
+        assert!(
+            lines_en[1].contains("snap_cnt=1|snap=20261219|prec_seen=1|prec_faults=1"),
+            "co-enabled --detc + --prec must pass --snapshot exactly once: {}",
+            lines_en[1]
+        );
+        let sum1: Value = serde_json::from_str(&fs::read_to_string(out_co.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(sum1["detc_seen"], 1);
+        assert_eq!(sum1["prec_seen"], 1);
+        assert_eq!(sum1["prec_faults"], 1);
+        assert_eq!(sum1["prec_unreadable"], 0);
+        assert_eq!(sum1["prec_skipped"], 0);
+        assert_eq!(sum1["faults"]["M/ultraViresInForce"], 1);
+
+        let xml_log = dir.join("klaw_xml_invocations.log");
+        fs::write(
+            format!("{}.xmllog", bins["klaw-xml"]),
+            xml_log.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_co(Some(prec_dir.to_string_lossy().into_owned())).as_deref(),
+            Some("fast_unchanged"),
+            "unchanged --prec incremental run must stop at stage_fast_unchanged (hf parity)"
+        );
+        assert_eq!(
+            fs::read_to_string(&check_log).unwrap().lines().count(),
+            2,
+            "unchanged --prec incremental run must hit fast_unchanged"
+        );
+        assert!(
+            !xml_log.exists(),
+            "stage_fast_unchanged must short-circuit BEFORE stage_parse/stage_incremental!"
+        );
+
+        fs::write(
+            &prec_file,
+            "<PrecService><판례정보일련번호>1</판례정보일련번호><사건번호>2025두1181</사건번호><선고일자>20250701</선고일자><법원명>대법원</법원명><판결요지>AMENDED_AFTER 위임입법시험법 시행령 제1조는 무효이다.</판결요지></PrecService>",
+        )
+        .unwrap();
+        assert_eq!(run_co(Some(prec_dir.to_string_lossy().into_owned())), None);
+        assert_eq!(
+            fs::read_to_string(&check_log).unwrap().lines().count(),
+            3,
+            "mutating prec XML must invalidate stage_fast_unchanged (hf / files_sha256)"
+        );
+        let sum2: Value = serde_json::from_str(&fs::read_to_string(out_co.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(sum2["faults"]["M/ultraViresAmendedAfter"], 1);
+
+        let _ = fs::remove_file(out_co.join("state.json"));
+        fs::write(
+            &prec_file,
+            "<PrecService><판례정보일련번호>1</판례정보일련번호><사건번호>2025두1181</사건번호><선고일자>20250701</선고일자><법원명>대법원</법원명><판결요지>적법한 위임 범위 내이다.</판결요지></PrecService>",
+        )
+        .unwrap();
+        assert_eq!(run_co(Some(prec_dir.to_string_lossy().into_owned())), None);
+        assert_eq!(
+            fs::read_to_string(&check_log).unwrap().lines().count(),
+            4,
+            "mutating prec XML with state.json absent must invalidate stage_ckpt via all_in"
+        );
+        let sum3: Value = serde_json::from_str(&fs::read_to_string(out_co.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(sum3["prec_faults"], 0);
+        assert_eq!(sum3["faults_total"], 0);
+
+        // (C) `--prec` ALONE (without `--detc` and without `--date`): must pass `snap_cnt=0` (no `--snapshot`).
+        let out_prec_only = dir.join("out_prec_only");
+        let mut b_po = Build::new(
+            parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                law_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_prec_only.to_string_lossy().into(),
+                "--prec".into(),
+                prec_dir.to_string_lossy().into(),
+                "--no-sem".into(),
+                "--no-lean".into(),
+            ]),
+            mk_env(),
+        )
+        .unwrap();
+        run_build(&mut b_po).expect("--prec alone without --detc/--date must succeed");
+        let last_line = fs::read_to_string(&check_log).unwrap().lines().last().unwrap().to_string();
+        assert!(
+            last_line.contains("detc=|") && last_line.contains("|snap_cnt=0|snap=|prec_seen=1|prec_faults=0"),
+            "--prec alone must not pass --snapshot: {last_line}"
+        );
+
+        // (D) `slice::load_bases`: preserves fixed `args_sig[0..=9]` indices AND extracts `base_prec` from `"prec:<dirs>"`.
+        let (_, _, _, (loaded_date, loaded_detc, loaded_prec)) =
+            slice::load_bases(&out_co, PARSE_CTX_VER_BASE, 1).expect("slice::load_bases on out_co");
+        assert_eq!(loaded_date, "20261219");
+        assert_eq!(loaded_detc, detc_dir.to_string_lossy());
+        assert_eq!(loaded_prec, prec_dir.to_string_lossy());
+
+        let sharded_base = dir.join("sharded_ordin");
+        fs::create_dir_all(sharded_base.join("p00")).unwrap();
+        fs::create_dir_all(sharded_base.join("p01")).unwrap();
+        fs::copy(out_co.join("state.json"), sharded_base.join("p00").join("state.json")).unwrap();
+        fs::copy(out_prec_only.join("state.json"), sharded_base.join("p01").join("state.json")).unwrap();
+        let mismatch_err = slice::load_bases(&sharded_base, PARSE_CTX_VER_BASE, 1)
+            .expect_err("mismatched prec across shards must fail closed in slice::load_bases");
+        assert!(mismatch_err.contains("대법원판례"), "unexpected error: {mismatch_err}");
+
+        // (E) Shard summary merge: `prec_seen`/`prec_unreadable`/`prec_skipped` take `.max()` (corpus-wide),
+        //     while `prec_faults` sums across disjoint target shards (INV-02).
+        let mut s_a: Map<String, Value> = serde_json::from_value(json!({
+            "laws": 10, "context_laws": 8,
+            "parse_failed": [], "parse_failed_count": 0,
+            "duplicate_skipped": [], "duplicate_skipped_count": 0,
+            "refs": 4, "refs_ok": 4, "future_articles_skipped": 0,
+            "expiry": {"targets": 0, "unmarked": 0, "skipped": {}},
+            "law_articles": {"201181": 1},
+            "roundtrip_checked": 1, "roundtrip_ok": 1,
+            "faults": {"M/ultraViresInForce": 2},
+            "check_faults": 2, "faults_total": 2, "treaty_faults": 0,
+            "prec_seen": 150, "prec_faults": 2, "prec_unreadable": 1, "prec_skipped": 3
+        }))
+        .unwrap();
+        let s_b: Map<String, Value> = serde_json::from_value(json!({
+            "laws": 10, "context_laws": 8,
+            "parse_failed": [], "parse_failed_count": 0,
+            "duplicate_skipped": [], "duplicate_skipped_count": 0,
+            "refs": 5, "refs_ok": 5, "future_articles_skipped": 0,
+            "expiry": {"targets": 0, "unmarked": 0, "skipped": {}},
+            "law_articles": {"201182": 1},
+            "roundtrip_checked": 1, "roundtrip_ok": 1,
+            "faults": {"M/ultraViresInForce": 3},
+            "check_faults": 3, "faults_total": 3, "treaty_faults": 0,
+            "prec_seen": 150, "prec_faults": 3, "prec_unreadable": 1, "prec_skipped": 3
+        }))
+        .unwrap();
+        validate_summary_shard(&s_a, "p00").unwrap();
+        validate_summary_shard(&s_b, "p01").unwrap();
+        merge_summary_object(&mut s_a, &s_b).unwrap();
+        assert_eq!(s_a["prec_seen"], 150, "prec_seen must take max across shards, not N*seen");
+        assert_eq!(s_a["prec_unreadable"], 1);
+        assert_eq!(s_a["prec_skipped"], 3);
+        assert_eq!(s_a["prec_faults"], 5, "prec_faults must sum across shards");
+
+        let mut bad_neg = s_b.clone();
+        bad_neg.insert("prec_faults".into(), json!(-1));
+        assert!(
+            validate_summary_shard(&bad_neg, "p_neg").is_err(),
+            "negative prec_faults in shard summary must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
