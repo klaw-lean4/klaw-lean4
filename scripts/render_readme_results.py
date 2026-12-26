@@ -179,14 +179,15 @@ def _iso_date(value):
 def _doc_count(metrics, label):
     """정확히 같은 라벨의 행이 정확히 하나일 때 그 건수(0 이상 정수)를 돌려준다.
 
-    유사 라벨(가짜 (law) 등)이나 중복 행은 첫 행을 조용히 고르거나 마지막 행이
-    앞 행을 덮게 두지 않고 오류(ValueError)로 닫는다.
+    render()가 셀에 기록하는 esc() 정규화 결과(내부 CR/LF→공백 치환 후 양끝 공백 제거)로
+    비교하여, 라벨 내부 개행('법령·행정규칙\\n(law)' 등)으로 중복 행 검사를 우회하는
+    경로를 차단하고 Rust parse_klaw_results 표 파서와 계약을 일치시킨다.
     """
     docs = metrics.get("documents") or []
     rows = [
         d
         for d in docs
-        if isinstance(d, dict) and str(d.get("label", "")).strip() == label
+        if isinstance(d, dict) and esc(d.get("label", "")).strip() == label
     ]
     if len(rows) != 1:
         raise ValueError(

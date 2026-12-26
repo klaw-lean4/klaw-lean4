@@ -2255,12 +2255,38 @@ fn parse_ratio_pair(s: &str) -> Option<(u64, u64)> {
     Some((parse_comma_u64(&cap[1])?, parse_comma_u64(&cap[2])?))
 }
 
+/// GFM 표 한 줄을 비이스케이프 파이프(직전 연속 `\` 개수가 짝수인 `|`) 기준으로 셀 분할한다.
+/// `render_readme_results.py`의 `esc()`가 셀 안 파이프를 `\|`(또는 `\\\|`)로 이스케이프할 때
+/// GFM 렌더 결과와 열 수를 일치시키고, 닫는 `|` 자체가 `\|`로 이스케이프된 줄은 표 행으로 보지 않는다.
 fn split_md_cells(line: &str) -> Option<Vec<&str>> {
     let t = line.trim();
     if !t.starts_with('|') || !t.ends_with('|') || t.len() < 3 {
         return None;
     }
-    let cells: Vec<&str> = t[1..t.len() - 1].split('|').map(str::trim).collect();
+    let trailing_bs = t[..t.len() - 1]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    if trailing_bs % 2 == 1 {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut cells = Vec::new();
+    let mut start = 0usize;
+    let mut bs_run = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        if b == b'\\' {
+            bs_run += 1;
+        } else if b == b'|' && bs_run % 2 == 0 {
+            cells.push(inner[start..idx].trim());
+            start = idx + 1;
+            bs_run = 0;
+        } else {
+            bs_run = 0;
+        }
+    }
+    cells.push(inner[start..].trim());
     if cells
         .iter()
         .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
@@ -5440,6 +5466,37 @@ mod tests {
         assert!(err.contains("2026-12-10") && err.contains("2026-12-14") && err.contains("오래됨"), "{err}");
         assert_eq!(fs::read_to_string(&ko).unwrap(), stale_text, "stale sync must not write");
 
+        // 양성 대조(validNB-1): running 오늘(KST) 스냅샷은 미래가 아니므로 corpus sync 허용
+        let today = default_today().unwrap();
+        let today_block = results_block("코퍼스 빌드 진행 중", &today, 29_546, 168_111);
+        fs::write(&ko, with_block(&today_block)).unwrap();
+        let planned_today = plan_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None)
+            .unwrap()
+            .expect("today(KST) running snapshot must allow corpus sync");
+        assert!(planned_today.contains(&today_block));
+
+        // 음성(validNB-1): running 미래 스냅샷(9999-12-31·today+30일) → corpus sync 도 쓰기 전 Err + 파일 그대로
+        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
+            + chrono::Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
+        for future_date in ["9999-12-31", today_plus_30.as_str()] {
+            let future_block = results_block("코퍼스 빌드 진행 중", future_date, 29_546, 168_111);
+            let future_text = with_block(&future_block);
+            fs::write(&ko, &future_text).unwrap();
+            let err =
+                update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+            assert!(
+                err.contains(future_date) && err.contains("미래") && err.contains("쓰지 않음"),
+                "{err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&ko).unwrap(),
+                future_text,
+                "future running snapshot sync must not write"
+            );
+        }
+
         // 음성: completed 인데 스냅샷 날짜 불일치 → 두 날짜 병기 Err + 파일 그대로
         let bad_date = results_block("코퍼스 빌드 완료", "2026-12-13", 15, 5);
         let bad_date_text = with_block(&bad_date);
@@ -5511,6 +5568,111 @@ mod tests {
         let err = plan_en_corpus(&en, &snap, &out, Some("2026-12-14"), None).unwrap_err();
         assert!(err.contains("README.en.md") && err.contains("2026-12-10") && err.contains("2026-12-14"), "{err}");
         assert_eq!(fs::read_to_string(&en).unwrap(), en_stale);
+        let en_future_block = results_block("코퍼스 빌드 진행 중", &today_plus_30, 29_546, 168_111);
+        let en_future = en_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            &format!("{en_future_block}\n\n<!-- AUTO_CORPUS_REPORT_START -->"),
+        );
+        fs::write(&en, &en_future).unwrap();
+        let err = plan_en_corpus(&en, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(
+            err.contains("README.en.md") && err.contains(&today_plus_30) && err.contains("미래"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&en).unwrap(), en_future);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_md_cells_and_klaw_results_respect_gfm_escaped_pipes() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        // INV-10 (validNB-3): 홀수 연속 역슬래시 뒤 `\|`·`\\\|`는 셀 내부 리터럴 파이프로 보존한다.
+        assert_eq!(
+            split_md_cells(r"| 법령·행정규칙 (law) | 29,546 | 0.9981 | 1차 확정치 \| 스냅샷 |"),
+            Some(vec![
+                "법령·행정규칙 (law)",
+                "29,546",
+                "0.9981",
+                r"1차 확정치 \| 스냅샷"
+            ])
+        );
+        assert_eq!(
+            split_md_cells(r"| 자치법규 (ordin) | 168,111 | 0.9996 | 비고 \\\| 값 |"),
+            Some(vec![
+                "자치법규 (ordin)",
+                "168,111",
+                "0.9996",
+                r"비고 \\\| 값"
+            ])
+        );
+        assert_eq!(split_md_cells(r"| a\|| b |"), Some(vec![r"a\|", "b"]));
+        // 음성 대조: 짝수 역슬래시 뒤 `\\|`는 이스케이프된 역슬래시 + 비이스케이프 셀 구분자이므로 5열로 분할된다.
+        assert_eq!(
+            split_md_cells(r"| 법령·행정규칙 (law) | 29,546 | 0.9981 | 1차 확정치 \\| 추가열 |"),
+            Some(vec![
+                "법령·행정규칙 (law)",
+                "29,546",
+                "0.9981",
+                r"1차 확정치 \\",
+                "추가열"
+            ])
+        );
+        // 닫는 `|` 자체가 `\|`로 이스케이프된 줄은 유효한 표 행이 아니며, `\\|`는 닫는 파이프로 인정한다.
+        assert_eq!(split_md_cells(r"| a | b \|"), None);
+        assert_eq!(split_md_cells(r"| a | b \\|"), Some(vec!["a", r"b \\"]));
+
+        // 통합 양성: render_readme_results.py esc() 출력(`\|`, `\\\|`)이 비고 열에 있어도 4열로 정상 검증된다.
+        let root = temp_dir("results-escaped-pipe");
+        let ko = root.join("README.md");
+        fs::write(&root.join("README.en.md"), results_fixture_en(None)).unwrap();
+        let base_ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        let escaped_note_ok = base_ok
+            .replace(
+                "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
+                r"| 법령·행정규칙 (law) | 20 | 0.9981 | 확정치 \| 스냅샷 대조 |",
+            )
+            .replace(
+                "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |",
+                r"| 자치법규 (ordin) | 10 | 0.9996 | 확정치 \\\| 원문 |",
+            );
+        assert_ne!(escaped_note_ok, base_ok);
+        fs::write(&ko, &escaped_note_ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "escaped pipe in note must pass: {errs:?}");
+        assert!(check_results_ready_for_corpus_sync(
+            "README.md",
+            &escaped_note_ok,
+            "2026-12-09",
+            20,
+            10
+        )
+        .is_ok());
+
+        // 통합 음성 1: 비고에 `\|`를 넣어 5열 오분할로 중복 행 검사를 우회하던 경로를 차단한다.
+        let smuggled_dup = escaped_note_ok.replace(
+            r"| 법령·행정규칙 (law) | 20 | 0.9981 | 확정치 \| 스냅샷 대조 |",
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 확정치 |\n| 법령·행정규칙 (law) | 999 | 0.9981 | 우회 \\| 시도 |",
+        );
+        fs::write(&ko, &smuggled_dup).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 통합 음성 2: 짝수 역슬래시 뒤 비이스케이프 파이프(`\\|`)는 5열이므로 fail-closed 거부된다.
+        let unescaped_pipe = base_ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
+            r"| 법령·행정규칙 (law) | 20 | 0.9981 | 확정치 \\| 다섯째열 |",
+        );
+        fs::write(&ko, &unescaped_pipe).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 건수를 읽지 못함")),
+            "{errs:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

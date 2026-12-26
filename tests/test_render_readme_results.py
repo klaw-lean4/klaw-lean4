@@ -960,6 +960,44 @@ def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_mark
         r, text = _run_render_with_kpi(Path(td), dup)
         check("guard-duplicate-ordin-row-rejected", r.returncode != 0 and "old" in text)
 
+    # (2c) validNB-2 음성: 라벨 내부 개행(LF/CRLF/CR) 및 외곽 개행 중복 행 → esc() 정규화 후 중복으로 거부
+    for tag, dup_doc in [
+        ("law-lf", {"label": "법령·행정규칙\n(law)", "count": 999, "coverage": 0.99, "note": ""}),
+        ("law-crlf-pad", {"label": "\r\n법령·행정규칙\r\n(law) ", "count": 999, "coverage": 0.99, "note": ""}),
+        ("ordin-cr", {"label": "자치법규\r(ordin)", "count": 777, "coverage": 0.98, "note": ""}),
+    ]:
+        with tempfile.TemporaryDirectory() as td:
+            dup_nl = {
+                **DONE_MATCH,
+                "documents": DONE_MATCH["documents"] + [dup_doc],
+            }
+            r, text = _run_render_with_kpi(Path(td), dup_nl)
+            check(
+                f"guard-duplicate-newline-normalized-{tag}-rejected",
+                r.returncode != 0
+                and "행이 2개임" in r.stderr
+                and "old" in text
+                and "999" not in text
+                and "777" not in text,
+            )
+
+    # (2d) validNB-2 양성 대조: 단일 행의 내부 개행이 esc() 후 정확 라벨 1개로 정규화되면 렌더 결과도 단일 정확 라벨과 일치
+    with tempfile.TemporaryDirectory() as td:
+        single_nl = {
+            **DONE_MATCH,
+            "documents": [
+                {"label": "\n법령·행정규칙\n(law)\r\n", "count": 20, "coverage": 0.99, "note": ""},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), single_nl)
+        check(
+            "guard-single-newline-normalized-law-label-consistent",
+            r.returncode == 0
+            and "old" not in text
+            and text.count("법령·행정규칙 (law)") >= 1,
+        )
+
     # (3) 음성: 유사 라벨(가짜 (law)) — 정확 라벨 행이 없어 거부, 양성 대조는 (1)
     with tempfile.TemporaryDirectory() as td:
         fake = {
