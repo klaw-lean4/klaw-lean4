@@ -11897,9 +11897,13 @@ fn run_full(argv: &[String]) -> i32 {
         Ok(false) => {}
         Err(msg) => fail_full!("{msg}"),
     }
-    // `full --prec` 에서 사용자가 명시한 `--nts-prec` 경로가 없거나 디렉터리가 아니면
-    // 스냅샷 `prec/body` 만으로 부분 코퍼스 검사가 조용히 돌지 않도록 조기 실패시킨다 (INV-05, #1181).
+    // 사용자가 명시한 `--nts-prec` 경로가 없거나 디렉터리가 아니면 `--prec` 유무와
+    // 무관하게 조기 실패시킨다. `--prec` 없이도 판례 문서 코퍼스에 합쳐지는 유효한
+    // 입력이라, 부재 경로를 조용히 건너뛰면 부분 코퍼스가 침묵으로 돈다 (INV-05, #1181).
     // 반면 `<snap>/prec/body` 자체는 `--detc` 와 동일하게 선택적 스냅샷 하위 디렉터리로 프로빙한다.
+    if let Err(msg) = validate_explicit_nts_prec(nts_prec.as_deref()) {
+        fail_full!("{msg}");
+    }
     let prec_dir_opt = if prec {
         match resolve_full_prec_dirs(&snap_p, nts_prec.as_deref()) {
             Ok(v) => v,
@@ -12431,9 +12435,10 @@ fn run_full(argv: &[String]) -> i32 {
             };
             if kind == "prec" && !is_list_fallback {
                 if let Some(np) = &nts_prec {
-                    if Path::new(np).is_dir() {
-                        doc_raw = format!("{doc_raw},{np}");
-                    }
+                    // 위에서 명시 경로를 이미 검증했다. 여기서 다시 `is_dir()` 로
+                    // 거르면 그 사이 사라진 경로가 침묵 탈락하므로 무조건 합치고,
+                    // 부재·비디렉터리는 하위 수집이 명시 오류로 드러내게 한다 (INV-05).
+                    doc_raw = format!("{doc_raw},{np}");
                 }
             }
             let doc_out = out_p.join(kind);
@@ -12870,6 +12875,19 @@ fn run_full(argv: &[String]) -> i32 {
     rc
 }
 
+/// 사용자가 명시적으로 지정한 `--nts-prec` 가 존재하는 디렉터리인지 검증한다 (#1181).
+/// `--prec` 유무와 무관하게 적용한다: 명시 경로는 판례 문서 코퍼스 입력이므로
+/// 부재·일반 파일·권한 오류를 침묵 탈락 없이 `Err` 로 거부한다 (INV-05).
+/// 미지정(`None`)은 암묵 프로빙 대상이 아니므로 그대로 통과한다.
+fn validate_explicit_nts_prec(nts_prec: Option<&str>) -> R<()> {
+    if let Some(np) = nts_prec {
+        if !check_optional_dir(Path::new(np))? {
+            return Err(format!("명시한 --nts-prec 디렉터리가 없습니다: {np}"));
+        }
+    }
+    Ok(())
+}
+
 /// `full --prec` 용 판례 디렉터리 목록을 확정한다 (#1181).
 /// `<snap>/prec/body` 는 선택적 스냅샷 하위 디렉터리로 프로빙하되,
 /// 사용자가 명시적으로 지정한 `--nts-prec` 가 존재하지 않으면 침묵 탈락 없이 `Err` 로 거부한다 (INV-05).
@@ -12879,12 +12897,9 @@ fn resolve_full_prec_dirs(snap_p: &Path, nts_prec: Option<&str>) -> R<Option<Str
     if check_optional_dir(&p)? {
         dirs.push(p.to_string_lossy().into_owned());
     }
+    validate_explicit_nts_prec(nts_prec)?;
     if let Some(np) = nts_prec {
-        if check_optional_dir(Path::new(np))? {
-            dirs.push(np.to_string());
-        } else {
-            return Err(format!("명시한 --nts-prec 디렉터리가 없습니다: {np}"));
-        }
+        dirs.push(np.to_string());
     }
     if dirs.is_empty() {
         Ok(None)
@@ -30497,6 +30512,86 @@ fn main() {
             serde_json::from_str(&fs::read_to_string(out_file.join("build_status.json")).unwrap())
                 .unwrap();
         assert_eq!(st_file["result"], "failed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_m2s3b_validnb_nts_prec_fail_closed_without_prec_flag() {
+        // INV-05 / INV-10 pair (#1181): an explicit `--nts-prec` is a prec document
+        // corpus input even without `--prec`, so a missing path or regular file must
+        // fail closed early instead of being silently dropped by the document load,
+        // while an absent option or a valid directory passes the gate.
+        let dir = mk_temp_dir("inv10_m2s3b_validnb_no_prec");
+        let snap = dir.join("20261219");
+        let snap_law = snap.join("law").join("body");
+        fs::create_dir_all(&snap_law).unwrap();
+        fs::write(snap_law.join("001181.xml"), "<법령/>").unwrap();
+        let snap_prec = snap.join("prec").join("body");
+        fs::create_dir_all(&snap_prec).unwrap();
+
+        // Positive: no `--nts-prec` at all, and a valid explicit directory, both pass.
+        assert!(validate_explicit_nts_prec(None).is_ok());
+        let nts_valid = dir.join("nts_prec_valid");
+        fs::create_dir_all(&nts_valid).unwrap();
+        assert!(validate_explicit_nts_prec(Some(&nts_valid.to_string_lossy())).is_ok());
+
+        // Negative A: missing explicit path without `--prec` fails before any step runs.
+        let missing_nts = dir.join("nts_prec_missing");
+        let err_missing = validate_explicit_nts_prec(Some(&missing_nts.to_string_lossy()))
+            .expect_err("missing explicit --nts-prec must fail closed");
+        assert!(err_missing.contains("--nts-prec"), "unexpected err: {err_missing}");
+        let out_missing = dir.join("out_full_missing_nts_no_prec");
+        let rc_missing = run_full(&[
+            "--snap".into(),
+            snap.to_string_lossy().into(),
+            "--out".into(),
+            out_missing.to_string_lossy().into(),
+            "--date".into(),
+            "20261219".into(),
+            "--nts-prec".into(),
+            missing_nts.to_string_lossy().into(),
+            "--no-sem".into(),
+            "--no-lean".into(),
+        ]);
+        assert_eq!(rc_missing, 1, "run_full --nts-prec <missing> without --prec must exit 1");
+        let st_missing: Value =
+            serde_json::from_str(&fs::read_to_string(out_missing.join("build_status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st_missing["result"], "failed");
+        assert_eq!(
+            st_missing["steps"],
+            json!([]),
+            "missing --nts-prec without --prec must fail early, before any step runs"
+        );
+
+        // Negative B: explicit path pointing to a regular file without `--prec`.
+        let file_nts = dir.join("nts_prec_not_a_dir.xml");
+        fs::write(&file_nts, b"<x/>").unwrap();
+        assert!(validate_explicit_nts_prec(Some(&file_nts.to_string_lossy())).is_err());
+        let out_file = dir.join("out_full_file_nts_no_prec");
+        let rc_file = run_full(&[
+            "--snap".into(),
+            snap.to_string_lossy().into(),
+            "--out".into(),
+            out_file.to_string_lossy().into(),
+            "--date".into(),
+            "20261219".into(),
+            "--nts-prec".into(),
+            file_nts.to_string_lossy().into(),
+            "--no-sem".into(),
+            "--no-lean".into(),
+        ]);
+        assert_eq!(rc_file, 1, "run_full --nts-prec <regular_file> without --prec must exit 1");
+        let st_file: Value =
+            serde_json::from_str(&fs::read_to_string(out_file.join("build_status.json")).unwrap())
+                .unwrap();
+        assert_eq!(st_file["result"], "failed");
+        assert_eq!(
+            st_file["steps"],
+            json!([]),
+            "regular-file --nts-prec without --prec must fail early, before any step runs"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
