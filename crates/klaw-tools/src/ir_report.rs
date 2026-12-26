@@ -287,6 +287,8 @@ const FAULT_RANK_UNGRADED: u8 = 5;
 /// 형식이 어긋나면 등급 없음(`""`)으로 두고 키 전체를 kind 로 본다 (#1184 validNB-2).
 /// 예전 `splitn(2, '/')` 는 슬래시 없는 키에서 키 전체를 등급과 kind 양쪽에 넣어
 /// `등급 kind` 라벨을 중복시키고 rank 4 로 떨어뜨렸다.
+/// 첫 슬래시에서만 나누므로(`split_once`) kind 에 슬래시가 남을 수 있다 — `A/sub/kind` 는
+/// ("A", "sub/kind") 로 분리된다.
 fn split_fault_key(k: &str) -> (&str, &str) {
     match k.split_once('/') {
         Some((gr, nm)) if matches!(gr, "A" | "B" | "C" | "M") && !nm.is_empty() => (gr, nm),
@@ -3630,6 +3632,129 @@ mod tests {
     }
 
     #[test]
+    fn issue_1184_corpus_detection_bc_grade_invalid_fault_counts() {
+        // #1184 validNB-1: 기존 NB1 테스트의 무효 집계값 fixture 는 `M/*`, A 등급 테스트는
+        // `A/*` 키뿐이라 `B/*`·`C/*` 키의 무효값 처리 변이(무효 항목을 fault_b/fault_c 누적에서
+        // 빼는 등)가 SURVIVED 했다. B·C 등급도 M·A 와 같은 사유 라벨로 1건씩 세어 b·c 합계와
+        // breakdown 합, total_signals() 가 서로 맞는지 음성/양성 쌍으로 고정한다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": "2",       // 비정수: 문자열
+                "B/deletedArticle": 1.5,        // 비정수: 실수
+                "B/danglingPara": -3,           // 비양수: 음수
+                "C/danglingPara": null,         // 비정수: null
+                "C/unconstitutionalInForce": 0, // 0 은 결함 없음(정상 제외)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        // 0 은 제외하고 무효 4건만 각 1건씩 명시적으로 남는다(rank 1 B 3건 → 라벨 오름차순, rank 2 C 1건).
+        let expected: Vec<(u8, String, i64)> = vec![
+            (1, "B 삭제된 조 인용 (비정수 집계값 1.5)".into(), 1),
+            (1, "B 없는 조 인용 (비정수 집계값 \"2\")".into(), 1),
+            (1, "B 없는 항 인용 (비양수 집계값 -3)".into(), 1),
+            (2, "C 없는 항 인용 (비정수 집계값 null)".into(), 1),
+        ];
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // 무효 B/C 값을 버리거나 fault_b/fault_c 누적에서 빼면 여기서 깨진다.
+        assert_eq!(d.b, Some(3), "무효 B 3건도 1건씩 b 에 포함");
+        assert_eq!(d.c, Some(1), "무효 C 1건도 1건씩 c 에 포함");
+        assert_eq!(
+            d.b.unwrap_or(0) + d.c.unwrap_or(0),
+            d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>(),
+            "b·c 합계와 breakdown 합 정합"
+        );
+        assert_eq!(d.a, Some(0), "A/* 키가 없다");
+        assert_eq!(d.m, Some(0), "M/* 키가 없다");
+        assert_eq!(d.unranked_faults, 0);
+        assert_eq!(d.total_signals(), 4, "검출 0건으로 묻히지 않는다");
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비정수 집계값")),
+            "비정수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비양수 집계값")),
+            "비양수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            !d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("unconstitutionalInForce")),
+            "0 은 결함 없음으로 제외: {:?}",
+            d.breakdown
+        );
+
+        // 양성 대조 ①: 정상 정수 B·C 값은 건수를 그대로 쓴다.
+        let mut ok = serde_json::Map::new();
+        ok.insert(
+            "prec".into(),
+            json!({"B/danglingArticle": 2, "C/danglingPara": 3}),
+        );
+        let d_ok = corpus_detection("prec", None, Some(&ok));
+        assert_eq!(
+            d_ok.breakdown,
+            vec![
+                (1, "B 없는 조 인용".to_string(), 2),
+                (2, "C 없는 항 인용".to_string(), 3),
+            ]
+        );
+        assert_eq!(d_ok.b, Some(2));
+        assert_eq!(d_ok.c, Some(3));
+        assert_eq!(d_ok.a, Some(0));
+        assert_eq!(d_ok.m, Some(0));
+        assert_eq!(d_ok.total_signals(), 5);
+
+        // 양성 대조 ②: 정상 B·C 값과 무효 B·C 값이 섞여도 b·c = 정상 건수 + 무효 항목 수 로 정합한다.
+        let mut mixed = serde_json::Map::new();
+        mixed.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": 2,
+                "B/danglingPara": -1,
+                "C/danglingPara": 3,
+                "C/unconstitutionalInForce": "4",
+            }),
+        );
+        let d_mixed = corpus_detection("prec", None, Some(&mixed));
+        assert_eq!(
+            d_mixed.breakdown,
+            vec![
+                (1, "B 없는 조 인용".to_string(), 2),
+                (1, "B 없는 항 인용 (비양수 집계값 -1)".to_string(), 1),
+                (2, "C 없는 항 인용".to_string(), 3),
+                (
+                    2,
+                    "C 위헌 결정 조문이 남음 (비정수 집계값 \"4\")".to_string(),
+                    1
+                ),
+            ]
+        );
+        assert_eq!(d_mixed.b, Some(3), "정상 B 2건 + 무효 B 1건");
+        assert_eq!(d_mixed.c, Some(4), "정상 C 3건 + 무효 C 1건");
+        assert_eq!(d_mixed.total_signals(), 7);
+
+        // 양성 대조 ③: metrics 의 grade_b/grade_c 가 숫자면 무효 faults 보다 metrics 값이 우선한다.
+        let mut metrics_num = serde_json::Map::new();
+        metrics_num.insert(
+            "prec".into(),
+            json!({"grade_a": 0, "grade_b": 9, "grade_c": 11, "grade_m": 0}),
+        );
+        let d_num = corpus_detection("prec", Some(&metrics_num), Some(&bf));
+        assert_eq!(d_num.b, Some(9), "metrics grade_b 우선");
+        assert_eq!(d_num.c, Some(11), "metrics grade_c 우선");
+        assert_eq!(d_num.total_signals(), 20, "metrics 값(9+11)이 신호 합이다");
+    }
+
+    #[test]
     fn issue_1184_corpus_detection_slashless_fault_key_is_not_misread_as_grade() {
         // #1184 validNB-2: `splitn(2, '/')` 은 슬래시 없는 키의 전체 문자열을 등급과 kind
         // 양쪽에 넣어 `등급 kind` 라벨을 중복시키고 rank 4 로 떨어뜨렸다. `split_once('/')`
@@ -3702,6 +3827,66 @@ mod tests {
         assert_eq!(d_only.m, Some(0));
         assert_eq!(d_only.a, Some(0));
         assert_eq!(d_only.total_signals(), 2);
+    }
+
+    #[test]
+    fn issue_1184_split_fault_key_splits_only_on_first_slash() {
+        // #1184 validNB-2: `split_fault_key` 는 `split_once('/')` 규약이라 첫 슬래시에서만
+        // 나눈다. `A/sub/kind` 는 ("A", "sub/kind") 로 분리되어 등급 A 합계에 들어가고,
+        // `rsplit_once('/')` 로 바꾸면 첫 조각이 "A/sub" 가 되어 등급을 못 알아보고
+        // 등급 표기 없음·rank 5 로 떨어진다(변이 사살용 고정).
+        assert_eq!(split_fault_key("A/sub/kind"), ("A", "sub/kind"));
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "A/sub/kind": 2,        // 다중 슬래시: 첫 슬래시에서만 분리
+                "B/danglingArticle": 1, // 정상 키(양성 대조)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        // rank 0(건수 2), rank 1(건수 1) 순.
+        assert_eq!(
+            d.breakdown,
+            vec![
+                (0, "A sub/kind".to_string(), 2),
+                (1, "B 없는 조 인용".to_string(), 1),
+            ]
+        );
+        assert_eq!(d.a, Some(2), "A/sub/kind 는 등급 A 합계에 포함");
+        assert_eq!(d.b, Some(1));
+        assert_eq!(d.unranked_faults, 0, "등급 없음으로 빠지지 않는다");
+        assert_eq!(d.total_signals(), 3);
+        assert!(d.detection_measured());
+        // rank 5(등급 없음)·rank 4 폴백도 아니다.
+        assert!(
+            d.breakdown
+                .iter()
+                .all(|(r, _, _)| *r != FAULT_RANK_UNGRADED && *r != 4),
+            "{:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .all(|(_, l, _)| !l.contains("등급 표기 없음")),
+            "{:?}",
+            d.breakdown
+        );
+
+        // 음성 대조: 등급이 아닌 첫 조각(미지 등급)은 첫 슬래시 기준으로도 등급 없음이다.
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("prec".into(), json!({"Q/sub/kind": 1}));
+        let d_unknown = corpus_detection("prec", None, Some(&unknown));
+        assert_eq!(d_unknown.unranked_faults, 1);
+        assert_eq!(
+            d_unknown.breakdown,
+            vec![(
+                FAULT_RANK_UNGRADED,
+                "Q/sub/kind (등급 표기 없음)".to_string(),
+                1
+            )]
+        );
     }
 
     #[test]
