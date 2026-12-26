@@ -530,6 +530,15 @@ fn fmt_breakdown(items: &[(u8, String, i64)], limit: usize) -> String {
     parts.join(", ")
 }
 
+fn fault_key_rank(k: &str) -> u8 {
+    let (gr, _) = split_fault_key(k);
+    if gr.is_empty() {
+        FAULT_RANK_UNGRADED
+    } else {
+        fault_grade_rank(gr)
+    }
+}
+
 /// "구조 검사별 신호 수" 표를 렌더링한다 (#1184 validNB-1).
 ///
 /// `corpus_detection` 의 breakdown 과 같은 입력(`faults`)을 같은 규칙으로 읽어야 한다.
@@ -548,7 +557,9 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
     for c in &cs {
         if let Some(fm) = faults[*c].as_object() {
             for (k, v) in fm {
-                let (n, invalid) = fault_count(v).unwrap_or((0, None));
+                let Some((n, invalid)) = fault_count(v) else {
+                    continue;
+                };
                 *kind_totals.entry(k.clone()).or_insert(0) += n;
                 if let Some(why) = invalid {
                     let notes = kind_notes.entry(k.clone()).or_default();
@@ -559,18 +570,10 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
             }
         }
     }
-    let rank_of = |k: &String| {
-        let (gr, _) = split_fault_key(k);
-        if gr.is_empty() {
-            FAULT_RANK_UNGRADED
-        } else {
-            fault_grade_rank(gr)
-        }
-    };
     let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
     kinds.sort_by(|a, b| {
-        rank_of(&a.0)
-            .cmp(&rank_of(&b.0))
+        fault_key_rank(&a.0)
+            .cmp(&fault_key_rank(&b.0))
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.0.cmp(&b.0))
     });
@@ -3931,14 +3934,19 @@ mod tests {
 
     #[test]
     fn issue_1184_structure_table_matches_breakdown_for_invalid_faults() {
-        // #1184 validNB-1 (적대 검증 2/2): "구조 검사별 신호 수" 표가 breakdown 과
-        // 같은 faults 입력을 옛 splitn/unwrap_or(0) 로 읽어 서로 모순됐다.
-        // 슬래시 없는 키·비정수·음수에서 표 행이 breakdown 라벨·건수와 일치해야 한다.
+        // #1184 validNB-1 (적대 검증 2/2) + 재검증 validNB-1/2:
+        // "구조 검사별 신호 수" 표는 breakdown 과 같은 faults 입력을 같은 규칙으로 읽어야 한다.
+        // 1) 슬래시 없는 키·비정수·음수에서 표 행이 breakdown 라벨·건수와 일치하고,
+        // 2) 집계값 0 인 키(`fault_count == None`)는 breakdown 과 같이 표 행에서 제외되며(M10),
+        // 3) 행 정렬 순서가 `A(0) -> B(1) -> C(2) -> M(3) -> 등급 표기 없음(5)` rank 순서를 따른다(M4/M9b).
         let prec_faults = json!({
             "M/ultraViresInForce": 1,
-            "ultraViresAmendedAfter": 2,        // 슬래시 없음
-            "M/expcConflictInForce": "3",       // 비정수
-            "M/expcConflictAmendedAfter": -4,   // 음수
+            "ultraViresAmendedAfter": 2,        // 슬래시 없음 (rank 5)
+            "Q/expcConflictDateUnknown": 5,     // 미지 등급 (rank 5: M 보다 뒤, 사전순 Q 가 M 보다 뒤여도 A/C 와 섞이지 않음)
+            "A/": 4,                            // 빈 kind (rank 5: 사전순 'A' 가 'M' 보다 앞이지만 rank 5 라 맨 뒤)
+            "M/expcConflictInForce": "3",       // 비정수 (rank 3)
+            "M/expcConflictAmendedAfter": -4,   // 음수 (rank 3)
+            "M/unconstitutionalInForce": 0,     // 0 은 결함 없음(breakdown 과 동일하게 표 행 제외)
         });
         let mut bf = serde_json::Map::new();
         bf.insert("prec".into(), prec_faults.clone());
@@ -3958,24 +3966,31 @@ mod tests {
             "위임입법 무효 판시 뒤 개정됨 (등급 표기 없음)".to_string(),
             2
         )));
-        // <=6 코퍼스 분기: 등급 열 중복·0 침묵·음수 원문 표시가 없어야 한다.
+        assert!(
+            !d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("위헌 결정 조문이 남음")),
+            "0건 키는 breakdown 에서 제외됨: {:?}",
+            d.breakdown
+        );
+        // <=6 코퍼스 분기: 0건 키 제외 + 정확한 행 순서(rank 3 M 3행 -> rank 5 등급 없음 3행).
         let table_small = render_structure_fault_table(&bf);
-        assert!(
-            table_small.contains("| M | 위임입법 무효 판시 조문이 남음 | 1 |"),
-            "{table_small}"
+        let small_rows: Vec<&str> = table_small.lines().skip(2).collect();
+        assert_eq!(
+            small_rows,
+            vec![
+                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 1 |",
+                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 1 |",
+                "| M | 위임입법 무효 판시 조문이 남음 | 1 |",
+                "|  | Q/expcConflictDateUnknown (등급 표기 없음) | 5 |",
+                "|  | A/ (등급 표기 없음) | 4 |",
+                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 2 |",
+            ],
+            "<=6 분기 정확한 행 순서·0건 제외 단언: {table_small}"
         );
         assert!(
-            table_small.contains("|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 2 |"),
-            "{table_small}"
-        );
-        assert!(
-            table_small
-                .contains("| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 1 |"),
-            "{table_small}"
-        );
-        assert!(
-            table_small.contains("| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 1 |"),
-            "{table_small}"
+            !table_small.contains("위헌 결정 조문이 남음"),
+            "0건 키가 구조 검사 표에 0행으로 노출되면 안 된다: {table_small}"
         );
         assert!(
             !table_small.contains("ultraViresAmendedAfter"),
@@ -3983,9 +3998,8 @@ mod tests {
         );
         assert!(!table_small.contains("| -4 |"), "{table_small}");
         // 표 건수 합 == breakdown 합 (INV-02 정합).
-        let table_sum: i64 = table_small
-            .lines()
-            .skip(2)
+        let table_sum: i64 = small_rows
+            .iter()
             .filter_map(|l| l.rsplit('|').nth(1))
             .filter_map(|c| c.trim().parse::<i64>().ok())
             .sum();
@@ -3994,35 +4008,73 @@ mod tests {
             d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>(),
             "{table_small}"
         );
-        // >6 코퍼스 분기: 같은 입력이 대분류 열·합계에서도 같은 규칙을 써야 한다.
+        // 미지 등급 rank 4 키와의 순서 구분(M4 사살): 비표준 rank 4 와 등급 없음(rank 5)이 섞이지 않고,
+        // A(0) -> B(1) -> C(2) -> M(3) -> 등급 없음(5) 순서가 >6 코퍼스 분기에서도 그대로 유지된다.
         let mut bf_many = bf.clone();
-        for c in ["law", "ordin", "admrul", "detc", "expc", "decc"] {
-            bf_many.insert(c.into(), json!({"A/danglingArticle": 1}));
+        for c in ["law", "ordin", "admrul"] {
+            bf_many.insert(c.into(), json!({"A/danglingArticle": 1, "C/citeOrder": 0}));
+        }
+        for c in ["detc", "expc", "decc"] {
+            bf_many.insert(c.into(), json!({"B/deletedArticle": 1}));
         }
         let table_big = render_structure_fault_table(&bf_many);
-        assert!(
-            table_big.contains(
-                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 0 | 2 | 0 | 0 | 2 |"
-            ),
-            "{table_big}"
+        let big_rows: Vec<&str> = table_big.lines().skip(2).collect();
+        assert_eq!(
+            big_rows,
+            vec![
+                "| A | 없는 조 인용 | 3 | 0 | 0 | 0 | 3 |",
+                "| B | 삭제된 조 인용 | 0 | 3 | 0 | 0 | 3 |",
+                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 0 | 1 | 0 | 0 | 1 |",
+                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 0 | 1 | 0 | 0 | 1 |",
+                "| M | 위임입법 무효 판시 조문이 남음 | 0 | 1 | 0 | 0 | 1 |",
+                "|  | Q/expcConflictDateUnknown (등급 표기 없음) | 0 | 5 | 0 | 0 | 5 |",
+                "|  | A/ (등급 표기 없음) | 0 | 4 | 0 | 0 | 4 |",
+                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 0 | 2 | 0 | 0 | 2 |",
+            ],
+            ">6 분기 정확한 행 순서·0건 제외 단언: {table_big}"
         );
         assert!(
-            table_big.contains(
-                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 0 | 1 | 0 | 0 | 1 |"
-            ),
-            "{table_big}"
-        );
-        assert!(
-            table_big.contains(
-                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 0 | 1 | 0 | 0 | 1 |"
-            ),
-            "{table_big}"
-        );
-        assert!(
-            table_big.contains("| A | 없는 조 인용 | 3 | 3 | 0 | 0 | 6 |"),
-            "정상 항목 양성 대조: {table_big}"
+            !table_big.contains("인용 순서 역전") && !table_big.contains("위헌 결정 조문이 남음"),
+            "0건 키는 >6 분기에서도 제외되어야 한다: {table_big}"
         );
         assert!(!table_big.contains("ultraViresAmendedAfter"), "{table_big}");
+
+        assert_eq!(fault_key_rank("A/danglingArticle"), 0);
+        assert_eq!(fault_key_rank("B/deletedArticle"), 1);
+        assert_eq!(fault_key_rank("C/citeOrder"), 2);
+        assert_eq!(fault_key_rank("M/ultraViresInForce"), 3);
+        assert_eq!(
+            fault_key_rank("ultraViresAmendedAfter"),
+            FAULT_RANK_UNGRADED,
+            "슬래시 없는 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_eq!(
+            fault_key_rank("Q/expcConflictDateUnknown"),
+            FAULT_RANK_UNGRADED,
+            "미지 등급 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_eq!(
+            fault_key_rank("A/"),
+            FAULT_RANK_UNGRADED,
+            "빈 kind 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_ne!(
+            fault_key_rank("ultraViresAmendedAfter"),
+            fault_grade_rank("Z"),
+            "rank 4(기한 모순/미지 등급)와 섞이지 않는다"
+        );
+
+        // 전부 0건인 코퍼스만 있으면 breakdown 과 같이 데이터 행이 0개다(양성/음성 대조).
+        let mut bf_zero_only = serde_json::Map::new();
+        bf_zero_only.insert("prec".into(), json!({"M/ultraViresInForce": 0}));
+        let d_zero_only = corpus_detection("prec", None, Some(&bf_zero_only));
+        assert!(d_zero_only.breakdown.is_empty());
+        let table_zero_only = render_structure_fault_table(&bf_zero_only);
+        assert_eq!(
+            table_zero_only.lines().skip(2).count(),
+            0,
+            "전부 0건이면 구조 검사 표 데이터 행도 없어야 한다: {table_zero_only}"
+        );
     }
 
     #[test]
