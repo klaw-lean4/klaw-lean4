@@ -530,6 +530,128 @@ fn fmt_breakdown(items: &[(u8, String, i64)], limit: usize) -> String {
     parts.join(", ")
 }
 
+/// "구조 검사별 신호 수" 표를 렌더링한다 (#1184 validNB-1).
+///
+/// `corpus_detection` 의 breakdown 과 같은 입력(`faults`)을 같은 규칙으로 읽어야 한다.
+/// 예전 표는 `splitn(2, '/')` + `unwrap_or(0)` 를 따로 써서 슬래시 없는 키는 등급 열에
+/// kind 원문이 중복되고, 비정수 집계값은 0 으로 침묵하고, 음수는 원문 그대로 표시되며
+/// 합계에서 차감됐다. 이제 `split_fault_key` + `fault_count` 를 재사용해 등급 표기 없음·
+/// 무효 사유 라벨과 건수(무효 항목 1건)를 breakdown 과 일치시킨다.
+/// 코퍼스 수에 따라 열 구성만 달라지고(<=6: 코퍼스별 열, >6: 대분류 4열 + 합계)
+/// 행 라벨·건수 규칙은 두 분기가 공유한다.
+fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> String {
+    let mut cs: Vec<&String> = faults.keys().collect();
+    cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+    // kind별 합계와 무효 사유(중복 제거, 코퍼스 순서 유지).
+    let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
+    let mut kind_notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &cs {
+        if let Some(fm) = faults[*c].as_object() {
+            for (k, v) in fm {
+                let (n, invalid) = fault_count(v).unwrap_or((0, None));
+                *kind_totals.entry(k.clone()).or_insert(0) += n;
+                if let Some(why) = invalid {
+                    let notes = kind_notes.entry(k.clone()).or_default();
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
+            }
+        }
+    }
+    let rank_of = |k: &String| {
+        let (gr, _) = split_fault_key(k);
+        if gr.is_empty() {
+            FAULT_RANK_UNGRADED
+        } else {
+            fault_grade_rank(gr)
+        }
+    };
+    let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
+    kinds.sort_by(|a, b| {
+        rank_of(&a.0)
+            .cmp(&rank_of(&b.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    // (등급 열, 검사 열): breakdown 라벨과 같은 사유 표기를 쓴다.
+    let label_of = |k: &String| -> (String, String) {
+        let (gr, nm) = split_fault_key(k);
+        let mut notes: Vec<String> = Vec::new();
+        if gr.is_empty() {
+            notes.push("등급 표기 없음".to_string());
+        }
+        if let Some(invalid) = kind_notes.get(k) {
+            notes.extend(invalid.iter().cloned());
+        }
+        let base = kind_name(nm).to_string();
+        let label = if notes.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", notes.join(", "))
+        };
+        (gr.to_string(), esc(&label))
+    };
+    let cell_of = |c: &String, k: &String| -> i64 {
+        faults[c]
+            .as_object()
+            .and_then(|m| m.get(k))
+            .and_then(|v| fault_count(v))
+            .map(|(n, _)| n)
+            .unwrap_or(0)
+    };
+    if cs.len() <= 6 {
+        let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
+        for c in &cs {
+            head.push(corpus_name(c).into());
+        }
+        let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
+        let mut frows = Vec::new();
+        for (k, _) in &kinds {
+            let (gr, label) = label_of(k);
+            let mut row = vec![gr, label];
+            for c in &cs {
+                row.push(fmt_comma(cell_of(c, k)));
+            }
+            frows.push(row);
+        }
+        let right: Vec<usize> = (2..2 + cs.len()).collect();
+        table(&head_refs, &frows, &right)
+    } else {
+        // 코퍼스가 많을 때는 문서 대분류 4열 + 합계로 묶어 가로 폭발을 막는다.
+        let mut frows = Vec::new();
+        for (k, tot) in &kinds {
+            let (gr, label) = label_of(k);
+            let mut buckets = [0i64; 4];
+            for c in &cs {
+                buckets[macro_bucket(c)] += cell_of(c, k);
+            }
+            frows.push(vec![
+                gr,
+                label,
+                fmt_comma(buckets[0]),
+                fmt_comma(buckets[1]),
+                fmt_comma(buckets[2]),
+                fmt_comma(buckets[3]),
+                fmt_comma(*tot),
+            ]);
+        }
+        table(
+            &[
+                "등급",
+                "검사",
+                "법령·자치법규",
+                "결정·판례·해석·심판",
+                "기관·별표·조약",
+                "시행일·관계·용어",
+                "합계",
+            ],
+            &frows,
+            &[2, 3, 4, 5, 6],
+        )
+    }
+}
+
 fn render_doc_group_summary(
     all_corpora: &[String],
     metrics_corps: Option<&serde_json::Map<String, Value>>,
@@ -2179,91 +2301,9 @@ pub fn render(
             }
 
             if let Some(faults) = build_faults {
-                let mut cs: Vec<&String> = faults.keys().collect();
-                cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
-                let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
-                for c in &cs {
-                    if let Some(fm) = faults[*c].as_object() {
-                        for (k, v) in fm {
-                            *kind_totals.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
-                kinds.sort_by(|a, b| {
-                    let ga = a.0.chars().next().unwrap_or('Z');
-                    let gb = b.0.chars().next().unwrap_or('Z');
-                    ga.cmp(&gb)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
                 out_parts.push("### 구조 검사별 신호 수".into());
-                if cs.len() <= 6 {
-                    let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
-                    for c in &cs {
-                        head.push(corpus_name(c).into());
-                    }
-                    let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
-                    let mut frows = Vec::new();
-                    for (k, _) in &kinds {
-                        let mut sp = k.splitn(2, '/');
-                        let gr = sp.next().unwrap_or("");
-                        let nm = sp.next().unwrap_or(k);
-                        let mut row = vec![gr.to_string(), kind_name(nm).to_string()];
-                        for c in &cs {
-                            let n = faults[*c]
-                                .as_object()
-                                .and_then(|m| m.get(k))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            row.push(fmt_comma(n));
-                        }
-                        frows.push(row);
-                    }
-                    let right: Vec<usize> = (2..2 + cs.len()).collect();
-                    out_parts.push(table(&head_refs, &frows, &right));
-                } else {
-                    // 코퍼스가 많을 때는 문서 대분류 4열 + 합계로 묶어 가로 폭발을 막는다.
-                    let mut frows = Vec::new();
-                    for (k, tot) in &kinds {
-                        let mut sp = k.splitn(2, '/');
-                        let gr = sp.next().unwrap_or("");
-                        let nm = sp.next().unwrap_or(k);
-                        let mut buckets = [0i64; 4];
-                        for c in &cs {
-                            let n = faults[*c]
-                                .as_object()
-                                .and_then(|m| m.get(k))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            buckets[macro_bucket(c)] += n;
-                        }
-                        frows.push(vec![
-                            gr.to_string(),
-                            kind_name(nm).to_string(),
-                            fmt_comma(buckets[0]),
-                            fmt_comma(buckets[1]),
-                            fmt_comma(buckets[2]),
-                            fmt_comma(buckets[3]),
-                            fmt_comma(*tot),
-                        ]);
-                    }
-                    out_parts.push(table(
-                        &[
-                            "등급",
-                            "검사",
-                            "법령·자치법규",
-                            "결정·판례·해석·심판",
-                            "기관·별표·조약",
-                            "시행일·관계·용어",
-                            "합계",
-                        ],
-                        &frows,
-                        &[2, 3, 4, 5, 6],
-                    ));
-                }
+                out_parts.push(render_structure_fault_table(faults));
             }
-
             if let Some(levels) = build.get("levels").and_then(Value::as_object) {
                 let mut body = Vec::new();
                 let mut cs: Vec<&String> = levels.keys().collect();
@@ -3887,6 +3927,102 @@ mod tests {
                 1
             )]
         );
+    }
+
+    #[test]
+    fn issue_1184_structure_table_matches_breakdown_for_invalid_faults() {
+        // #1184 validNB-1 (적대 검증 2/2): "구조 검사별 신호 수" 표가 breakdown 과
+        // 같은 faults 입력을 옛 splitn/unwrap_or(0) 로 읽어 서로 모순됐다.
+        // 슬래시 없는 키·비정수·음수에서 표 행이 breakdown 라벨·건수와 일치해야 한다.
+        let prec_faults = json!({
+            "M/ultraViresInForce": 1,
+            "ultraViresAmendedAfter": 2,        // 슬래시 없음
+            "M/expcConflictInForce": "3",       // 비정수
+            "M/expcConflictAmendedAfter": -4,   // 음수
+        });
+        let mut bf = serde_json::Map::new();
+        bf.insert("prec".into(), prec_faults.clone());
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.breakdown.contains(&(
+            3,
+            "M 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\")".to_string(),
+            1
+        )));
+        assert!(d.breakdown.contains(&(
+            3,
+            "M 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4)".to_string(),
+            1
+        )));
+        assert!(d.breakdown.contains(&(
+            FAULT_RANK_UNGRADED,
+            "위임입법 무효 판시 뒤 개정됨 (등급 표기 없음)".to_string(),
+            2
+        )));
+        // <=6 코퍼스 분기: 등급 열 중복·0 침묵·음수 원문 표시가 없어야 한다.
+        let table_small = render_structure_fault_table(&bf);
+        assert!(
+            table_small.contains("| M | 위임입법 무효 판시 조문이 남음 | 1 |"),
+            "{table_small}"
+        );
+        assert!(
+            table_small.contains("|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 2 |"),
+            "{table_small}"
+        );
+        assert!(
+            table_small
+                .contains("| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 1 |"),
+            "{table_small}"
+        );
+        assert!(
+            table_small.contains("| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 1 |"),
+            "{table_small}"
+        );
+        assert!(
+            !table_small.contains("ultraViresAmendedAfter"),
+            "kind 원문이 등급 열에 중복됨: {table_small}"
+        );
+        assert!(!table_small.contains("| -4 |"), "{table_small}");
+        // 표 건수 합 == breakdown 합 (INV-02 정합).
+        let table_sum: i64 = table_small
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.rsplit('|').nth(1))
+            .filter_map(|c| c.trim().parse::<i64>().ok())
+            .sum();
+        assert_eq!(
+            table_sum,
+            d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>(),
+            "{table_small}"
+        );
+        // >6 코퍼스 분기: 같은 입력이 대분류 열·합계에서도 같은 규칙을 써야 한다.
+        let mut bf_many = bf.clone();
+        for c in ["law", "ordin", "admrul", "detc", "expc", "decc"] {
+            bf_many.insert(c.into(), json!({"A/danglingArticle": 1}));
+        }
+        let table_big = render_structure_fault_table(&bf_many);
+        assert!(
+            table_big.contains(
+                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 0 | 2 | 0 | 0 | 2 |"
+            ),
+            "{table_big}"
+        );
+        assert!(
+            table_big.contains(
+                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 0 | 1 | 0 | 0 | 1 |"
+            ),
+            "{table_big}"
+        );
+        assert!(
+            table_big.contains(
+                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 0 | 1 | 0 | 0 | 1 |"
+            ),
+            "{table_big}"
+        );
+        assert!(
+            table_big.contains("| A | 없는 조 인용 | 3 | 3 | 0 | 0 | 6 |"),
+            "정상 항목 양성 대조: {table_big}"
+        );
+        assert!(!table_big.contains("ultraViresAmendedAfter"), "{table_big}");
     }
 
     #[test]
