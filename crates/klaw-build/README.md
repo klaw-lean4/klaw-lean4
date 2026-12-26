@@ -62,7 +62,7 @@
 ```bash
 cargo build --release -p klaw-build
 target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] \
-    [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] \
+    [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--prec PREC] [--trty TRTY] [--date DATE] \
     [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]
 ```
 

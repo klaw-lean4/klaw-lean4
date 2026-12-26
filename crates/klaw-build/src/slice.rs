@@ -471,7 +471,7 @@ type BaseLoaded = (
     Vec<(String, String)>,
     BTreeMap<String, SliceLawMeta>,
     BTreeSet<String>,
-    (String, String),
+    (String, String, String),
 );
 
 fn load_one_base(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
@@ -616,7 +616,16 @@ fn load_one_base(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, 
         );
     }
 
-    let base_args = (sig_str(4), sig_str(6));
+    // 고정 위치 슬롯(0..=9: pipeline_ver, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer)을
+    // 건너뛰어 raw/context/detc 인자가 `prec:` 로 시작할 때의 접두 도메인 충돌을 차단한다 (#1181).
+    let base_prec = st
+        .args_sig
+        .iter()
+        .skip(10)
+        .find_map(|v| v.as_str()?.strip_prefix("prec:"))
+        .unwrap_or("")
+        .to_string();
+    let base_args = (sig_str(4), sig_str(6), base_prec);
     Ok((st.edges, meta, own, base_args))
 }
 
@@ -627,14 +636,14 @@ pub fn load_bases(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded,
     let mut edges_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut meta: BTreeMap<String, SliceLawMeta> = BTreeMap::new();
     let mut own: BTreeSet<String> = BTreeSet::new();
-    let mut base_args: Option<(String, String)> = None;
+    let mut base_args: Option<(String, String, String)> = None;
 
     for b in shard_bases(base)? {
         let (e, m, o, g) = load_one_base(&b, ctx_ver, jobs)?;
         if let Some(prev) = &base_args {
             if prev != &g {
                 return Err(format!(
-                    "{} 의 기준일·헌재결정례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요",
+                    "{} 의 기준일·헌재결정례·대법원판례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요",
                     b.display()
                 ));
             }
@@ -789,7 +798,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
 
     let jobs_eff = crate::effective_total_jobs(jobs_n).max(1) as usize;
     let base_p = Path::new(&base_s);
-    let (edges, meta, own, (base_date, base_detc)) =
+    let (edges, meta, own, (base_date, base_detc, base_prec)) =
         match load_bases(base_p, crate::PARSE_CTX_VER_BASE, jobs_eff) {
             Ok(x) => x,
             Err(e) => {
@@ -921,6 +930,9 @@ pub fn run_slice(argv: &[String]) -> i32 {
     if !base_detc.is_empty() {
         args.extend(["--detc".into(), base_detc.clone()]);
     }
+    if !base_prec.is_empty() {
+        args.extend(["--prec".into(), base_prec.clone()]);
+    }
     if let Some(cd) = &cache_dir {
         args.extend(["--cache-dir".into(), cd.clone()]);
     }
@@ -989,6 +1001,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "context_count": ctx.len(),
         "date": eff_date,
         "detc": base_detc,
+        "prec": base_prec,
         "gpu_mode": gpu_mode.as_str(),
         "gpu_remote_url": eff_gpu_remote,
         "gpu_remote_status": child_gpu_field("gpu_remote_status"),
