@@ -1399,6 +1399,15 @@ fn required_active_stages() -> [&'static str; 10] {
     ]
 }
 
+/// check 단계의 `summary.json` 이 이후 단계에서 바뀔 수 있는지 (#1187 blk-1).
+/// `emit` 은 `!no_lean` 일 때 `emit_inputs` 를 주입하고, `norm_checks` 는 `!no_sem` 일 때
+/// 준용 간선·`emit_inputs` 를 다시 넣으므로 둘 중 하나라도 켜져 있으면 check 가 기록한
+/// `summary.json` 해시를 스킵 검증에서 면제한다. `--no-sem --no-lean` 에서는 아무도
+/// `summary.json` 을 바꾸지 않으므로 check 의 해시를 그대로 검증한다.
+fn check_summary_mutated_after_check(b: &Build) -> bool {
+    !b.a.no_sem || !b.a.no_lean
+}
+
 /// `stage_fast_unchanged` 에서 공허 통과(`INV-03`)를 막기 위한 산출물·저장소·체크포인트 완전성 검사 (`#1017` B2).
 pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
     if let Some(sd) = b.a.store.as_deref() {
@@ -1464,7 +1473,7 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         }
     }
     for (st_name, rec) in &sl.stages {
-        let skip_sum = st_name == "check" && !b.a.no_sem;
+        let skip_sum = st_name == "check" && check_summary_mutated_after_check(b);
         let skip_cov = st_name == "norm_checks" && !b.a.no_lean;
         if let Err(reason) = verify_stage_record_artifacts(
             &b.out,
@@ -1617,7 +1626,7 @@ pub fn try_skip_stage(b: &mut Build, stage: &str) -> R<bool> {
         return Ok(false);
     }
     let blobs_dir = b.ckpt.blobs_dir.as_ref().unwrap().clone();
-    let skip_sum = stage == "check" && !b.a.no_sem;
+    let skip_sum = stage == "check" && check_summary_mutated_after_check(b);
     let skip_cov = stage == "norm_checks" && !b.a.no_lean;
     if let Err(reason) = verify_stage_record_artifacts(
         &b.out,
@@ -1768,7 +1777,12 @@ pub fn prepare_before_stage_exec(b: &mut Build, stage: &str) -> R<()> {
     let Some(blobs_dir) = b.ckpt.blobs_dir.as_ref() else {
         return Ok(());
     };
-    if stage == "norm_checks" && !b.a.no_sem && b.ckpt.skipped_set.contains("check") {
+    // check 를 건너뛴 채 emit·norm_checks 가 다시 실행되면 OUT/summary.json 에는 이전 빌드의
+    // emit_inputs·준용 간선이 남아 있다. check 단계의 원본 블롭으로 먼저 되돌려 새 실행이
+    // 새 빌드와 같은 순서(summary → emit_inputs → norm_checks)로 다시 채우게 한다(#1187 blk-1).
+    let summary_rewriter =
+        (stage == "emit" && !b.a.no_lean) || (stage == "norm_checks" && !b.a.no_sem);
+    if summary_rewriter && b.ckpt.skipped_set.contains("check") {
         let src = blobs_dir.join("summary_check.json");
         if src.is_file() {
             copy_atomic(&src, &b.out.join("summary.json"))?;
@@ -1949,6 +1963,8 @@ fn record_absent_expectation(rec: &mut StageRecord, rel: &str) {
 /// 조문 법령 0개 emit(미실행) 기대 상태: 필수 Lean 파일은 부재하고 Core/Theories/Laws `.lean` 계수는
 /// 0이다. 옛 잔재가 남아 있으면 유효 산출물로 기록하지 않고 검증 단계에서 거부한다 (`INV-03`).
 fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
+    // emit 이 돌지 않은 빌드(--no-lean·조문 법령 0개)는 방출 입력 집계 파일이 없어야 한다(#1186 후속).
+    record_absent_expectation(rec, "emit_inputs.json");
     for f in [
         "lean/lakefile.lean",
         "lean/lakefile.toml",
@@ -2206,6 +2222,10 @@ fn record_emit_lean_outputs(
         record_emit_not_ran_expectations(rec);
         return Ok(());
     }
+    // 방출 입력 집계(`emit_inputs.json`)는 emit 이 실제로 돈 경우에만 생긴다(#1186 후속).
+    // 해시로 고정해 warm 체크포인트 스킵 뒤 `stage_norm_checks` 가 요약에 다시 넣을 때
+    // 파일이 사라지거나 바뀐 채 쓰이지 않게 한다(INV-03).
+    record_required_out_file(out, &mut rec.outputs, "emit_inputs.json")?;
     // klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·lake-manifest.json·커널 루트
     // Core/Theories/AuditCmd 를 쓴다. lakefile.lean 은 생산자가 쓰지 않는 선택 설정이라
     // 있으면 해시로, 없으면 부재로 고정한다.
@@ -2412,6 +2432,13 @@ fn record_stage_after_exec_inner(
         "emit" => {
             if !b.a.no_lean {
                 record_emit_lean_outputs(&b.out, &mut rec, stage_added_mods, b.emit_ran)?;
+                if b.a.no_sem {
+                    // --no-sem 빌드에서는 norm_checks 가 돌지 않아 emit 이 바꾼 summary.json 이
+                    // 최종 상태다. check 레코드의 summary.json 해시는 emit 전 값이라 스킵 검증에서
+                    // 면제되므로, 최종 해시를 emit 레코드에 고정해 warm 스킵 뒤 변조·누락을 막는다
+                    // (#1187 blk-1, INV-03).
+                    record_required_out_file(&b.out, &mut rec.outputs, "summary.json")?;
+                }
             } else {
                 // --no-lean 빌드도 Lean 산출물이 없어야 한다: 옛 잔재를 부재·0개 계수로 고정한다.
                 record_emit_not_ran_expectations(&mut rec);
@@ -4178,6 +4205,7 @@ mod tests {
 
         let write_emit_tree = || {
             for (rel, body) in [
+                ("emit_inputs.json", "{\"live_paras_merged\":0}\n"),
                 ("lean/lakefile.toml", "-- lakefile\n"),
                 ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
                 ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
@@ -4297,6 +4325,366 @@ mod tests {
     }
 
     #[test]
+    fn inv03_issue1187_emit_inputs_json_pinned_and_absent_when_not_ran() {
+        // emit 이 돈 빌드는 emit_inputs.json 을 해시로 고정해 warm 스킵 뒤 누락·변조를 거부하고,
+        // emit 미실행(--no-lean·0조문) 빌드는 부재 기대값으로 옛 잔재를 거부한다(#1186 후속, INV-03).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_emit_inputs_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        for (rel, body) in [
+            ("lean/lakefile.toml", "-- lakefile\n"),
+            ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
+            ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
+            ("lean/KLawC/Core.lean", "-- core\n"),
+            ("lean/KLawC/Theories.lean", "-- theories\n"),
+            ("lean/KLawC/AuditCmd.lean", "-- audit\n"),
+            ("emit_inputs.json", "{\"live_paras_merged\":2}\n"),
+        ] {
+            let f = out.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, body).unwrap();
+        }
+        let mods = vec![
+            serde_json::json!("KLawC.Core"),
+            serde_json::json!("KLawC.Theories"),
+        ];
+        let mut rec = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_lean_outputs(&out, &mut rec, &mods, true).unwrap();
+        assert!(
+            rec.outputs.contains_key("emit_inputs.json"),
+            "emit_inputs.json must be pinned as a produced output: {:?}",
+            rec.outputs.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok(),
+            "emit record with emit_inputs.json must verify (positive control)"
+        );
+        // 음성: warm 스킵 검증 전에 emit_inputs.json 이 사라지거나 바뀌면 거부된다.
+        fs::remove_file(out.join("emit_inputs.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "deleted emit_inputs.json must fail verification"
+        );
+        fs::write(out.join("emit_inputs.json"), "{\"live_paras_merged\":99}\n").unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "tampered emit_inputs.json must fail verification"
+        );
+        fs::write(out.join("emit_inputs.json"), "{\"live_paras_merged\":2}\n").unwrap();
+        assert!(verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok());
+
+        // emit 미실행 기대값: emit_inputs.json 이 absent_outputs 에 들어가 잔재를 거부한다.
+        let mut not_ran = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_not_ran_expectations(&mut not_ran);
+        assert!(
+            not_ran.absent_outputs.iter().any(|x| x == "emit_inputs.json"),
+            "emit not-ran expectations must pin emit_inputs.json absence: {:?}",
+            not_ran.absent_outputs
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_err(),
+            "stale emit_inputs.json must fail not-ran verification"
+        );
+        fs::remove_file(out.join("emit_inputs.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_err(),
+            "leftover Lean files still fail not-ran verification"
+        );
+        fs::remove_dir_all(out.join("lean")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_ok(),
+            "not-ran record without stale emit_inputs.json or Lean files must verify"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_issue1187_no_sem_check_summary_skip_and_emit_pin() {
+        // --incremental --no-sem 에서도 emit 이 summary.json 에 emit_inputs 를 주입해 check
+        // 레코드의 summary.json 해시가 낡는다. check 레코드는 summary.json 해시를 면제하되
+        // (!no_sem || !no_lean), emit 레코드가 최종 summary.json 해시를 고정해 변조를 막는다
+        // (#1187 blk-1, INV-03/INV-07).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1187_nosem_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+        let mk_build = |extra: &[&str]| -> Build {
+            let mut v: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            for x in extra {
+                v.push((*x).to_string());
+            }
+            let args = crate::parse_args(&v);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+        let b_base = mk_build(&[]);
+        let slice_key = b_base.ckpt.slice_key.clone();
+        let blobs_dir = b_base.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let s0 = "{\"laws\":1}\n";
+        let s1 = "{\"laws\":1,\"emit_inputs\":{\"live_paras_merged\":2}}\n";
+        fs::write(blobs_dir.join("summary_check.json"), s0).unwrap();
+        fs::write(out_dir.join("summary.json"), s1).unwrap();
+        fs::write(
+            out_dir.join("emit_inputs.json"),
+            "{\"live_paras_merged\":2}\n",
+        )
+        .unwrap();
+        let s0_sha = sha256_file(&blobs_dir.join("summary_check.json").to_string_lossy()).unwrap();
+        let s1_sha = sha256_file(&out_dir.join("summary.json").to_string_lossy()).unwrap();
+        let ei_sha = sha256_file(&out_dir.join("emit_inputs.json").to_string_lossy()).unwrap();
+
+        let mut stages = BTreeMap::new();
+        for st in required_active_stages() {
+            let mut rec = StageRecord {
+                sig: b_base.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                ..Default::default()
+            };
+            if st == "check" {
+                rec.blobs
+                    .insert("summary_check.json".into(), s0_sha.clone());
+                rec.outputs.insert("summary.json".into(), s0_sha.clone());
+            } else if st == "emit" {
+                rec.outputs.insert("summary.json".into(), s1_sha.clone());
+                rec.outputs
+                    .insert("emit_inputs.json".into(), ei_sha.clone());
+            } else {
+                rec.absent_outputs
+                    .push(format!("__absent_probe_{st}__.out"));
+            }
+            stages.insert(st.to_string(), rec);
+        }
+        let manifest = CkptManifest {
+            schema: CKPT_SCHEMA,
+            slices: BTreeMap::from([(
+                slice_key.clone(),
+                SliceCkpt {
+                    last_flush_unix_ms: 0,
+                    input_files_sha256: b_base.ckpt.cur_input_sha.clone(),
+                    input_files_meta: BTreeMap::new(),
+                    stages,
+                },
+            )]),
+        };
+        let mp = manifest_path(&cache_dir);
+        fs::create_dir_all(mp.parent().unwrap()).unwrap();
+        fs::write(&mp, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        // 양성 대조: check 의 summary.json 해시는 emit 전 값(S0)이라 면제되고 emit 이 S1 을 고정한다.
+        let b_pos = mk_build(&[]);
+        assert!(
+            verify_fast_unchanged_guard(&b_pos),
+            "no-sem slice with check(S0) + emit(S1) summary pins must pass fast_unchanged guard"
+        );
+        // 음성 대조: emit 이 고정한 최종 summary.json 이 변조되면 가드가 거부한다.
+        fs::write(
+            out_dir.join("summary.json"),
+            "{\"laws\":1,\"emit_inputs\":{\"live_paras_merged\":99}}\n",
+        )
+        .unwrap();
+        let b_neg = mk_build(&[]);
+        assert!(
+            !verify_fast_unchanged_guard(&b_neg),
+            "tampered final summary.json must fail fast_unchanged guard in no-sem slice"
+        );
+
+        // --no-sem --no-lean 슬라이스에서는 emit·norm_checks 둘 다 summary.json 을 바꾸지 않는다.
+        // check 레코드의 summary.json 해시를 그대로 검증해야 한다(조건의 no_lean 축 고정).
+        let b_nl = mk_build(&["--no-lean"]);
+        let slice_nl = b_nl.ckpt.slice_key.clone();
+        assert_ne!(slice_nl, slice_key, "--no-lean must change the slice key");
+        let blobs_nl = b_nl.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(&blobs_nl).unwrap();
+        let s0_nl = "{\"laws\":1}\n";
+        let s1_nl = "{\"laws\":1,\"emit_inputs\":{\"live_paras_merged\":2}}\n";
+        fs::write(blobs_nl.join("summary_check.json"), s0_nl).unwrap();
+        fs::write(out_dir.join("summary.json"), s0_nl).unwrap();
+        let s0n_sha = sha256_file(&blobs_nl.join("summary_check.json").to_string_lossy()).unwrap();
+        let mut stages_nl = BTreeMap::new();
+        for st in required_active_stages() {
+            let mut rec = StageRecord {
+                sig: b_nl.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                ..Default::default()
+            };
+            if st == "check" {
+                rec.blobs
+                    .insert("summary_check.json".into(), s0n_sha.clone());
+                rec.outputs.insert("summary.json".into(), s0n_sha.clone());
+            } else {
+                rec.absent_outputs
+                    .push(format!("__absent_probe_{st}__.out"));
+            }
+            stages_nl.insert(st.to_string(), rec);
+        }
+        let manifest_nl = CkptManifest {
+            schema: CKPT_SCHEMA,
+            slices: BTreeMap::from([(
+                slice_nl.clone(),
+                SliceCkpt {
+                    last_flush_unix_ms: 0,
+                    input_files_sha256: b_nl.ckpt.cur_input_sha.clone(),
+                    input_files_meta: BTreeMap::new(),
+                    stages: stages_nl,
+                },
+            )]),
+        };
+        fs::write(&mp, serde_json::to_vec(&manifest_nl).unwrap()).unwrap();
+        let b_nl_ok = mk_build(&["--no-lean"]);
+        assert!(
+            verify_fast_unchanged_guard(&b_nl_ok),
+            "no-sem no-lean slice with intact check summary must pass fast_unchanged guard"
+        );
+        fs::write(out_dir.join("summary.json"), s1_nl).unwrap();
+        let b_nl_tamper = mk_build(&["--no-lean"]);
+        assert!(
+            !verify_fast_unchanged_guard(&b_nl_tamper),
+            "no-sem no-lean slice: tampered summary.json must fail (check verifies summary hash)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_issue1187_no_sem_emit_restores_check_summary_blob() {
+        // check 를 체크포인트로 건너뛰고 emit 이 다시 실행될 때는 summary.json 을 check 의 원본
+        // 블롭(summary_check.json)으로 되돌린 뒤 emit 이 다시 쓰게 한다. --no-sem 의 norm_checks 나
+        // --no-lean 의 emit 처럼 summary.json 을 다시 쓰지 않는 단계는 되돌리지 않는다(#1187 blk-1).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1187_restore_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+        let mk_build = |extra: &[&str]| -> Build {
+            let mut v: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            for x in extra {
+                v.push((*x).to_string());
+            }
+            let args = crate::parse_args(&v);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+        let s0 = "{\"laws\":1}\n";
+        let s1 = "{\"laws\":1,\"emit_inputs\":{\"live_paras_merged\":2}}\n";
+
+        let mut b = mk_build(&[]);
+        let blobs_dir = b.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join("summary_check.json"), s0).unwrap();
+        fs::write(out_dir.join("summary.json"), s1).unwrap();
+        b.ckpt.skipped_set.insert("check".into());
+        b.ckpt.invalidated_state_once = true;
+
+        // 양성: --no-sem && !no_lean 에서 check 를 건너뛰고 emit 을 다시 실행하면 check 블롭으로 복원.
+        prepare_before_stage_exec(&mut b, "emit").unwrap();
+        assert_eq!(
+            fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            s0,
+            "no-sem emit re-exec after check skip must restore summary_check.json first"
+        );
+
+        // --no-sem norm_checks 는 summary.json 을 쓰지 않으므로 되돌리지 않는다.
+        fs::write(out_dir.join("summary.json"), s1).unwrap();
+        prepare_before_stage_exec(&mut b, "norm_checks").unwrap();
+        assert_eq!(
+            fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            s1,
+            "no-sem norm_checks must not restore summary.json"
+        );
+
+        // --no-lean emit 도 summary.json 을 쓰지 않으므로 되돌리지 않는다.
+        let mut b_nl = mk_build(&["--no-lean"]);
+        let blobs_nl = b_nl.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(&blobs_nl).unwrap();
+        fs::write(blobs_nl.join("summary_check.json"), s0).unwrap();
+        fs::write(out_dir.join("summary.json"), s1).unwrap();
+        b_nl.ckpt.skipped_set.insert("check".into());
+        b_nl.ckpt.invalidated_state_once = true;
+        prepare_before_stage_exec(&mut b_nl, "emit").unwrap();
+        assert_eq!(
+            fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            s1,
+            "no-lean emit must not restore summary.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv03_inv10_laws_and_checks_module_requires_files() {
         let dir = std::env::temp_dir().join(format!(
             "klaw_ckpt_laws_checks_req_{}_{}",
@@ -4309,6 +4697,7 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
 
         for (rel, body) in [
+            ("emit_inputs.json", "{\"live_paras_merged\":0}\n"),
             ("lean/lakefile.toml", "-- lakefile\n"),
             ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
             ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
