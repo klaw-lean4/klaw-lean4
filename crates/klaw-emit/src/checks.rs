@@ -232,11 +232,13 @@ fn sec_name_of_str(k: &str) -> &'static str {
         "16" => "용어연계",
         "17" => "목록",
         "18" => "판시사항",
+        "19" => "이유",
+        "20" => "전문",
         _ => "",
     }
 }
 
-/// `ksem_label(r)`: 조 번호는 내림 나눗셈, 100_000_000 이상 섹션 코드(1..=18)는 섹션 라벨로 표기한다.
+/// `ksem_label(r)`: 조 번호는 내림 나눗셈, 100_000_000 이상 섹션 코드(1..=20)는 섹션 라벨로 표기한다.
 /// 조·호 번호는 조 코드(1000 이상)여야 한다. 1·true 같은 값이 `제0조의1` 표기가 되지 않게 한다(#875).
 fn ksem_label(r: &V) -> R<String> {
     let art = art_code_canon(r.at("art")?, "art")?;
@@ -2658,7 +2660,7 @@ mod tests {
         // frac: i128 최소값은 패닉이 아니라 오류다.
         let min = pj(&format!("[{},1]", i128::MIN));
         assert!(frac(&min).is_err());
-        // ksem_label: 음수 조 거부, 호 가지번호 보존, 섹션 코드(1..=18) 라벨 동기화.
+        // ksem_label: 음수 조 거부, 호 가지번호 보존, 섹션 코드(1..=20) 라벨 동기화.
         assert!(ksem_label(&pj(r#"{"art":-1000}"#)).is_err());
         assert_eq!(ksem_label(&pj(r#"{"art":1000,"item":1500}"#)).unwrap(), "제1조 제1호의500");
         for (k, expected) in [
@@ -2680,6 +2682,8 @@ mod tests {
             (16, "용어연계"),
             (17, "목록"),
             (18, "판시사항"),
+            (19, "이유"),
+            (20, "전문"),
         ] {
             let base = k * 100_000_000i64;
             assert_eq!(ksem_label(&pj(&format!(r#"{{"art":{base}}}"#))).unwrap(), expected);
@@ -2704,8 +2708,18 @@ mod tests {
         assert_eq!(ksem_label(&pj(r#"{"art":1800000001,"para":2}"#)).unwrap(), "판시사항 1 문단 2");
         assert_eq!(ksem_label(&pj(r#"{"art":600001002}"#)).unwrap(), "별표 1의2");
         assert_eq!(ksem_label(&pj(r#"{"art":1700000001}"#)).unwrap(), "목록 1");
-        assert_eq!(ksem_label(&pj(r#"{"art":1900000000,"para":1}"#)).unwrap(), "제1900000조 제1항");
+        // 19=이유·20=전문 양성 대조(INV-10): klaw-xml kdocs::sec_name_of와 같은 섹션 라벨을 낸다.
+        assert_eq!(ksem_label(&pj(r#"{"art":1900000000}"#)).unwrap(), "이유");
+        assert_eq!(ksem_label(&pj(r#"{"art":2000000000}"#)).unwrap(), "전문");
+        assert_eq!(ksem_label(&pj(r#"{"art":1900000001,"para":2}"#)).unwrap(), "이유 1 문단 2");
+        assert_eq!(ksem_label(&pj(r#"{"art":2000000000,"item":1000}"#)).unwrap(), "전문 제1호");
+        // 음성 대조(INV-10): 진짜 미매핑 섹션(21·99)은 조문 폴백을 유지한다.
+        assert_eq!(ksem_label(&pj(r#"{"art":2100000000,"para":1}"#)).unwrap(), "제2100000조 제1항");
         assert_eq!(ksem_label(&pj(r#"{"art":9900000000}"#)).unwrap(), "제9900000조");
+        // 음성 대조(INV-10): 19/20 섹션에도 호 코드 경계(item < 1000 거부)를 그대로 적용한다.
+        assert!(ksem_label(&pj(r#"{"art":1900000000,"item":5}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":1900000000,"item":999}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":2000000000,"item":999}"#)).is_err());
         assert!(ksem_label(&pj(r#"{"art":1800000000,"item":5}"#)).is_err());
         assert!(ksem_label(&pj(r#"{"art":1800000000,"item":999}"#)).is_err());
         assert!(ksem_label(&pj(r#"{"art":1000,"item":999}"#)).is_err());
