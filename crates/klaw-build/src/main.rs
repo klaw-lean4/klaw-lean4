@@ -6653,9 +6653,34 @@ fn emit_deleted(v: &Value) -> bool {
     v.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false)
 }
 
+/// 항(`para`) `deleted` 가 살아 있는 정상 꼴인지(`klaw-emit` `flag_req` 와 같은 기준, #823).
+/// 참·거짓 bool 필수라서 누락·null·문자열·숫자·배열·객체는 깨진 꼴이고, 거짓(`false`)만 병합한다.
+fn emit_para_live_normal(v: &Value) -> bool {
+    matches!(v.get("deleted"), Some(Value::Bool(false)))
+}
+
+/// 호(`item`)·목(`mok`) `deleted` 가 정상 꼴인지(`klaw-emit` `flag` 와 같은 기준, #823).
+/// 참·거짓·누락·null 이 정상이고 문자열·숫자·배열·객체는 깨진 꼴이다.
+fn emit_flag_opt_ok(v: &Value) -> bool {
+    matches!(v.get("deleted"), None | Some(Value::Null) | Some(Value::Bool(_)))
+}
+
+/// 앞 호(`dst`)의 `subs` 가 병합해도 되는 꼴인지: 없거나(누락·null) 배열일 때만 참.
+/// 문자열·숫자·객체처럼 깨진 꼴이면 병합하지 않고 사본을 그대로 남겨 `klaw-emit` `as_list()`
+/// 오류가 드러나게 한다(INV-03/INV-05).
+fn emit_dst_subs_ok(v: &Value) -> bool {
+    matches!(v.get("subs"), None | Some(Value::Null) | Some(Value::Array(_)))
+}
+
+/// 뒤 호(`src`)의 `subs` 가 합쳐도 되는 꼴인지: 누락 또는 배열일 때만 참.
+/// null·문자열·숫자·객체는 `klaw-emit` `subs.as_list()` 가 거부하는 값이라 그대로 남긴다.
+fn emit_src_subs_ok(v: &Value) -> bool {
+    matches!(v.get("subs"), None | Some(Value::Array(_)))
+}
+
 /// 호 `src_item` 의 살아 있는 목을 `dst_item` 의 목 목록에 합친다(같은 번호는 먼저 온 목을 지킨다).
 /// `klaw-check` `art_matches` 는 같은 번호 호의 모든 살아 있는 목을 보고 인용을 판정하므로
-/// 합집합이 그 판정과 같은 구조다.
+/// 합집합이 그 판정과 같은 구조다. 앞 호의 `subs` 가 깨진 꼴이면 호출자가 부르지 않는다.
 fn merge_emit_item_subs(dst_item: &mut Value, src_item: Value, stats: &mut EmitInputStats) {
     let Some(src_subs) = src_item.get("subs").and_then(|v| v.as_array()).cloned() else {
         return;
@@ -6663,19 +6688,26 @@ fn merge_emit_item_subs(dst_item: &mut Value, src_item: Value, stats: &mut EmitI
     let Some(dst_obj) = dst_item.as_object_mut() else {
         return;
     };
-    if !matches!(dst_obj.get("subs"), Some(Value::Array(_))) {
+    // 앞 호 `subs` 가 없거나 null 이면 빈 배열로 시작한다(깨진 꼴은 호출자가 거른다).
+    if matches!(dst_obj.get("subs"), None | Some(Value::Null)) {
         dst_obj.insert("subs".into(), Value::Array(Vec::new()));
     }
     let Some(Value::Array(dst_subs)) = dst_obj.get_mut("subs") else {
         return;
     };
+    // 깨진 `deleted` 를 가진 목은 살아 있는 중복으로 세지 않는다(오류로 드러날 값이 정상 목을 버리게 두지 않는다).
     let mut live_nos: HashSet<NatKey> = dst_subs
         .iter()
-        .filter(|sb| !emit_deleted(sb))
+        .filter(|sb| emit_flag_opt_ok(sb) && !emit_deleted(sb))
         .filter_map(|sb| sb.get("no").and_then(emit_nat_key))
         .collect();
     for sb in src_subs {
         if emit_deleted(&sb) {
+            dst_subs.push(sb);
+            continue;
+        }
+        // 목 `deleted` 가 깨진 꼴이면 합치지 않고 그대로 남겨 klaw-emit `flag` 오류로 드러내게 한다.
+        if !emit_flag_opt_ok(&sb) {
             dst_subs.push(sb);
             continue;
         }
@@ -6703,13 +6735,20 @@ fn add_emit_item(
         dst_items.push(item);
         return;
     }
+    // 호 `deleted` 가 깨진 꼴(문자열·숫자·배열·객체)이면 병합하지 않고 사본을 그대로 남겨
+    // klaw-emit `flag` 오류로 드러내게 한다(INV-03/INV-05).
+    if !emit_flag_opt_ok(&item) {
+        dst_items.push(item);
+        return;
+    }
     let Some(ino) = item.get("no").and_then(emit_nat_key) else {
         stats.items_dropped_no_number += 1;
         return;
     };
     if let Some(&pos) = item_pos.get(&ino) {
-        // 목록 꼴이 깨진 호는 합치지 않고 그대로 남겨 klaw-emit 이 오류로 드러내게 한다.
-        if matches!(item.get("subs"), None | Some(Value::Array(_))) {
+        // 목록 꼴이 깨진 호(앞 호의 `subs` 가 비배열, 뒤 호의 `subs` 가 누락·배열이 아님)는 합치지
+        // 않고 그대로 남겨 klaw-emit 이 오류로 드러내게 한다.
+        if emit_src_subs_ok(&item) && dst_items.get(pos).is_some_and(emit_dst_subs_ok) {
             stats.live_items_merged += 1;
             merge_emit_item_subs(&mut dst_items[pos], item, stats);
         } else {
@@ -6779,28 +6818,27 @@ fn prepare_emit_inputs(
                                 stats.paras_dropped_no_number += 1;
                                 continue;
                             };
-                            let pdel = emit_deleted(&para);
+                            // 항 `deleted` 는 참·거짓 bool 필수다(`klaw-emit` `flag_req`, #823).
+                            // 깨진 꼴의 뒤 사본은 병합하지 않고 그대로 남겨 klaw-emit 오류가 드러나게 한다.
+                            let pmerge = emit_para_live_normal(&para);
                             let items_taken = match para.get_mut("items") {
                                 Some(Value::Array(items)) => Some(std::mem::take(items)),
                                 _ => None,
                             };
                             let Some(items) = items_taken else {
                                 // 호 목록이 배열이 아닌 꼴 오류는 합치지 않고 그대로 넘긴다.
-                                if !pdel && !live_para_at.contains_key(&pno) {
-                                    live_para_at.insert(pno, clean_paras.len());
-                                }
                                 item_pos_by_para.push(HashMap::new());
                                 clean_paras.push(para);
                                 continue;
                             };
-                            let existing = if pdel { None } else { live_para_at.get(&pno).copied() };
+                            let existing = if pmerge { live_para_at.get(&pno).copied() } else { None };
                             match existing {
                                 Some(dst_idx) => {
                                     // 같은 번호의 살아 있는 뒤 항 → 앞 항으로 호·목을 합친다.
-                                    stats.live_paras_merged += 1;
                                     if let Some(Value::Array(dst_items)) =
                                         clean_paras[dst_idx].get_mut("items")
                                     {
+                                        stats.live_paras_merged += 1;
                                         let item_pos = &mut item_pos_by_para[dst_idx];
                                         for item in items {
                                             add_emit_item(dst_items, item, item_pos, &mut stats);
@@ -6822,7 +6860,7 @@ fn prepare_emit_inputs(
                                     if let Some(o) = para.as_object_mut() {
                                         o.insert("items".into(), Value::Array(dst_items));
                                     }
-                                    if !pdel {
+                                    if pmerge {
                                         live_para_at.insert(pno, clean_paras.len());
                                     }
                                     item_pos_by_para.push(item_pos);
@@ -6956,6 +6994,19 @@ fn prepare_emit_inputs(
     Ok(Some((laws_out, refs_out, faults_out, stats)))
 }
 
+/// `emit_inputs.json` 을 지운다(없으면 그대로 성공). emit 이 돈 적 없는 빌드(--no-lean,
+/// 조문 법령 0개)에서 옛 실행의 집계 파일이 요약에 섞이지 않게 한다(#1186 후속, INV-03).
+fn remove_emit_input_stats_file(out: &Path) -> R<()> {
+    match fs::remove_file(out.join("emit_inputs.json")) {
+        Ok(()) => Ok(()),
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(x) => Err(format!(
+            "이전 emit_inputs.json 을 지우지 못함 ({}): {x}",
+            out.join("emit_inputs.json").display()
+        )),
+    }
+}
+
 /// 방출 입력 집계를 `emit_inputs.json` 에 남기고 `summary.json` 에도 넣는다(#1186, INV-02/INV-03).
 /// 침묵 폐기 금지: 샤드 빌드에서는 `merge_summary_object` 의 일반 객체 병합 규칙이 숫자를 합산한다.
 fn record_emit_input_stats(out: &Path, st: &EmitInputStats) -> R<()> {
@@ -6998,6 +7049,9 @@ fn inject_emit_input_stats_into_summary(out: &Path) -> R<()> {
 
 fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     if b.a.no_lean {
+        // emit 을 돌리지 않는 빌드에 이전 실행의 방출 입력 집계가 남아 `stage_norm_checks` 의
+        // 요약 주입으로 새 빌드 요약에 섞이지 않게 지운다(#1186 후속, INV-03).
+        remove_emit_input_stats_file(&b.out)?;
         return Ok((Vec::new(), Vec::new(), false));
     }
     let refs = b.refs_checked.clone().unwrap();
@@ -7013,7 +7067,7 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     }) else {
         let _ = remove_dir_all_safe(&emit_dir);
         // 구조 Lean 대상이 0개인 빌드에 이전 실행의 방출 입력 집계가 남아 요약에 섞이지 않게 지운다.
-        let _ = fs::remove_file(b.out.join("emit_inputs.json"));
+        remove_emit_input_stats_file(&b.out)?;
         return Ok((
             Vec::new(),
             vec!["[4 emit] 구조 Lean 생성 대상 조문 법령 0개 (건너뜀)".to_string()],
@@ -30298,5 +30352,283 @@ fn fixture() {}
         assert!(empty.join("emit_inputs.json").is_file());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    // -------------------------------------------- #1187 blk-1 (INV-03/INV-05/INV-10)
+    // 깨진 꼴의 입력은 병합으로 조용히 사라지지 않고 그대로 남아 klaw-emit 오류로 드러나야 한다.
+
+    #[test]
+    fn issue_1186_broken_subs_on_earlier_item_is_not_merged_and_is_preserved() {
+        // INV-10 음성 대조: 앞 호 `subs: "broken"` + 반복 항의 같은 호 `subs: [{no: 2}]`.
+        // 앞 호의 깨진 `subs` 를 빈 배열로 덮어쓰지 않고 둘 다 남겨 klaw-emit `subs.as_list()`
+        // TypeError 가 드러나게 한다.
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [
+                    {"no": 3, "deleted": false, "items": [{"no": 1, "subs": "broken"}]},
+                    {"no": 3, "deleted": false, "items": [{"no": 1, "subs": [{"no": 2}]}]}
+                ]
+            }]),
+        );
+        let (dir, out, _nrefs, st) = prepare_1186("broken_dst_subs", &[law], &[]);
+        let paras = out["articles"][0]["paras"].as_array().unwrap();
+        assert_eq!(paras.len(), 1, "같은 번호의 항 병합 자체는 유지된다");
+        let items = paras[0]["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            2,
+            "앞 호 subs 가 깨진 꼴이면 뒤 호를 합치지 않고 사본을 남긴다: {items:?}"
+        );
+        assert_eq!(
+            items[0]["subs"],
+            json!("broken"),
+            "깨진 앞 subs 값이 빈 배열로 덮이면 안 된다"
+        );
+        assert_eq!(items[1]["subs"], json!([{"no": 2}]));
+        assert_eq!(st.live_paras_merged, 1);
+        assert_eq!(st.live_items_merged, 0, "깨진 subs 호는 병합 건수로 세지 않는다");
+        assert_eq!(st.live_moks_merged, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1186_broken_subs_on_later_item_is_not_merged_and_is_preserved() {
+        // INV-10 음성 대조: 뒤 호의 `subs: "broken"` 은 합치지 않고 사본을 그대로 남긴다.
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [
+                    {"no": 3, "deleted": false, "items": [{"no": 1, "subs": [{"no": 1}]}]},
+                    {"no": 3, "deleted": false, "items": [{"no": 1, "subs": "broken"}]}
+                ]
+            }]),
+        );
+        let (dir, out, _nrefs, st) = prepare_1186("broken_src_subs", &[law], &[]);
+        let items = out["articles"][0]["paras"][0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "깨진 뒤 호 subs 사본이 남아야 한다: {items:?}");
+        assert_eq!(items[0]["subs"], json!([{"no": 1}]));
+        assert_eq!(items[1]["subs"], json!("broken"));
+        assert_eq!(st.live_items_merged, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1186_normal_subs_and_deleted_forms_still_merge() {
+        // INV-10 양성 대조: 앞 호 `subs` 가 누락·null·배열이고 항 `deleted` 가 false bool 이며
+        // 호·목 `deleted` 가 누락·null·참·거짓이면 정상 꼴이라 지금처럼 병합된다.
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [
+                    {"no": 1, "deleted": false, "items": [{"no": 1}]},
+                    {"no": 1, "deleted": false, "items": [{"no": 1, "subs": [{"no": 2}]}]},
+                    {"no": 2, "deleted": false, "items": [{"no": 1, "subs": null}]},
+                    {"no": 2, "deleted": false, "items": [{"no": 1, "subs": [
+                        {"no": 3, "deleted": null}, {"no": 4, "deleted": false}, {"no": 5, "deleted": true}
+                    ]}]},
+                    {"no": 3, "deleted": false, "items": [
+                        {"no": 1, "subs": [{"no": 1}]},
+                        {"no": 2, "deleted": null},
+                        {"no": 3, "deleted": false},
+                        {"no": 4}
+                    ]},
+                    {"no": 3, "deleted": false, "items": [
+                        {"no": 1, "subs": [{"no": 1}, {"no": 2}]},
+                        {"no": 2},
+                        {"no": 3},
+                        {"no": 4, "deleted": null, "subs": [{"no": 1}]}
+                    ]}
+                ]
+            }]),
+        );
+        let (dir, out, _nrefs, st) = prepare_1186("normal_forms", &[law], &[]);
+        let paras = out["articles"][0]["paras"].as_array().unwrap();
+        assert_eq!(paras.len(), 3);
+        // 앞 호 subs 누락 + 뒤 호 subs 배열 → 합쳐진다.
+        let p1_items = paras[0]["items"].as_array().unwrap();
+        assert_eq!(p1_items.len(), 1);
+        assert_eq!(p1_items[0]["subs"], json!([{"no": 2}]));
+        // 앞 호 subs null 도 병합 대상 → 배열로 바뀌어 합쳐진다.
+        let p2_items = paras[1]["items"].as_array().unwrap();
+        assert_eq!(p2_items.len(), 1);
+        assert_eq!(
+            p2_items[0]["subs"],
+            json!([{"no": 3, "deleted": null}, {"no": 4, "deleted": false}, {"no": 5, "deleted": true}])
+        );
+        assert_eq!(live_nos_1186(&p2_items[0]["subs"]), vec![3, 4]);
+        // 호·목 deleted 누락·null·false 는 정상 꼴이라 같은 번호가 합쳐진다.
+        let p3_items = paras[2]["items"].as_array().unwrap();
+        assert_eq!(p3_items.len(), 4);
+        assert_eq!(live_nos_1186(&p3_items[0]["subs"]), vec![1, 2]);
+        assert_eq!(p3_items[3]["subs"], json!([{"no": 1}]));
+        assert_eq!(st.live_paras_merged, 3);
+        assert_eq!(st.live_items_merged, 6);
+        assert_eq!(st.live_moks_merged, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1186_broken_para_deleted_is_not_merged_and_is_preserved() {
+        // INV-10 음성 대조: 반복 제3항의 `deleted: "false"`(문자열)와 `deleted` 누락은 항 `deleted` 가
+        // 참·거짓 bool 필수(`klaw-emit` `flag_req`)라는 깨진 꼴이라 앞 항에 합치지 않고 사본을
+        // 남겨 오류가 드러나게 한다.
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [
+                    {"no": 3, "deleted": false, "items": [{"no": 1}]},
+                    {"no": 3, "deleted": "false", "items": [{"no": 2}]},
+                    {"no": 4, "deleted": false, "items": [{"no": 1}]},
+                    {"no": 4, "items": [{"no": 2}]}
+                ]
+            }]),
+        );
+        let (dir, out, _nrefs, st) = prepare_1186("broken_para_deleted", &[law], &[]);
+        let paras = out["articles"][0]["paras"].as_array().unwrap();
+        assert_eq!(paras.len(), 4, "깨진 항 deleted 사본은 합치지 않고 그대로 남긴다");
+        assert_eq!(paras[0]["deleted"], json!(false));
+        assert_eq!(live_nos_1186(&paras[0]["items"]), vec![1]);
+        assert_eq!(
+            paras[1]["deleted"],
+            json!("false"),
+            "문자열 deleted 가 거짓으로 접히면 안 된다"
+        );
+        assert_eq!(live_nos_1186(&paras[1]["items"]), vec![2]);
+        assert_eq!(paras[2]["deleted"], json!(false));
+        assert!(
+            paras[3].get("deleted").is_none(),
+            "deleted 누락이 채워지거나 병합되면 안 된다: {}",
+            paras[3]
+        );
+        assert_eq!(live_nos_1186(&paras[3]["items"]), vec![2]);
+        assert_eq!(st.live_paras_merged, 0);
+        assert_eq!(st.live_items_merged, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1186_broken_item_and_mok_deleted_are_not_merged_and_are_preserved() {
+        // INV-10 음성 대조: 호·목 `deleted` 는 참·거짓·누락·null 만 정상 꼴이다(`klaw-emit` `flag`).
+        // 문자열·숫자처럼 깨진 꼴은 합치지 않고 사본을 그대로 남겨 klaw-emit TypeError 가 드러나게 한다.
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [
+                    {"no": 3, "deleted": false, "items": [
+                        {"no": 1}, {"no": 2, "subs": [{"no": 1}]}, {"no": 3, "deleted": 0}
+                    ]},
+                    {"no": 3, "deleted": false, "items": [
+                        {"no": 1, "deleted": "false", "subs": [{"no": 7}]},
+                        {"no": 2, "subs": [{"no": 1, "deleted": "false"}, {"no": 2}]},
+                        {"no": 3}
+                    ]}
+                ]
+            }]),
+        );
+        let (dir, out, _nrefs, st) = prepare_1186("broken_item_mok_deleted", &[law], &[]);
+        let paras = out["articles"][0]["paras"].as_array().unwrap();
+        assert_eq!(paras.len(), 1);
+        let items = paras[0]["items"].as_array().unwrap();
+        // 호 제1호: 뒤 사본 deleted "false" 는 깨진 꼴이라 병합하지 않는다 → 앞 호 + 뒤 사본 둘 다.
+        let item1s: Vec<&Value> = items
+            .iter()
+            .filter(|i| json_u64(i.get("no")) == Some(1))
+            .collect();
+        assert_eq!(item1s.len(), 2, "깨진 호 deleted 사본이 병합으로 사라지면 안 된다: {items:?}");
+        assert_eq!(item1s[1]["deleted"], json!("false"));
+        assert_eq!(item1s[1]["subs"], json!([{"no": 7}]));
+        // 호 제2호: 호 자체는 정상 병합되지만 깨진 목 deleted "false" 사본은 합치지 않고 남긴다.
+        let item2 = items.iter().find(|i| json_u64(i.get("no")) == Some(2)).unwrap();
+        let subs = item2["subs"].as_array().unwrap();
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0], json!({"no": 1}));
+        assert_eq!(subs[1], json!({"no": 1, "deleted": "false"}));
+        assert_eq!(subs[2], json!({"no": 2}));
+        // 호 제3호: 앞 호 deleted 0 은 정상 꼴이 아니므로 뒤 호를 합치지 않는다.
+        let item3s: Vec<&Value> = items
+            .iter()
+            .filter(|i| json_u64(i.get("no")) == Some(3))
+            .collect();
+        assert_eq!(item3s.len(), 2);
+        assert_eq!(item3s[0]["deleted"], json!(0));
+        assert_eq!(st.live_items_merged, 1, "정상 호(제2호) 하나만 병합된다");
+        assert_eq!(st.live_moks_merged, 0, "깨진 목 deleted 는 중복으로 버리지 않는다");
+        assert_eq!(st.live_paras_merged, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1187_no_lean_emit_clears_stale_emit_inputs_before_norm_inject() {
+        // 이전 Lean 빌드가 남긴 out/emit_inputs.json 이 있는 같은 out 에서 --no-lean 빌드를 돌릴 때
+        // emit 단계가 옛 집계 파일을 지워야 stage_norm_checks 의 주입으로 새 요약에 섞이지 않는다.
+        let dir = mk_temp_dir("issue1187_no_lean_stale");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let stale = json!({
+            "skipped_laws": 0,
+            "articles_dropped": 0,
+            "paras_dropped_no_number": 0,
+            "items_dropped_no_number": 0,
+            "live_paras_merged": 42,
+            "live_items_merged": 7,
+            "live_moks_merged": 3,
+            "annexes_dropped": 0,
+            "refs_dropped": 0
+        });
+        write_bytes(&out.join("emit_inputs.json"), &indent1(&stale)).unwrap();
+        write_bytes(&out.join("summary.json"), &indent1(&json!({"laws": 1}))).unwrap();
+        let raw_dir = dir.join("raw");
+        fs::create_dir_all(&raw_dir).unwrap();
+        let args = parse_args(&[
+            "all".into(),
+            "--raw".into(),
+            raw_dir.to_string_lossy().into(),
+            "--out".into(),
+            out.to_string_lossy().into(),
+            "--no-lean".into(),
+        ]);
+        let env = Env {
+            rust_root: dir.clone(),
+            bins: HashMap::new(),
+            probe: json!({}),
+        };
+        let b = Build::new(args, env).unwrap();
+        let (mods, logs, ran) = stage_emit_inner(&b).unwrap();
+        assert!(
+            mods.is_empty() && logs.is_empty() && !ran,
+            "--no-lean emit 은 아무것도 방출하지 않는다"
+        );
+        assert!(
+            !out.join("emit_inputs.json").exists(),
+            "--no-lean emit 은 옛 emit_inputs.json 을 지워야 한다"
+        );
+        // 그 뒤 norm_checks 가 부르는 주입은 요약에 옛 집계를 넣지 않는다.
+        inject_emit_input_stats_into_summary(&out).unwrap();
+        let s = read_json(&out.join("summary.json")).unwrap();
+        assert!(
+            s.get("emit_inputs").is_none(),
+            "옛 emit_inputs 가 --no-lean 요약에 새면 안 된다: {s}"
+        );
+        // 양성 대조: 같은 파일이 실제로 있으면 주입은 기존처럼 요약에 넣는다.
+        write_bytes(&out.join("emit_inputs.json"), &indent1(&json!({"live_paras_merged": 7})))
+            .unwrap();
+        inject_emit_input_stats_into_summary(&out).unwrap();
+        let s2 = read_json(&out.join("summary.json")).unwrap();
+        assert_eq!(s2["emit_inputs"]["live_paras_merged"], 7);
+        // 파일이 없을 때 지우기는 조용히 성공한다(멱등).
+        remove_emit_input_stats_file(&out).unwrap();
+        remove_emit_input_stats_file(&out).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

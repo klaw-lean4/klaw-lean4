@@ -1949,6 +1949,8 @@ fn record_absent_expectation(rec: &mut StageRecord, rel: &str) {
 /// 조문 법령 0개 emit(미실행) 기대 상태: 필수 Lean 파일은 부재하고 Core/Theories/Laws `.lean` 계수는
 /// 0이다. 옛 잔재가 남아 있으면 유효 산출물로 기록하지 않고 검증 단계에서 거부한다 (`INV-03`).
 fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
+    // emit 이 돌지 않은 빌드(--no-lean·조문 법령 0개)는 방출 입력 집계 파일이 없어야 한다(#1186 후속).
+    record_absent_expectation(rec, "emit_inputs.json");
     for f in [
         "lean/lakefile.lean",
         "lean/lakefile.toml",
@@ -2206,6 +2208,10 @@ fn record_emit_lean_outputs(
         record_emit_not_ran_expectations(rec);
         return Ok(());
     }
+    // 방출 입력 집계(`emit_inputs.json`)는 emit 이 실제로 돈 경우에만 생긴다(#1186 후속).
+    // 해시로 고정해 warm 체크포인트 스킵 뒤 `stage_norm_checks` 가 요약에 다시 넣을 때
+    // 파일이 사라지거나 바뀐 채 쓰이지 않게 한다(INV-03).
+    record_required_out_file(out, &mut rec.outputs, "emit_inputs.json")?;
     // klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·lake-manifest.json·커널 루트
     // Core/Theories/AuditCmd 를 쓴다. lakefile.lean 은 생산자가 쓰지 않는 선택 설정이라
     // 있으면 해시로, 없으면 부재로 고정한다.
@@ -4178,6 +4184,7 @@ mod tests {
 
         let write_emit_tree = || {
             for (rel, body) in [
+                ("emit_inputs.json", "{\"live_paras_merged\":0}\n"),
                 ("lean/lakefile.toml", "-- lakefile\n"),
                 ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
                 ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
@@ -4297,6 +4304,92 @@ mod tests {
     }
 
     #[test]
+    fn inv03_issue1187_emit_inputs_json_pinned_and_absent_when_not_ran() {
+        // emit 이 돈 빌드는 emit_inputs.json 을 해시로 고정해 warm 스킵 뒤 누락·변조를 거부하고,
+        // emit 미실행(--no-lean·0조문) 빌드는 부재 기대값으로 옛 잔재를 거부한다(#1186 후속, INV-03).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_emit_inputs_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        for (rel, body) in [
+            ("lean/lakefile.toml", "-- lakefile\n"),
+            ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
+            ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
+            ("lean/KLawC/Core.lean", "-- core\n"),
+            ("lean/KLawC/Theories.lean", "-- theories\n"),
+            ("lean/KLawC/AuditCmd.lean", "-- audit\n"),
+            ("emit_inputs.json", "{\"live_paras_merged\":2}\n"),
+        ] {
+            let f = out.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, body).unwrap();
+        }
+        let mods = vec![
+            serde_json::json!("KLawC.Core"),
+            serde_json::json!("KLawC.Theories"),
+        ];
+        let mut rec = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_lean_outputs(&out, &mut rec, &mods, true).unwrap();
+        assert!(
+            rec.outputs.contains_key("emit_inputs.json"),
+            "emit_inputs.json must be pinned as a produced output: {:?}",
+            rec.outputs.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok(),
+            "emit record with emit_inputs.json must verify (positive control)"
+        );
+        // 음성: warm 스킵 검증 전에 emit_inputs.json 이 사라지거나 바뀌면 거부된다.
+        fs::remove_file(out.join("emit_inputs.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "deleted emit_inputs.json must fail verification"
+        );
+        fs::write(out.join("emit_inputs.json"), "{\"live_paras_merged\":99}\n").unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "tampered emit_inputs.json must fail verification"
+        );
+        fs::write(out.join("emit_inputs.json"), "{\"live_paras_merged\":2}\n").unwrap();
+        assert!(verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok());
+
+        // emit 미실행 기대값: emit_inputs.json 이 absent_outputs 에 들어가 잔재를 거부한다.
+        let mut not_ran = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_not_ran_expectations(&mut not_ran);
+        assert!(
+            not_ran.absent_outputs.iter().any(|x| x == "emit_inputs.json"),
+            "emit not-ran expectations must pin emit_inputs.json absence: {:?}",
+            not_ran.absent_outputs
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_err(),
+            "stale emit_inputs.json must fail not-ran verification"
+        );
+        fs::remove_file(out.join("emit_inputs.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_err(),
+            "leftover Lean files still fail not-ran verification"
+        );
+        fs::remove_dir_all(out.join("lean")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_ok(),
+            "not-ran record without stale emit_inputs.json or Lean files must verify"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv03_inv10_laws_and_checks_module_requires_files() {
         let dir = std::env::temp_dir().join(format!(
             "klaw_ckpt_laws_checks_req_{}_{}",
@@ -4309,6 +4402,7 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
 
         for (rel, body) in [
+            ("emit_inputs.json", "{\"live_paras_merged\":0}\n"),
             ("lean/lakefile.toml", "-- lakefile\n"),
             ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
             ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
