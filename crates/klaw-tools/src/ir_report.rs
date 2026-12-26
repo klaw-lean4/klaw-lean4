@@ -249,6 +249,13 @@ fn kind_name(k: &str) -> &str {
         "junyongCycle" => "준용 순환",
         "unconstitutionalInForce" => "위헌 결정 조문이 남음",
         "unconstitutionalAmendedAfter" => "위헌 결정 뒤 개정됨",
+        // klaw-verify 교차 검증이 방출하는 kind: 대법원 위임입법 무효 판시(--prec)·
+        // 유권해석↔현행 행정규칙 충돌(--expc, 해석일자 미상 포함).
+        "ultraViresInForce" => "위임입법 무효 판시 조문이 남음",
+        "ultraViresAmendedAfter" => "위임입법 무효 판시 뒤 개정됨",
+        "expcConflictInForce" => "유권해석 충돌 조문이 남음",
+        "expcConflictAmendedAfter" => "유권해석 충돌 뒤 개정됨",
+        "expcConflictDateUnknown" => "유권해석 충돌(해석일자 미상)",
         "itemJump" => "호 번호 건너뜀",
         "paraJump" => "항 번호 건너뜀",
         "effectiveDate" => "시행일 불일치 후보",
@@ -271,6 +278,43 @@ fn fault_grade_rank(label: &str) -> u8 {
     }
 }
 
+/// 등급을 판별할 수 없는 `faults` 항목의 분류 순위.
+/// `fault_grade_rank` 의 미지 등급(4)이나 충돌 분류(1..=4)와 섞이지 않도록 맨 뒤에 둔다.
+const FAULT_RANK_UNGRADED: u8 = 5;
+
+/// `build.json` `faults` 집계 키 `등급/kind` 를 (등급, kind) 로 나눈다.
+/// 등급이 `A`/`B`/`C`/`M` 이고 kind 가 비어 있지 않을 때만 나누며, 슬래시가 없거나
+/// 형식이 어긋나면 등급 없음(`""`)으로 두고 키 전체를 kind 로 본다 (#1184 validNB-2).
+/// 예전 `splitn(2, '/')` 는 슬래시 없는 키에서 키 전체를 등급과 kind 양쪽에 넣어
+/// `등급 kind` 라벨을 중복시키고 rank 4 로 떨어뜨렸다.
+/// 첫 슬래시에서만 나누므로(`split_once`) kind 에 슬래시가 남을 수 있다 — `A/sub/kind` 는
+/// ("A", "sub/kind") 로 분리된다.
+fn split_fault_key(k: &str) -> (&str, &str) {
+    match k.split_once('/') {
+        Some((gr, nm)) if matches!(gr, "A" | "B" | "C" | "M") && !nm.is_empty() => (gr, nm),
+        _ => ("", k),
+    }
+}
+
+/// `faults` 집계값을 (건수, 무효 사유) 로 분류한다 (#1184 validNB-1).
+/// `build.json` 생산자 계약(`validate_count_map`)은 음이 아닌 정수만 허용한다.
+/// - 양의 정수: 건수 그대로, 무효 사유 없음.
+/// - 0: 결함 없음이므로 `None`(표시 제외).
+/// - 음수(비양수): 0 과 구분해 무효 사유를 남기고 1건으로 센다.
+/// - 정수가 아닌 값(문자열·실수·null·불리언·배열·객체): 0 으로 접지 않고 무효 사유를 남긴다.
+///
+/// 무효 항목을 조용히 버리면 `breakdown` 은 비고 `m = Some(0)`·`measured = true` 가 되어
+/// "측정했는데 검출 0건"으로 위장된다. 무효 항목은 1건으로 세어 등급 합계(`a`/`b`/`c`/`m`)와
+/// `breakdown` 합계가 서로 맞도록 한다.
+fn fault_count(v: &Value) -> Option<(i64, Option<String>)> {
+    match v.as_i64() {
+        Some(n) if n > 0 => Some((n, None)),
+        Some(0) => None,
+        Some(n) => Some((1, Some(format!("비양수 집계값 {n}")))),
+        None => Some((1, Some(format!("비정수 집계값 {v}")))),
+    }
+}
+
 struct CorpusDet {
     refs: i64,
     refs_ok: i64,
@@ -287,6 +331,9 @@ struct CorpusDet {
     qty_conflicts: i64,
     def_conflicts: i64,
     farkas_conflicts: i64,
+    /// 등급을 판별할 수 없는 `faults` 항목 건수. 등급 열(`a`..`m`)에는 넣지 않지만
+    /// `total_signals` 에는 포함해 검출 0건으로 묻히지 않게 한다.
+    unranked_faults: i64,
     /// `(rank, label, count)` 목록 (구조 결함 + 충돌·수치·정의·기한)
     breakdown: Vec<(u8, String, i64)>,
 }
@@ -307,6 +354,7 @@ impl CorpusDet {
             + self.b.unwrap_or(0)
             + self.c.unwrap_or(0)
             + self.m.unwrap_or(0)
+            + self.unranked_faults
             + self.conflicts
             + self.qty_conflicts
             + self.def_conflicts
@@ -342,23 +390,44 @@ fn corpus_detection(
     };
 
     let mut fault_a = 0i64;
+    let mut fault_b = 0i64;
+    let mut fault_c = 0i64;
     let mut fault_m = 0i64;
+    let mut fault_unranked = 0i64;
     let mut breakdown: Vec<(u8, String, i64)> = Vec::new();
     if let Some(fmap) = fm {
         for (k, v) in fmap {
-            let n = v.as_i64().unwrap_or(0);
-            if n <= 0 {
+            let Some((n, invalid)) = fault_count(v) else {
                 continue;
-            }
-            let mut sp = k.splitn(2, '/');
-            let gr = sp.next().unwrap_or("");
-            let nm = sp.next().unwrap_or(k);
-            if gr == "A" {
-                fault_a += n;
-            } else if gr == "M" {
-                fault_m += n;
-            }
-            breakdown.push((fault_grade_rank(gr), format!("{gr} {}", kind_name(nm)), n));
+            };
+            let (gr, nm) = split_fault_key(k);
+            let (rank, base) = if gr.is_empty() {
+                fault_unranked += n;
+                (FAULT_RANK_UNGRADED, kind_name(nm).to_string())
+            } else {
+                if gr == "A" {
+                    fault_a += n;
+                } else if gr == "B" {
+                    fault_b += n;
+                } else if gr == "C" {
+                    fault_c += n;
+                } else if gr == "M" {
+                    fault_m += n;
+                }
+                (fault_grade_rank(gr), format!("{gr} {}", kind_name(nm)))
+            };
+            let note = match (gr.is_empty(), invalid) {
+                (true, Some(why)) => format!("등급 표기 없음, {why}"),
+                (true, None) => "등급 표기 없음".to_string(),
+                (false, Some(why)) => why,
+                (false, None) => String::new(),
+            };
+            let label = if note.is_empty() {
+                base
+            } else {
+                format!("{base} ({note})")
+            };
+            breakdown.push((rank, label, n));
         }
     }
 
@@ -366,8 +435,17 @@ fn corpus_detection(
         .and_then(|o| o.get("grade_a"))
         .and_then(Value::as_i64)
         .or_else(|| fm.map(|_| fault_a));
-    let b = m.and_then(|o| o.get("grade_b")).and_then(Value::as_i64);
-    let c_gr = m.and_then(|o| o.get("grade_c")).and_then(Value::as_i64);
+    // B·C 등급도 A·M 과 같이 `faults` 집계로 폴백한다 (#1184 validNB-1).
+    // metrics 행이 없거나 `grade_b`/`grade_c` 가 null 인 코퍼스에 `B/*`·`C/*` faults 만 있으면
+    // b·c 가 None 으로 남아 breakdown 은 비지 않는데 total_signals()==0 이 되는 모순이 생긴다.
+    let b = m
+        .and_then(|o| o.get("grade_b"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_b));
+    let c_gr = m
+        .and_then(|o| o.get("grade_c"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_c));
     let m_gr = m
         .and_then(|o| o.get("grade_m"))
         .and_then(Value::as_i64)
@@ -432,6 +510,7 @@ fn corpus_detection(
         qty_conflicts,
         def_conflicts,
         farkas_conflicts,
+        unranked_faults: fault_unranked,
         breakdown,
     }
 }
@@ -449,6 +528,131 @@ fn fmt_breakdown(items: &[(u8, String, i64)], limit: usize) -> String {
         parts.push(format!("외 {}종", items.len() - limit));
     }
     parts.join(", ")
+}
+
+fn fault_key_rank(k: &str) -> u8 {
+    let (gr, _) = split_fault_key(k);
+    if gr.is_empty() {
+        FAULT_RANK_UNGRADED
+    } else {
+        fault_grade_rank(gr)
+    }
+}
+
+/// "구조 검사별 신호 수" 표를 렌더링한다 (#1184 validNB-1).
+///
+/// `corpus_detection` 의 breakdown 과 같은 입력(`faults`)을 같은 규칙으로 읽어야 한다.
+/// 예전 표는 `splitn(2, '/')` + `unwrap_or(0)` 를 따로 써서 슬래시 없는 키는 등급 열에
+/// kind 원문이 중복되고, 비정수 집계값은 0 으로 침묵하고, 음수는 원문 그대로 표시되며
+/// 합계에서 차감됐다. 이제 `split_fault_key` + `fault_count` 를 재사용해 등급 표기 없음·
+/// 무효 사유 라벨과 건수(무효 항목 1건)를 breakdown 과 일치시킨다.
+/// 코퍼스 수에 따라 열 구성만 달라지고(<=6: 코퍼스별 열, >6: 대분류 4열 + 합계)
+/// 행 라벨·건수 규칙은 두 분기가 공유한다.
+fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> String {
+    let mut cs: Vec<&String> = faults.keys().collect();
+    cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+    // kind별 합계와 무효 사유(중복 제거, 코퍼스 순서 유지).
+    let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
+    let mut kind_notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &cs {
+        if let Some(fm) = faults[*c].as_object() {
+            for (k, v) in fm {
+                let Some((n, invalid)) = fault_count(v) else {
+                    continue;
+                };
+                *kind_totals.entry(k.clone()).or_insert(0) += n;
+                if let Some(why) = invalid {
+                    let notes = kind_notes.entry(k.clone()).or_default();
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
+            }
+        }
+    }
+    let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
+    kinds.sort_by(|a, b| {
+        fault_key_rank(&a.0)
+            .cmp(&fault_key_rank(&b.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    // (등급 열, 검사 열): breakdown 라벨과 같은 사유 표기를 쓴다.
+    let label_of = |k: &String| -> (String, String) {
+        let (gr, nm) = split_fault_key(k);
+        let mut notes: Vec<String> = Vec::new();
+        if gr.is_empty() {
+            notes.push("등급 표기 없음".to_string());
+        }
+        if let Some(invalid) = kind_notes.get(k) {
+            notes.extend(invalid.iter().cloned());
+        }
+        let base = kind_name(nm).to_string();
+        let label = if notes.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", notes.join(", "))
+        };
+        (gr.to_string(), esc(&label))
+    };
+    let cell_of = |c: &String, k: &String| -> i64 {
+        faults[c]
+            .as_object()
+            .and_then(|m| m.get(k))
+            .and_then(|v| fault_count(v))
+            .map(|(n, _)| n)
+            .unwrap_or(0)
+    };
+    if cs.len() <= 6 {
+        let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
+        for c in &cs {
+            head.push(corpus_name(c).into());
+        }
+        let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
+        let mut frows = Vec::new();
+        for (k, _) in &kinds {
+            let (gr, label) = label_of(k);
+            let mut row = vec![gr, label];
+            for c in &cs {
+                row.push(fmt_comma(cell_of(c, k)));
+            }
+            frows.push(row);
+        }
+        let right: Vec<usize> = (2..2 + cs.len()).collect();
+        table(&head_refs, &frows, &right)
+    } else {
+        // 코퍼스가 많을 때는 문서 대분류 4열 + 합계로 묶어 가로 폭발을 막는다.
+        let mut frows = Vec::new();
+        for (k, tot) in &kinds {
+            let (gr, label) = label_of(k);
+            let mut buckets = [0i64; 4];
+            for c in &cs {
+                buckets[macro_bucket(c)] += cell_of(c, k);
+            }
+            frows.push(vec![
+                gr,
+                label,
+                fmt_comma(buckets[0]),
+                fmt_comma(buckets[1]),
+                fmt_comma(buckets[2]),
+                fmt_comma(buckets[3]),
+                fmt_comma(*tot),
+            ]);
+        }
+        table(
+            &[
+                "등급",
+                "검사",
+                "법령·자치법규",
+                "결정·판례·해석·심판",
+                "기관·별표·조약",
+                "시행일·관계·용어",
+                "합계",
+            ],
+            &frows,
+            &[2, 3, 4, 5, 6],
+        )
+    }
 }
 
 fn render_doc_group_summary(
@@ -2100,91 +2304,9 @@ pub fn render(
             }
 
             if let Some(faults) = build_faults {
-                let mut cs: Vec<&String> = faults.keys().collect();
-                cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
-                let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
-                for c in &cs {
-                    if let Some(fm) = faults[*c].as_object() {
-                        for (k, v) in fm {
-                            *kind_totals.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
-                kinds.sort_by(|a, b| {
-                    let ga = a.0.chars().next().unwrap_or('Z');
-                    let gb = b.0.chars().next().unwrap_or('Z');
-                    ga.cmp(&gb)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
                 out_parts.push("### 구조 검사별 신호 수".into());
-                if cs.len() <= 6 {
-                    let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
-                    for c in &cs {
-                        head.push(corpus_name(c).into());
-                    }
-                    let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
-                    let mut frows = Vec::new();
-                    for (k, _) in &kinds {
-                        let mut sp = k.splitn(2, '/');
-                        let gr = sp.next().unwrap_or("");
-                        let nm = sp.next().unwrap_or(k);
-                        let mut row = vec![gr.to_string(), kind_name(nm).to_string()];
-                        for c in &cs {
-                            let n = faults[*c]
-                                .as_object()
-                                .and_then(|m| m.get(k))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            row.push(fmt_comma(n));
-                        }
-                        frows.push(row);
-                    }
-                    let right: Vec<usize> = (2..2 + cs.len()).collect();
-                    out_parts.push(table(&head_refs, &frows, &right));
-                } else {
-                    // 코퍼스가 많을 때는 문서 대분류 4열 + 합계로 묶어 가로 폭발을 막는다.
-                    let mut frows = Vec::new();
-                    for (k, tot) in &kinds {
-                        let mut sp = k.splitn(2, '/');
-                        let gr = sp.next().unwrap_or("");
-                        let nm = sp.next().unwrap_or(k);
-                        let mut buckets = [0i64; 4];
-                        for c in &cs {
-                            let n = faults[*c]
-                                .as_object()
-                                .and_then(|m| m.get(k))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            buckets[macro_bucket(c)] += n;
-                        }
-                        frows.push(vec![
-                            gr.to_string(),
-                            kind_name(nm).to_string(),
-                            fmt_comma(buckets[0]),
-                            fmt_comma(buckets[1]),
-                            fmt_comma(buckets[2]),
-                            fmt_comma(buckets[3]),
-                            fmt_comma(*tot),
-                        ]);
-                    }
-                    out_parts.push(table(
-                        &[
-                            "등급",
-                            "검사",
-                            "법령·자치법규",
-                            "결정·판례·해석·심판",
-                            "기관·별표·조약",
-                            "시행일·관계·용어",
-                            "합계",
-                        ],
-                        &frows,
-                        &[2, 3, 4, 5, 6],
-                    ));
-                }
+                out_parts.push(render_structure_fault_table(faults));
             }
-
             if let Some(levels) = build.get("levels").and_then(Value::as_object) {
                 let mut body = Vec::new();
                 let mut cs: Vec<&String> = levels.keys().collect();
@@ -3251,6 +3373,708 @@ mod tests {
         assert_eq!(doc_group("ttSpecialDecc").name, "특별행정심판례");
         assert_eq!(kind_name("addendumDateClash"), "부칙 시행일 충돌 후보");
         assert_eq!(kind_name("validityExpired"), "유효기간 만료 조문");
+    }
+
+    #[test]
+    fn m2s3c_kind_name_syncs_ultra_vires_and_expc_conflict_kinds() {
+        // klaw-verify#98 대법원 위임입법 무효 판시 계열과 #101 유권해석↔현행 행정규칙 충돌 계열
+        // (해석일자 미상 포함)이 방출하는 kind 문자열. 표시 라벨이 없으면 보고서에 영문 원문이 노출된다.
+        let cases = [
+            ("ultraViresInForce", "위임입법 무효 판시 조문이 남음"),
+            ("ultraViresAmendedAfter", "위임입법 무효 판시 뒤 개정됨"),
+            ("expcConflictInForce", "유권해석 충돌 조문이 남음"),
+            ("expcConflictAmendedAfter", "유권해석 충돌 뒤 개정됨"),
+            ("expcConflictDateUnknown", "유권해석 충돌(해석일자 미상)"),
+        ];
+        for (raw, label) in cases {
+            assert_eq!(kind_name(raw), label, "kind_name({raw})");
+            assert_ne!(kind_name(raw), raw, "미매핑 kind가 원문 그대로 노출됨: {raw}");
+        }
+        // 음성 대조: 대소문자가 어긋난 kind 는 조용히 라벨로 덮지 않고 원문 폴백을 유지한다.
+        assert_eq!(kind_name("ultraviresInForce"), "ultraviresInForce");
+        assert_eq!(kind_name("expcConflictInforce"), "expcConflictInforce");
+        assert_eq!(kind_name("ultraViresInForcex"), "ultraViresInForcex");
+        // 기존 위헌 결정 계열 라벨은 그대로다.
+        assert_eq!(kind_name("unconstitutionalInForce"), "위헌 결정 조문이 남음");
+        assert_eq!(kind_name("unconstitutionalAmendedAfter"), "위헌 결정 뒤 개정됨");
+    }
+
+    #[test]
+    fn m2s3c_corpus_detection_breakdown_uses_new_kind_labels() {
+        // build.json faults 집계 키 `등급/kind` 가 보고서 분류표에서 한국어 라벨로 집계된다.
+        let faults = json!({
+            "M/ultraViresInForce": 2,
+            "M/ultraViresAmendedAfter": 1,
+            "M/expcConflictInForce": 3,
+            "M/expcConflictAmendedAfter": 1,
+            "M/expcConflictDateUnknown": 4,
+        });
+        let mut bf = serde_json::Map::new();
+        bf.insert("prec".into(), faults.clone());
+        bf.insert("expc".into(), faults);
+        // 정확한 항목·순서·건수(INV-03, #1184 validNB-3): 모두 등급 M(rank 3),
+        // 건수 내림차순, 동률은 라벨 오름차순.
+        let expected: Vec<(u8, String, i64)> = vec![
+            (3, "M 유권해석 충돌(해석일자 미상)".into(), 4),
+            (3, "M 유권해석 충돌 조문이 남음".into(), 3),
+            (3, "M 위임입법 무효 판시 조문이 남음".into(), 2),
+            (3, "M 위임입법 무효 판시 뒤 개정됨".into(), 1),
+            (3, "M 유권해석 충돌 뒤 개정됨".into(), 1),
+        ];
+        // prec·expc 두 코퍼스 모두 같은 집계가 나와야 한다(대조 쌍).
+        for corpus in ["prec", "expc"] {
+            let d = corpus_detection(corpus, None, Some(&bf));
+            assert_eq!(d.breakdown.len(), 5, "{corpus}: 분류표 항목 수");
+            assert_eq!(d.breakdown, expected, "{corpus}: 분류표 항목·순서·건수");
+            assert!(
+                !d.breakdown
+                    .iter()
+                    .any(|(_, l, _)| l.contains("ultraVires") || l.contains("expcConflict")),
+                "{corpus}: 영문 kind 원문이 분류표에 노출됨: {:?}",
+                d.breakdown
+            );
+            // 합계 보존(INV-02): 등급 M 합계는 11건이고 breakdown 합과 같다.
+            assert_eq!(d.m, Some(11), "{corpus}: 등급 M 합계");
+            assert_eq!(
+                d.m,
+                Some(d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>()),
+                "{corpus}: m 집계와 breakdown 합 정합"
+            );
+            assert_eq!(d.a, Some(0), "{corpus}: 등급 A 는 없다");
+            assert_eq!(d.total_signals(), 11, "{corpus}: 검출 신호 합");
+        }
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_breakdown_flags_invalid_fault_counts() {
+        // #1184 validNB-1: 비정수·비양수 집계값을 `as_i64().unwrap_or(0)` + `n <= 0` 으로
+        // 접어 버리면 breakdown 은 비고 m=Some(0)·measured=true 가 되어 "측정했는데 검출
+        // 0건"으로 위장된다. 무효 값은 종류별 사유와 함께 1건으로 명시하고, m 합계와
+        // breakdown 합을 서로 맞춘다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "M/ultraViresInForce": "2",        // 비정수: 문자열
+                "M/ultraViresAmendedAfter": 1.5,  // 비정수: 실수
+                "M/expcConflictInForce": -3,      // 비양수: 음수
+                "M/expcConflictAmendedAfter": null, // 비정수: null
+                "M/expcConflictDateUnknown": 0,   // 0 은 결함 없음(정상 제외)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        // 0 은 제외하고 무효 4건만 각 1건씩 명시적으로 남는다(모두 rank 3, 건수 1 → 라벨 오름차순).
+        let expected: Vec<(u8, String, i64)> = vec![
+            (
+                3,
+                "M 위임입법 무효 판시 뒤 개정됨 (비정수 집계값 1.5)".into(),
+                1,
+            ),
+            (
+                3,
+                "M 위임입법 무효 판시 조문이 남음 (비정수 집계값 \"2\")".into(),
+                1,
+            ),
+            (
+                3,
+                "M 유권해석 충돌 뒤 개정됨 (비정수 집계값 null)".into(),
+                1,
+            ),
+            (
+                3,
+                "M 유권해석 충돌 조문이 남음 (비양수 집계값 -3)".into(),
+                1,
+            ),
+        ];
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // m 집계·표시와 breakdown 합이 정합한다: 무효 항목도 건수 1 로 m 에 포함.
+        assert_eq!(d.m, Some(4));
+        assert_eq!(
+            d.m,
+            Some(d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>())
+        );
+        assert_eq!(d.total_signals(), 4, "검출 0건으로 묻히지 않는다");
+
+        // 양성 대조: 정상 양의 정수만 있으면 기존처럼 건수를 그대로 쓴다.
+        let mut ok = serde_json::Map::new();
+        ok.insert(
+            "prec".into(),
+            json!({"M/ultraViresInForce": 2, "M/expcConflictInForce": 3}),
+        );
+        let d_ok = corpus_detection("prec", None, Some(&ok));
+        assert_eq!(d_ok.breakdown.len(), 2);
+        assert_eq!(d_ok.m, Some(5));
+        assert_eq!(d_ok.total_signals(), 5);
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_bc_grade_faults_fallback_without_metrics() {
+        // #1184 validNB-1: `a`·`m` 만 faults 집계 폴백이 있고 `b`·`c` 에는 없으면, metrics 행이
+        // 없거나 grade_b/grade_c 가 null 인 코퍼스에 `B/*`·`C/*` faults 만 있을 때 breakdown 은
+        // 비어 있지 않은데 total_signals()==0 이 되는 모순이 생긴다. B·C 도 faults 집계로
+        // 폴백해 breakdown 합과 total_signals() 가 서로 맞도록 한다(INV-10 음성 단언).
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": 2,
+                "B/deletedArticle": 1,
+                "C/danglingPara": 3,
+                "C/unconstitutionalInForce": 4,
+            }),
+        );
+        let expected: Vec<(u8, String, i64)> = vec![
+            (1, "B 없는 조 인용".into(), 2),
+            (1, "B 삭제된 조 인용".into(), 1),
+            (2, "C 위헌 결정 조문이 남음".into(), 4),
+            (2, "C 없는 항 인용".into(), 3),
+        ];
+        let breakdown_sum: i64 = expected.iter().map(|(_, _, n)| *n).sum();
+        assert_eq!(breakdown_sum, 10);
+
+        // ① metrics 행 자체가 없는 코퍼스
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        assert_eq!(d.a, Some(0), "A/* 키가 없으면 0");
+        assert_eq!(d.b, Some(3), "B 등급 합 = B/* faults 합");
+        assert_eq!(d.c, Some(7), "C 등급 합 = C/* faults 합");
+        assert_eq!(d.m, Some(0), "M/* 키가 없으면 0");
+        assert_eq!(
+            d.total_signals(),
+            breakdown_sum,
+            "총 신호 수 = breakdown 합"
+        );
+        assert!(
+            d.total_signals() > 0,
+            "breakdown 이 비지 않는데 0건이면 안 된다"
+        );
+
+        // ② metrics 행은 있으나 grade_b/grade_c 가 null 인 코퍼스 — 같은 폴백이 적용된다.
+        let mut metrics_null = serde_json::Map::new();
+        metrics_null.insert(
+            "prec".into(),
+            json!({
+                "laws": 50,
+                "refs": 100,
+                "refs_ok": 90,
+                "units": 20,
+                "parsed": 18,
+                "grade_a": null,
+                "grade_b": null,
+                "grade_c": null,
+                "grade_m": null,
+            }),
+        );
+        let d_null = corpus_detection("prec", Some(&metrics_null), Some(&bf));
+        assert!(d_null.detection_measured());
+        assert_eq!(d_null.breakdown, expected, "breakdown 은 ①과 같다");
+        assert_eq!(d_null.a, Some(0));
+        assert_eq!(d_null.b, Some(3), "grade_b null → faults B 합 폴백");
+        assert_eq!(d_null.c, Some(7), "grade_c null → faults C 합 폴백");
+        assert_eq!(d_null.m, Some(0));
+        assert_eq!(d_null.total_signals(), breakdown_sum);
+        assert!(
+            d_null.has_refs && d_null.has_parse,
+            "metrics 행의 refs·parse 지표도 읽힌다"
+        );
+
+        // ③ 양성 대조: metrics 의 grade_b/grade_c 가 숫자면 metrics 값이 우선한다.
+        let mut metrics_full = serde_json::Map::new();
+        metrics_full.insert(
+            "prec".into(),
+            json!({"grade_a": 0, "grade_b": 9, "grade_c": 11, "grade_m": 0}),
+        );
+        let d_full = corpus_detection("prec", Some(&metrics_full), Some(&bf));
+        assert_eq!(d_full.b, Some(9), "metrics grade_b 우선");
+        assert_eq!(d_full.c, Some(11), "metrics grade_c 우선");
+        assert_eq!(d_full.total_signals(), 20, "metrics 값(9+11)이 신호 합이다");
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_a_grade_invalid_fault_counts() {
+        // #1184 validNB-2: 기존 NB1 테스트는 무효 집계값 fixture 가 모두 `M/*` 키뿐이라
+        // `A/*` 키의 무효값 처리 변이(무효 A 값을 fault_a 누적에서 빼는 등)가 SURVIVED 했다.
+        // A 등급의 비정수·비양수 집계값도 M 과 같은 사유 라벨로 1건씩 세어 `a` 합계와
+        // breakdown 합, total_signals() 가 서로 맞는지 음성/양성 쌍으로 고정한다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "A/danglingArticle": "2",   // 비정수: 문자열
+                "A/deletedArticle": 1.5,    // 비정수: 실수
+                "A/danglingPara": -3,       // 비양수: 음수
+                "A/danglingItem": null,     // 비정수: null
+                "A/citeOrder": 0,           // 0 은 결함 없음(정상 제외)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        let expected: Vec<(u8, String, i64)> = vec![
+            (0, "A 삭제된 조 인용 (비정수 집계값 1.5)".into(), 1),
+            (0, "A 없는 조 인용 (비정수 집계값 \"2\")".into(), 1),
+            (0, "A 없는 항 인용 (비양수 집계값 -3)".into(), 1),
+            (0, "A 없는 호 인용 (비정수 집계값 null)".into(), 1),
+        ];
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // 무효 A 값을 버리거나 fault_a 누적에서 빼면 여기서 깨진다.
+        assert_eq!(d.a, Some(4), "무효 A 4건도 1건씩 a 에 포함");
+        assert_eq!(
+            d.a,
+            Some(d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>()),
+            "a 집계와 breakdown 합 정합"
+        );
+        assert_eq!(d.b, Some(0), "B/* 키가 없다");
+        assert_eq!(d.c, Some(0), "C/* 키가 없다");
+        assert_eq!(d.m, Some(0), "M/* 키가 없다");
+        assert_eq!(d.unranked_faults, 0);
+        assert_eq!(d.total_signals(), 4, "검출 0건으로 묻히지 않는다");
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비정수 집계값")),
+            "비정수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비양수 집계값")),
+            "비양수 사유 라벨: {:?}",
+            d.breakdown
+        );
+
+        // 양성 대조 ①: 정상 정수 A 값은 건수를 그대로 쓴다.
+        let mut ok = serde_json::Map::new();
+        ok.insert("prec".into(), json!({"A/danglingArticle": 3}));
+        let d_ok = corpus_detection("prec", None, Some(&ok));
+        assert_eq!(d_ok.breakdown, vec![(0, "A 없는 조 인용".to_string(), 3)]);
+        assert_eq!(d_ok.a, Some(3));
+        assert_eq!(d_ok.total_signals(), 3);
+
+        // 양성 대조 ②: 정상 A 값과 무효 A 값이 섞여도 a = 정상 건수 + 무효 항목 수 로 정합한다.
+        let mut mixed = serde_json::Map::new();
+        mixed.insert(
+            "prec".into(),
+            json!({"A/danglingArticle": 3, "A/danglingPara": -1}),
+        );
+        let d_mixed = corpus_detection("prec", None, Some(&mixed));
+        assert_eq!(
+            d_mixed.breakdown,
+            vec![
+                (0, "A 없는 조 인용".to_string(), 3),
+                (0, "A 없는 항 인용 (비양수 집계값 -1)".to_string(), 1),
+            ]
+        );
+        assert_eq!(d_mixed.a, Some(4), "정상 3건 + 무효 1건");
+        assert_eq!(d_mixed.total_signals(), 4);
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_bc_grade_invalid_fault_counts() {
+        // #1184 validNB-1: 기존 NB1 테스트의 무효 집계값 fixture 는 `M/*`, A 등급 테스트는
+        // `A/*` 키뿐이라 `B/*`·`C/*` 키의 무효값 처리 변이(무효 항목을 fault_b/fault_c 누적에서
+        // 빼는 등)가 SURVIVED 했다. B·C 등급도 M·A 와 같은 사유 라벨로 1건씩 세어 b·c 합계와
+        // breakdown 합, total_signals() 가 서로 맞는지 음성/양성 쌍으로 고정한다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": "2",       // 비정수: 문자열
+                "B/deletedArticle": 1.5,        // 비정수: 실수
+                "B/danglingPara": -3,           // 비양수: 음수
+                "C/danglingPara": null,         // 비정수: null
+                "C/unconstitutionalInForce": 0, // 0 은 결함 없음(정상 제외)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        // 0 은 제외하고 무효 4건만 각 1건씩 명시적으로 남는다(rank 1 B 3건 → 라벨 오름차순, rank 2 C 1건).
+        let expected: Vec<(u8, String, i64)> = vec![
+            (1, "B 삭제된 조 인용 (비정수 집계값 1.5)".into(), 1),
+            (1, "B 없는 조 인용 (비정수 집계값 \"2\")".into(), 1),
+            (1, "B 없는 항 인용 (비양수 집계값 -3)".into(), 1),
+            (2, "C 없는 항 인용 (비정수 집계값 null)".into(), 1),
+        ];
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // 무효 B/C 값을 버리거나 fault_b/fault_c 누적에서 빼면 여기서 깨진다.
+        assert_eq!(d.b, Some(3), "무효 B 3건도 1건씩 b 에 포함");
+        assert_eq!(d.c, Some(1), "무효 C 1건도 1건씩 c 에 포함");
+        assert_eq!(
+            d.b.unwrap_or(0) + d.c.unwrap_or(0),
+            d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>(),
+            "b·c 합계와 breakdown 합 정합"
+        );
+        assert_eq!(d.a, Some(0), "A/* 키가 없다");
+        assert_eq!(d.m, Some(0), "M/* 키가 없다");
+        assert_eq!(d.unranked_faults, 0);
+        assert_eq!(d.total_signals(), 4, "검출 0건으로 묻히지 않는다");
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비정수 집계값")),
+            "비정수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비양수 집계값")),
+            "비양수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            !d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("unconstitutionalInForce")),
+            "0 은 결함 없음으로 제외: {:?}",
+            d.breakdown
+        );
+
+        // 양성 대조 ①: 정상 정수 B·C 값은 건수를 그대로 쓴다.
+        let mut ok = serde_json::Map::new();
+        ok.insert(
+            "prec".into(),
+            json!({"B/danglingArticle": 2, "C/danglingPara": 3}),
+        );
+        let d_ok = corpus_detection("prec", None, Some(&ok));
+        assert_eq!(
+            d_ok.breakdown,
+            vec![
+                (1, "B 없는 조 인용".to_string(), 2),
+                (2, "C 없는 항 인용".to_string(), 3),
+            ]
+        );
+        assert_eq!(d_ok.b, Some(2));
+        assert_eq!(d_ok.c, Some(3));
+        assert_eq!(d_ok.a, Some(0));
+        assert_eq!(d_ok.m, Some(0));
+        assert_eq!(d_ok.total_signals(), 5);
+
+        // 양성 대조 ②: 정상 B·C 값과 무효 B·C 값이 섞여도 b·c = 정상 건수 + 무효 항목 수 로 정합한다.
+        let mut mixed = serde_json::Map::new();
+        mixed.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": 2,
+                "B/danglingPara": -1,
+                "C/danglingPara": 3,
+                "C/unconstitutionalInForce": "4",
+            }),
+        );
+        let d_mixed = corpus_detection("prec", None, Some(&mixed));
+        assert_eq!(
+            d_mixed.breakdown,
+            vec![
+                (1, "B 없는 조 인용".to_string(), 2),
+                (1, "B 없는 항 인용 (비양수 집계값 -1)".to_string(), 1),
+                (2, "C 없는 항 인용".to_string(), 3),
+                (
+                    2,
+                    "C 위헌 결정 조문이 남음 (비정수 집계값 \"4\")".to_string(),
+                    1
+                ),
+            ]
+        );
+        assert_eq!(d_mixed.b, Some(3), "정상 B 2건 + 무효 B 1건");
+        assert_eq!(d_mixed.c, Some(4), "정상 C 3건 + 무효 C 1건");
+        assert_eq!(d_mixed.total_signals(), 7);
+
+        // 양성 대조 ③: metrics 의 grade_b/grade_c 가 숫자면 무효 faults 보다 metrics 값이 우선한다.
+        let mut metrics_num = serde_json::Map::new();
+        metrics_num.insert(
+            "prec".into(),
+            json!({"grade_a": 0, "grade_b": 9, "grade_c": 11, "grade_m": 0}),
+        );
+        let d_num = corpus_detection("prec", Some(&metrics_num), Some(&bf));
+        assert_eq!(d_num.b, Some(9), "metrics grade_b 우선");
+        assert_eq!(d_num.c, Some(11), "metrics grade_c 우선");
+        assert_eq!(d_num.total_signals(), 20, "metrics 값(9+11)이 신호 합이다");
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_slashless_fault_key_is_not_misread_as_grade() {
+        // #1184 validNB-2: `splitn(2, '/')` 은 슬래시 없는 키의 전체 문자열을 등급과 kind
+        // 양쪽에 넣어 `등급 kind` 라벨을 중복시키고 rank 4 로 떨어뜨렸다. `split_once('/')`
+        // 로 안전 분리해 등급 없는 키는 종류 라벨만 쓰고 전용 순위(FAULT_RANK_UNGRADED)로 둔다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "M/ultraViresAmendedAfter": 1,     // 정상 키(양성 대조)
+                "ultraViresInForce": 2,            // 슬래시 없음 → 등급 표기 없음
+                "Q/expcConflictInForce": 3,        // 미지 등급 → 등급 표기 없음
+                "A/": 4,                           // 빈 kind → 등급 표기 없음
+                "expcConflictDateUnknown": true,   // 슬래시 없음 + 비정수 → 두 사유 표시
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        let expected: Vec<(u8, String, i64)> = vec![
+            (3, "M 위임입법 무효 판시 뒤 개정됨".into(), 1),
+            (FAULT_RANK_UNGRADED, "A/ (등급 표기 없음)".into(), 4),
+            (
+                FAULT_RANK_UNGRADED,
+                "Q/expcConflictInForce (등급 표기 없음)".into(),
+                3,
+            ),
+            (
+                FAULT_RANK_UNGRADED,
+                "위임입법 무효 판시 조문이 남음 (등급 표기 없음)".into(),
+                2,
+            ),
+            (
+                FAULT_RANK_UNGRADED,
+                "유권해석 충돌(해석일자 미상) (등급 표기 없음, 비정수 집계값 true)".into(),
+                1,
+            ),
+        ];
+        assert_eq!(d.breakdown.len(), 5, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // 등급 중복·rank 4 폴백이 없다.
+        assert!(
+            d.breakdown.iter().all(|(r, l, _)| *r == 3
+                || *r == FAULT_RANK_UNGRADED && !l.starts_with("ultraViresInForce ")),
+            "{:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown.iter().all(|(r, _, _)| *r != 4),
+            "rank 4 폴백: {:?}",
+            d.breakdown
+        );
+        // 등급 합계는 정상 등급 M 키만 센다(1). 등급 없는 10건은 unranked 로 분리하되
+        // 검출 신호 합에는 포함해 "검출 0건"으로 묻히지 않게 한다.
+        assert_eq!(d.m, Some(1));
+        assert_eq!(d.a, Some(0));
+        assert_eq!(d.unranked_faults, 10);
+        assert_eq!(d.total_signals(), 11);
+
+        // 슬래시 없는 키만 있는 코퍼스도 미측정/검출 0건으로 위장되지 않는다.
+        let mut only = serde_json::Map::new();
+        only.insert("prec".into(), json!({"danglingArticle": 2}));
+        let d_only = corpus_detection("prec", None, Some(&only));
+        assert!(d_only.detection_measured());
+        assert_eq!(
+            d_only.breakdown,
+            vec![(
+                FAULT_RANK_UNGRADED,
+                "없는 조 인용 (등급 표기 없음)".to_string(),
+                2
+            )]
+        );
+        assert_eq!(d_only.m, Some(0));
+        assert_eq!(d_only.a, Some(0));
+        assert_eq!(d_only.total_signals(), 2);
+    }
+
+    #[test]
+    fn issue_1184_split_fault_key_splits_only_on_first_slash() {
+        // #1184 validNB-2: `split_fault_key` 는 `split_once('/')` 규약이라 첫 슬래시에서만
+        // 나눈다. `A/sub/kind` 는 ("A", "sub/kind") 로 분리되어 등급 A 합계에 들어가고,
+        // `rsplit_once('/')` 로 바꾸면 첫 조각이 "A/sub" 가 되어 등급을 못 알아보고
+        // 등급 표기 없음·rank 5 로 떨어진다(변이 사살용 고정).
+        assert_eq!(split_fault_key("A/sub/kind"), ("A", "sub/kind"));
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "A/sub/kind": 2,        // 다중 슬래시: 첫 슬래시에서만 분리
+                "B/danglingArticle": 1, // 정상 키(양성 대조)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        // rank 0(건수 2), rank 1(건수 1) 순.
+        assert_eq!(
+            d.breakdown,
+            vec![
+                (0, "A sub/kind".to_string(), 2),
+                (1, "B 없는 조 인용".to_string(), 1),
+            ]
+        );
+        assert_eq!(d.a, Some(2), "A/sub/kind 는 등급 A 합계에 포함");
+        assert_eq!(d.b, Some(1));
+        assert_eq!(d.unranked_faults, 0, "등급 없음으로 빠지지 않는다");
+        assert_eq!(d.total_signals(), 3);
+        assert!(d.detection_measured());
+        // rank 5(등급 없음)·rank 4 폴백도 아니다.
+        assert!(
+            d.breakdown
+                .iter()
+                .all(|(r, _, _)| *r != FAULT_RANK_UNGRADED && *r != 4),
+            "{:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .all(|(_, l, _)| !l.contains("등급 표기 없음")),
+            "{:?}",
+            d.breakdown
+        );
+
+        // 음성 대조: 등급이 아닌 첫 조각(미지 등급)은 첫 슬래시 기준으로도 등급 없음이다.
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("prec".into(), json!({"Q/sub/kind": 1}));
+        let d_unknown = corpus_detection("prec", None, Some(&unknown));
+        assert_eq!(d_unknown.unranked_faults, 1);
+        assert_eq!(
+            d_unknown.breakdown,
+            vec![(
+                FAULT_RANK_UNGRADED,
+                "Q/sub/kind (등급 표기 없음)".to_string(),
+                1
+            )]
+        );
+    }
+
+    #[test]
+    fn issue_1184_structure_table_matches_breakdown_for_invalid_faults() {
+        // #1184 validNB-1 (적대 검증 2/2) + 재검증 validNB-1/2:
+        // "구조 검사별 신호 수" 표는 breakdown 과 같은 faults 입력을 같은 규칙으로 읽어야 한다.
+        // 1) 슬래시 없는 키·비정수·음수에서 표 행이 breakdown 라벨·건수와 일치하고,
+        // 2) 집계값 0 인 키(`fault_count == None`)는 breakdown 과 같이 표 행에서 제외되며(M10),
+        // 3) 행 정렬 순서가 `A(0) -> B(1) -> C(2) -> M(3) -> 등급 표기 없음(5)` rank 순서를 따른다(M4/M9b).
+        let prec_faults = json!({
+            "M/ultraViresInForce": 1,
+            "ultraViresAmendedAfter": 2,        // 슬래시 없음 (rank 5)
+            "Q/expcConflictDateUnknown": 5,     // 미지 등급 (rank 5: M 보다 뒤, 사전순 Q 가 M 보다 뒤여도 A/C 와 섞이지 않음)
+            "A/": 4,                            // 빈 kind (rank 5: 사전순 'A' 가 'M' 보다 앞이지만 rank 5 라 맨 뒤)
+            "M/expcConflictInForce": "3",       // 비정수 (rank 3)
+            "M/expcConflictAmendedAfter": -4,   // 음수 (rank 3)
+            "M/unconstitutionalInForce": 0,     // 0 은 결함 없음(breakdown 과 동일하게 표 행 제외)
+        });
+        let mut bf = serde_json::Map::new();
+        bf.insert("prec".into(), prec_faults.clone());
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.breakdown.contains(&(
+            3,
+            "M 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\")".to_string(),
+            1
+        )));
+        assert!(d.breakdown.contains(&(
+            3,
+            "M 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4)".to_string(),
+            1
+        )));
+        assert!(d.breakdown.contains(&(
+            FAULT_RANK_UNGRADED,
+            "위임입법 무효 판시 뒤 개정됨 (등급 표기 없음)".to_string(),
+            2
+        )));
+        assert!(
+            !d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("위헌 결정 조문이 남음")),
+            "0건 키는 breakdown 에서 제외됨: {:?}",
+            d.breakdown
+        );
+        // <=6 코퍼스 분기: 0건 키 제외 + 정확한 행 순서(rank 3 M 3행 -> rank 5 등급 없음 3행).
+        let table_small = render_structure_fault_table(&bf);
+        let small_rows: Vec<&str> = table_small.lines().skip(2).collect();
+        assert_eq!(
+            small_rows,
+            vec![
+                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 1 |",
+                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 1 |",
+                "| M | 위임입법 무효 판시 조문이 남음 | 1 |",
+                "|  | Q/expcConflictDateUnknown (등급 표기 없음) | 5 |",
+                "|  | A/ (등급 표기 없음) | 4 |",
+                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 2 |",
+            ],
+            "<=6 분기 정확한 행 순서·0건 제외 단언: {table_small}"
+        );
+        assert!(
+            !table_small.contains("위헌 결정 조문이 남음"),
+            "0건 키가 구조 검사 표에 0행으로 노출되면 안 된다: {table_small}"
+        );
+        assert!(
+            !table_small.contains("ultraViresAmendedAfter"),
+            "kind 원문이 등급 열에 중복됨: {table_small}"
+        );
+        assert!(!table_small.contains("| -4 |"), "{table_small}");
+        // 표 건수 합 == breakdown 합 (INV-02 정합).
+        let table_sum: i64 = small_rows
+            .iter()
+            .filter_map(|l| l.rsplit('|').nth(1))
+            .filter_map(|c| c.trim().parse::<i64>().ok())
+            .sum();
+        assert_eq!(
+            table_sum,
+            d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>(),
+            "{table_small}"
+        );
+        // 미지 등급 rank 4 키와의 순서 구분(M4 사살): 비표준 rank 4 와 등급 없음(rank 5)이 섞이지 않고,
+        // A(0) -> B(1) -> C(2) -> M(3) -> 등급 없음(5) 순서가 >6 코퍼스 분기에서도 그대로 유지된다.
+        let mut bf_many = bf.clone();
+        for c in ["law", "ordin", "admrul"] {
+            bf_many.insert(c.into(), json!({"A/danglingArticle": 1, "C/citeOrder": 0}));
+        }
+        for c in ["detc", "expc", "decc"] {
+            bf_many.insert(c.into(), json!({"B/deletedArticle": 1}));
+        }
+        let table_big = render_structure_fault_table(&bf_many);
+        let big_rows: Vec<&str> = table_big.lines().skip(2).collect();
+        assert_eq!(
+            big_rows,
+            vec![
+                "| A | 없는 조 인용 | 3 | 0 | 0 | 0 | 3 |",
+                "| B | 삭제된 조 인용 | 0 | 3 | 0 | 0 | 3 |",
+                "| M | 유권해석 충돌 뒤 개정됨 (비양수 집계값 -4) | 0 | 1 | 0 | 0 | 1 |",
+                "| M | 유권해석 충돌 조문이 남음 (비정수 집계값 \"3\") | 0 | 1 | 0 | 0 | 1 |",
+                "| M | 위임입법 무효 판시 조문이 남음 | 0 | 1 | 0 | 0 | 1 |",
+                "|  | Q/expcConflictDateUnknown (등급 표기 없음) | 0 | 5 | 0 | 0 | 5 |",
+                "|  | A/ (등급 표기 없음) | 0 | 4 | 0 | 0 | 4 |",
+                "|  | 위임입법 무효 판시 뒤 개정됨 (등급 표기 없음) | 0 | 2 | 0 | 0 | 2 |",
+            ],
+            ">6 분기 정확한 행 순서·0건 제외 단언: {table_big}"
+        );
+        assert!(
+            !table_big.contains("인용 순서 역전") && !table_big.contains("위헌 결정 조문이 남음"),
+            "0건 키는 >6 분기에서도 제외되어야 한다: {table_big}"
+        );
+        assert!(!table_big.contains("ultraViresAmendedAfter"), "{table_big}");
+
+        assert_eq!(fault_key_rank("A/danglingArticle"), 0);
+        assert_eq!(fault_key_rank("B/deletedArticle"), 1);
+        assert_eq!(fault_key_rank("C/citeOrder"), 2);
+        assert_eq!(fault_key_rank("M/ultraViresInForce"), 3);
+        assert_eq!(
+            fault_key_rank("ultraViresAmendedAfter"),
+            FAULT_RANK_UNGRADED,
+            "슬래시 없는 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_eq!(
+            fault_key_rank("Q/expcConflictDateUnknown"),
+            FAULT_RANK_UNGRADED,
+            "미지 등급 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_eq!(
+            fault_key_rank("A/"),
+            FAULT_RANK_UNGRADED,
+            "빈 kind 키는 rank 4 폴백이 아니라 전용 FAULT_RANK_UNGRADED(5)"
+        );
+        assert_ne!(
+            fault_key_rank("ultraViresAmendedAfter"),
+            fault_grade_rank("Z"),
+            "rank 4(기한 모순/미지 등급)와 섞이지 않는다"
+        );
+
+        // 전부 0건인 코퍼스만 있으면 breakdown 과 같이 데이터 행이 0개다(양성/음성 대조).
+        let mut bf_zero_only = serde_json::Map::new();
+        bf_zero_only.insert("prec".into(), json!({"M/ultraViresInForce": 0}));
+        let d_zero_only = corpus_detection("prec", None, Some(&bf_zero_only));
+        assert!(d_zero_only.breakdown.is_empty());
+        let table_zero_only = render_structure_fault_table(&bf_zero_only);
+        assert_eq!(
+            table_zero_only.lines().skip(2).count(),
+            0,
+            "전부 0건이면 구조 검사 표 데이터 행도 없어야 한다: {table_zero_only}"
+        );
     }
 
     #[test]
