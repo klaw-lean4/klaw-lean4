@@ -30615,6 +30615,39 @@ fn main() {
             "regular-file --nts-prec without --prec must fail early, before any step runs"
         );
 
+        // Negative C & D (M1182_5): even when `--law-only` or `--no-docs` skips
+        // the downstream `prec` doc-planning loop, an invalid explicit `--nts-prec`
+        // (missing path or regular file) without `--prec` must still fail closed early.
+        for (tag, extra_flag, bad_nts) in [
+            ("law_only_missing", "--law-only", &missing_nts),
+            ("no_docs_missing", "--no-docs", &missing_nts),
+            ("law_only_file", "--law-only", &file_nts),
+        ] {
+            let out_cd = dir.join(format!("out_full_{tag}"));
+            let rc_cd = run_full(&[
+                "--snap".into(),
+                snap.to_string_lossy().into(),
+                "--out".into(),
+                out_cd.to_string_lossy().into(),
+                "--date".into(),
+                "20261219".into(),
+                extra_flag.into(),
+                "--nts-prec".into(),
+                bad_nts.to_string_lossy().into(),
+                "--no-sem".into(),
+                "--no-lean".into(),
+            ]);
+            assert_eq!(
+                rc_cd, 1,
+                "run_full {extra_flag} --nts-prec <invalid> without --prec must exit 1 ({tag})"
+            );
+            let st_cd: Value =
+                serde_json::from_str(&fs::read_to_string(out_cd.join("build_status.json")).unwrap())
+                    .unwrap();
+            assert_eq!(st_cd["result"], "failed", "{tag}");
+            assert_eq!(st_cd["steps"], json!([]), "{tag}");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

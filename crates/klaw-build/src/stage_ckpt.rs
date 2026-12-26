@@ -5392,4 +5392,130 @@ mod tests {
             assert_eq!(sig.tables, base.tables, "{name}: tables must stay unchanged");
         }
     }
+
+    #[test]
+    fn inv10_m2s3b_validnb_compute_slice_key_rotates_on_prec_and_separates_detc() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_slice_key_prec_inv10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        let prec_a = dir.join("prec_a");
+        let prec_b = dir.join("prec_b");
+        let shared = dir.join("shared_detc_prec");
+        for d in [&raw_dir, &out_dir, &cache_dir, &prec_a, &prec_b, &shared] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let mk_key = |detc_opt: Option<&Path>, prec_opt: Option<&Path>| -> String {
+            let mut argv = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261219".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            if let Some(dp) = detc_opt {
+                argv.push("--detc".into());
+                argv.push(dp.to_string_lossy().into());
+            }
+            if let Some(pp) = prec_opt {
+                argv.push("--prec".into());
+                argv.push(pp.to_string_lossy().into());
+            }
+            let args = crate::parse_args(&argv);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let b = Build::new(args, env).unwrap();
+            compute_slice_key(&b)
+        };
+
+        let k_base = mk_key(None, None);
+        let k_base_repeat = mk_key(None, None);
+        let k_prec_a = mk_key(None, Some(&prec_a));
+        let k_prec_b = mk_key(None, Some(&prec_b));
+        let k_prec_shared = mk_key(None, Some(&shared));
+        let k_detc_shared = mk_key(Some(&shared), None);
+        let k_both_shared = mk_key(Some(&shared), Some(&shared));
+
+        // Determinism (INV-06): identical inputs yield identical 64-hex slice_key.
+        assert_eq!(k_base.len(), 64);
+        assert_eq!(k_base, k_base_repeat);
+
+        // Positive rotation (M1182_2): adding or changing `--prec` MUST rotate slice_key.
+        assert_ne!(k_base, k_prec_a, "--prec must rotate compute_slice_key");
+        assert_ne!(
+            k_prec_a, k_prec_b,
+            "distinct --prec directories must produce distinct slice_keys"
+        );
+
+        // Negative collision / slot anchor: identical path in `--detc` vs `--prec` must NOT collide,
+        // and each input must land in its exact `slice_key_v2` slot (`detc` right before `prec`).
+        let out_norm = out_dir.to_string_lossy().replace('\\', "/");
+        let raw_s = raw_dir.to_string_lossy().into_owned();
+        let shared_s = shared.to_string_lossy().into_owned();
+        let anchored_slice_key = |detc: &str, prec: &str| {
+            sha256_strs(&[
+                "slice_key_v2",
+                &out_norm,
+                "",
+                &raw_s,
+                "",
+                "",
+                "",
+                detc,
+                prec,
+                "",
+                "20261219",
+                "20261219",
+                "no_lean:1",
+                "no_sem:1",
+                "",
+                "off",
+                "latest_mst:0",
+            ])
+        };
+        assert_eq!(k_base, anchored_slice_key("", ""));
+        assert_eq!(
+            k_detc_shared,
+            anchored_slice_key(&shared_s, ""),
+            "detc must hash into the slot right before prec in slice_key_v2"
+        );
+        assert_eq!(
+            k_prec_shared,
+            anchored_slice_key("", &shared_s),
+            "prec must hash into the slot right after detc in slice_key_v2"
+        );
+        assert_ne!(
+            k_detc_shared, k_prec_shared,
+            "--detc and --prec slots in slice_key_v2 must be domain-separated"
+        );
+        assert_ne!(k_both_shared, k_detc_shared);
+        assert_ne!(k_both_shared, k_prec_shared);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
