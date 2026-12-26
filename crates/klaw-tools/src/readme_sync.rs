@@ -2267,22 +2267,52 @@ fn parse_ratio_pair(s: &str) -> Option<(u64, u64)> {
 }
 
 /// GFM 표 한 줄을 비이스케이프 파이프(직전 연속 `\` 개수가 짝수인 `|`) 기준으로 셀 분할한다.
+/// GFM 표는 행 앞뒤 파이프가 선택 사항이므로, 비이스케이프 `|`를 하나 이상 포함하는 줄은
+/// 앞/뒤 파이프가 생략돼 있어도 표 행으로 분할해 화면 렌더와 행 계수를 일치시킨다.
 /// `render_readme_results.py`의 `esc()`가 셀 안 파이프를 `\|`(또는 `\\\|`)로 이스케이프할 때
 /// GFM 렌더 결과와 열 수를 일치시키고, 닫는 `|` 자체가 `\|`로 이스케이프된 줄은 표 행으로 보지 않는다.
 fn split_md_cells(line: &str) -> Option<Vec<&str>> {
     let t = line.trim();
-    if !t.starts_with('|') || !t.ends_with('|') || t.len() < 3 {
+    if t.len() < 3 {
         return None;
     }
-    let trailing_bs = t[..t.len() - 1]
-        .bytes()
-        .rev()
-        .take_while(|&b| b == b'\\')
-        .count();
-    if trailing_bs % 2 == 1 {
+    if t.ends_with('|') {
+        let trailing_bs = t[..t.len() - 1]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if trailing_bs % 2 == 1 {
+            return None;
+        }
+    }
+    // 파이프가 전혀 없는 일반 산문 줄은 표 행이 아니다. 이스케이프된 `\|`도 구분자가 아니다.
+    let has_unescaped_pipe = {
+        let mut bs_run = 0usize;
+        t.bytes().any(|b| {
+            if b == b'\\' {
+                bs_run += 1;
+                false
+            } else {
+                let is_delim = b == b'|' && bs_run % 2 == 0;
+                bs_run = 0;
+                is_delim
+            }
+        })
+    };
+    if !has_unescaped_pipe {
         return None;
     }
-    let inner = &t[1..t.len() - 1];
+    let mut inner = t;
+    if let Some(rest) = inner.strip_prefix('|') {
+        inner = rest;
+    }
+    if let Some(rest) = inner.strip_suffix('|') {
+        inner = rest;
+    }
+    if inner.is_empty() {
+        return None;
+    }
     let mut cells = Vec::new();
     let mut start = 0usize;
     let mut bs_run = 0usize;
@@ -5904,6 +5934,123 @@ mod tests {
                 .any(|e| e.contains("법령·행정규칙 (law) 건수를 읽지 못함")),
             "{errs:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_omitted_edge_pipe_duplicate_rows_rejected() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        // INV-10 (validNB-1): GFM 표는 행 앞뒤 파이프가 선택 사항이므로, 생략된 행도 같은 셀로 읽는다.
+        let law_cells = vec!["법령·행정규칙 (law)", "999", "0.9981", "우회"];
+        for line in [
+            "| 법령·행정규칙 (law) | 999 | 0.9981 | 우회 |",
+            "| 법령·행정규칙 (law) | 999 | 0.9981 | 우회",
+            "법령·행정규칙 (law) | 999 | 0.9981 | 우회 |",
+            "법령·행정규칙 (law) | 999 | 0.9981 | 우회",
+        ] {
+            assert_eq!(split_md_cells(line), Some(law_cells.clone()), "{line}");
+        }
+        // 양성/음성 대조: 파이프가 없는 일반 문장과 이스케이프된 `\|`만 있는 줄은 표 행이 아니다.
+        assert_eq!(split_md_cells("법령·행정규칙 (law) 999 0.9981 우회"), None);
+        assert_eq!(split_md_cells("일반 산문 문장에는 표 구분자가 없다."), None);
+        assert_eq!(
+            split_md_cells(r"법령·행정규칙 (law) \| 999 \| 0.9981"),
+            None
+        );
+        // 구분선은 앞뒤 파이프가 생략돼도 행이 아니다.
+        assert_eq!(split_md_cells("---|---:|---:|---"), None);
+
+        let root = temp_dir("results-omitted-pipe-dup");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: 정확 형식 단일 행은 통과하고, 파이프 없는 일반 문장이 블록에 있어도 오탐하지 않는다.
+        let ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "well-formed rows must pass: {errs:?}");
+        let prose = ok.replace(
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |",
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n법령·행정규칙 (law) 999 0.9981 우회",
+        );
+        assert_ne!(prose, ok);
+        fs::write(&ko, &prose).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.is_empty(),
+            "pipe-free prose must not be counted: {errs:?}"
+        );
+
+        // 양성 대조: 양쪽 파이프를 모두 생략한 단일 law·ordin 행도 4열 값으로 읽힌다.
+        let omitted_single = ok
+            .replace(
+                "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
+                "법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치",
+            )
+            .replace(
+                "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |",
+                "자치법규 (ordin) | 10 | 0.9996 | 최종 확정치",
+            );
+        assert_ne!(omitted_single, ok);
+        fs::write(&ko, &omitted_single).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.is_empty(),
+            "omitted edge pipe single rows must pass: {errs:?}"
+        );
+
+        // 음성: law·ordin 각각 끝·앞·앞뒤 파이프 생략 중복 행을 중복으로 닫는다.
+        let cases = [
+            (
+                "law-trailing",
+                "법령·행정규칙 (law) 행이 2개로 중복됨",
+                "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+                "| 법령·행정규칙 (law) | 999 | 0.9981 | 우회\n",
+            ),
+            (
+                "law-leading",
+                "법령·행정규칙 (law) 행이 2개로 중복됨",
+                "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+                "법령·행정규칙 (law) | 999 | 0.9981 | 우회 |\n",
+            ),
+            (
+                "law-both",
+                "법령·행정규칙 (law) 행이 2개로 중복됨",
+                "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+                "법령·행정규칙 (law) | 999 | 0.9981 | 우회\n",
+            ),
+            (
+                "ordin-trailing",
+                "자치법규 (ordin) 행이 2개로 중복됨",
+                "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n",
+                "| 자치법규 (ordin) | 777 | 0.9996 | 우회\n",
+            ),
+            (
+                "ordin-leading",
+                "자치법규 (ordin) 행이 2개로 중복됨",
+                "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n",
+                "자치법규 (ordin) | 777 | 0.9996 | 우회 |\n",
+            ),
+            (
+                "ordin-both",
+                "자치법규 (ordin) 행이 2개로 중복됨",
+                "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n",
+                "자치법규 (ordin) | 777 | 0.9996 | 우회\n",
+            ),
+        ];
+        for (label, needle, base_line, dup_line) in cases {
+            let mutated = ok.replace(base_line, &format!("{base_line}{dup_line}"));
+            assert_ne!(mutated, ok, "{label}");
+            fs::write(&ko, &mutated).unwrap();
+            let errs = check_repo(&root);
+            assert!(errs.iter().any(|e| e.contains(needle)), "{label}: {errs:?}");
+            // corpus sync 경로도 같은 중복을 쓰기 전에 Err 로 닫는다.
+            let err =
+                check_results_ready_for_corpus_sync("README.md", &mutated, "2026-12-09", 20, 10)
+                    .unwrap_err();
+            assert!(err.contains(needle), "{label} sync: {err}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
