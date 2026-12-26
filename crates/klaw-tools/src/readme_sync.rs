@@ -2306,21 +2306,19 @@ fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option
             None
         }
     };
+    // 생성기(scripts/render_readme_results.py)가 쓰는 정확 라벨만 허용한다.
+    // "미완료"·"완료 예정 · 진행 중"·"완료 아님" 같은 부분 문자열을 완료로 오독하지 않는다.
     let status = match first_date(inner, r"상태:\s*\*\*([^*]+)\*\*") {
-        Some(v) => {
-            let t = v.trim();
-            let lower = t.to_ascii_lowercase();
-            if t.contains("완료") || lower.contains("completed") {
-                Some(ResultsStatus::Completed)
-            } else if t.contains("진행 중") || lower.contains("running") {
-                Some(ResultsStatus::Running)
-            } else {
+        Some(v) => match v.trim() {
+            "코퍼스 빌드 완료" => Some(ResultsStatus::Completed),
+            "코퍼스 빌드 진행 중" => Some(ResultsStatus::Running),
+            other => {
                 errs.push(format!(
-                    "{name}: klaw-results 상태를 알 수 없음: {t:?}"
+                    "{name}: klaw-results 상태가 생성기 정확 라벨(코퍼스 빌드 완료·코퍼스 빌드 진행 중)이 아님: {other:?}"
                 ));
                 None
             }
-        }
+        },
         None => {
             errs.push(format!("{name}: klaw-results 안에 상태가 없음"));
             None
@@ -2336,15 +2334,33 @@ fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option
     }
     let mut law: Option<u64> = None;
     let mut ordin: Option<u64> = None;
+    let mut law_rows = 0usize;
+    let mut ordin_rows = 0usize;
     for line in inner.lines() {
         let Some(cells) = split_md_cells(line) else {
             continue;
         };
         if cells.len() == 4 && cells[0] == "법령·행정규칙 (law)" {
-            law = parse_comma_u64(cells[1]);
+            law_rows += 1;
+            if law_rows == 1 {
+                law = parse_comma_u64(cells[1]);
+            }
         } else if cells.len() == 4 && cells[0] == "자치법규 (ordin)" {
-            ordin = parse_comma_u64(cells[1]);
+            ordin_rows += 1;
+            if ordin_rows == 1 {
+                ordin = parse_comma_u64(cells[1]);
+            }
         }
+    }
+    if law_rows > 1 {
+        errs.push(format!(
+            "{name}: klaw-results 표에 법령·행정규칙 (law) 행이 {law_rows}개로 중복됨"
+        ));
+    }
+    if ordin_rows > 1 {
+        errs.push(format!(
+            "{name}: klaw-results 표에 자치법규 (ordin) 행이 {ordin_rows}개로 중복됨"
+        ));
     }
     if law.is_none() {
         errs.push(format!(
@@ -2377,9 +2393,22 @@ fn results_region_for(name: &str, txt: &str, errs: &mut Vec<String>) -> Option<S
     }
 }
 
+/// running 스냅샷 기준일의 미래 상한. 오늘(KST)보다 미래인 날짜는 오타·조작으로 보고 오류로 닫는다.
+fn running_snapshot_future_error(name: &str, snapshot: &str) -> Option<String> {
+    match default_today() {
+        Ok(today) if snapshot > today.as_str() => Some(format!(
+            "{name}: klaw-results(running) 스냅샷({snapshot})이 오늘({today}, KST)보다 미래임"
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "{name}: 오늘 날짜를 정할 수 없어 klaw-results(running) 스냅샷({snapshot})의 미래 상한을 확인하지 못함: {e}"
+        )),
+    }
+}
+
 /// klaw-results 블록과 AUTO_KPI 스냅샷·수치의 정합성을 본다(P0-1).
 /// completed 는 스냅샷 날짜와 법령/자치법규 수가 완전 일치해야 하고, running 은
-/// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며 한정어가 있어야 한다.
+/// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며 오늘(KST)보다 미래면 안 되고 한정어가 있어야 한다.
 fn check_results_consistency(
     name: &str,
     kpi: Option<&str>,
@@ -2438,6 +2467,9 @@ fn check_results_consistency(
                     res.snapshot_date, kpi_snap
                 ));
             }
+            if let Some(e) = running_snapshot_future_error(name, &res.snapshot_date) {
+                errs.push(e);
+            }
             if !inner.contains("코퍼스 빌드 진행 중") {
                 errs.push(format!(
                     "{name}: klaw-results(running)에 '코퍼스 빌드 진행 중' 한정어가 없음"
@@ -2467,6 +2499,11 @@ fn check_results_ready_for_corpus_sync(
     let starts = text.matches(RESULTS_START).count();
     let ends = text.matches(RESULTS_END).count();
     if starts == 0 && ends == 0 {
+        if name == "README.md" {
+            return Err(format!(
+                "{name}: klaw-results 표지가 없어 corpus sync 로 쓰지 않음(README.md 는 klaw-results 블록이 정확히 한 쌍 있어야 함)"
+            ));
+        }
         return Ok(());
     }
     if starts != 1 || ends != 1 {
@@ -2517,6 +2554,9 @@ fn check_results_ready_for_corpus_sync(
                     "{name}: corpus sync 로 AUTO_KPI 스냅샷이 {new_snapshot}가 되는데 klaw-results 스냅샷({})이 더 오래됨 — 날짜 스탬프만 바꾸지 않고 쓰기를 멈춤; 동일 스냅샷 metrics로 klaw-results를 먼저 재렌더해야 함",
                     res.snapshot_date
                 ));
+            }
+            if let Some(e) = running_snapshot_future_error(name, &res.snapshot_date) {
+                return Err(format!("{e} — 쓰지 않음"));
             }
             if !inner.contains("코퍼스 빌드 진행 중") || !inner.contains("1차 확정치") {
                 return Err(format!(
@@ -3479,18 +3519,21 @@ mod tests {
     }
 
     fn ko_readme() -> String {
-        "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
-         Across **1** statutes, administrative rules, and local ordinances, it verified **1** cross-references and audited **1** Lean 4 declarations.\n\
-         <!-- AUTO_KPI_START -->\nold kpi\n<!-- AUTO_KPI_END -->\n\
-         > 전체 코드 검증(`scripts/check.sh`) 실행일: **<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->**\n\
-         | 검증 대상 코퍼스 | 규모 | 원문 왕복·인용·IR | 구조·충돌 지표 | Lean 4 커널 검증 결과 |\n\
-         |---|---|---|---|---|\n\
-         | **법령·행정규칙 통합 (`law` + `admrul`)** | old |\n\
-         | **자치법규 전체 (`ordin`)** | old |\n\
-         <details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 (0건)</b></summary>\nold\n</details>\n\
-         <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
-         > [!WARNING]\n> keep warning\n"
-            .to_string()
+        // README.md 는 klaw-results 블록이 정확히 한 쌍 있어야 corpus sync 가 쓰기를 허용한다(validNB-1).
+        format!(
+            "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
+             Across **1** statutes, administrative rules, and local ordinances, it verified **1** cross-references and audited **1** Lean 4 declarations.\n\
+             <!-- AUTO_KPI_START -->\nold kpi\n<!-- AUTO_KPI_END -->\n\
+             > 전체 코드 검증(`scripts/check.sh`) 실행일: **<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->**\n\
+             | 검증 대상 코퍼스 | 규모 | 원문 왕복·인용·IR | 구조·충돌 지표 | Lean 4 커널 검증 결과 |\n\
+             |---|---|---|---|---|\n\
+             | **법령·행정규칙 통합 (`law` + `admrul`)** | old |\n\
+             | **자치법규 전체 (`ordin`)** | old |\n\
+             <details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 (0건)</b></summary>\nold\n</details>\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
+             > [!WARNING]\n> keep warning\n\n{}\n",
+            results_block("코퍼스 빌드 진행 중", "2026-12-18", 29_546, 168_111)
+        )
     }
 
     fn en_readme() -> String {
@@ -5112,13 +5155,13 @@ mod tests {
             "{errs:?}"
         );
 
-        // 음성(b2): running 인데 '코퍼스 빌드 진행 중' 한정어 누락(상태를 영문 running 으로만 표기) → 실패
+        // 음성(b2): 상태가 생성기 정확 라벨이 아닌 영문 running → 상태 오류로 닫힘(Blk2)
         let no_label = ok.replace("상태: **코퍼스 빌드 진행 중**", "상태: **running**");
         assert_ne!(no_label, ok);
         fs::write(&ko, &no_label).unwrap();
         let errs = check_repo(&root);
         assert!(
-            errs.iter().any(|e| e.contains("'코퍼스 빌드 진행 중' 한정어가 없음")),
+            errs.iter().any(|e| e.contains("상태가 생성기 정확 라벨")),
             "{errs:?}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -5199,6 +5242,153 @@ mod tests {
     }
 
     #[test]
+    fn klaw_results_status_requires_exact_generator_labels() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-status-label");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: 생성기 정확 라벨 2종은 각각 통과한다.
+        let done = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &done).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "exact completed label must pass: {errs:?}");
+        let running = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-18", 21, 11);
+        fs::write(&ko, &running).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "exact running label must pass: {errs:?}");
+
+        // 음성: 부분 문자열·부정·예정·영문 라벨은 모두 오류로 닫힌다(Blk2).
+        for bad in [
+            "미완료",
+            "완료 예정 · 진행 중",
+            "완료 아님",
+            "completed",
+            "running",
+            "빌드 상태 미확인",
+        ] {
+            let mutated = done.replace(
+                "상태: **코퍼스 빌드 완료**",
+                &format!("상태: **{bad}**"),
+            );
+            assert_ne!(mutated, done, "{bad}");
+            fs::write(&ko, &mutated).unwrap();
+            let errs = check_repo(&root);
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("상태가 생성기 정확 라벨") && e.contains(bad)),
+                "bad status {bad:?} errors: {errs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_duplicate_law_ordin_rows_rejected() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-duplicate-rows");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: law·ordin 행이 하나씩이면 통과.
+        let ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "single rows must pass: {errs:?}");
+
+        // 음성: law 행 중복(999 뒤 20 — 마지막 행이 앞 행을 덮던 경우) → 오류.
+        let dup_law = ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+            "| 법령·행정규칙 (law) | 999 | 0.9981 | 최종 확정치 |\n| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+        );
+        assert_ne!(dup_law, ok);
+        fs::write(&ko, &dup_law).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 음성: ordin 행 중복 → 오류.
+        let dup_ordin = ok.replace(
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n",
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n| 자치법규 (ordin) | 11 | 0.9996 | 최종 확정치 |\n",
+        );
+        assert_ne!(dup_ordin, ok);
+        fs::write(&ko, &dup_ordin).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("자치법규 (ordin) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 음성: 유사 라벨(가짜 (law)) → 정확 라벨 행이 없어 오류.
+        let fake_law = ok.replace("법령·행정규칙 (law)", "가짜 (law)");
+        assert_ne!(fake_law, ok);
+        fs::write(&ko, &fake_law).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 건수를 읽지 못함")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_running_rejects_future_snapshot() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-future-snapshot");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: 과거(2026-12-18)와 오늘(KST)은 통과.
+        let ok = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-18", 21, 11);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "past running snapshot must pass: {errs:?}");
+
+        let today = default_today().unwrap();
+        let today_fixture = results_fixture_ko("코퍼스 빌드 진행 중", &today, 21, 11);
+        fs::write(&ko, &today_fixture).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.is_empty(),
+            "today(KST) running snapshot must pass: {errs:?}"
+        );
+
+        // 음성: 9999-12-31(고정 미래) → 미래 오류.
+        let far = results_fixture_ko("코퍼스 빌드 진행 중", "9999-12-31", 21, 11);
+        fs::write(&ko, &far).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("스냅샷(9999-12-31)") && e.contains("미래")),
+            "{errs:?}"
+        );
+
+        // 음성: today + 30일(동적 미래) → 미래 오류.
+        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
+            + chrono::Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
+        let future = results_fixture_ko("코퍼스 빌드 진행 중", &today_plus_30, 21, 11);
+        fs::write(&ko, &future).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(&today_plus_30) && e.contains("미래")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn corpus_sync_checks_klaw_results_before_writing() {
         let _sg = crate::sensitive_guard::isolate_local_patterns();
         let root = temp_dir("results-sync");
@@ -5206,11 +5396,15 @@ mod tests {
         let snap = snapshot_dir(&root, "2026-12-14");
         let ko = root.join("README.md");
         let base = ko_readme();
+        let block_start = base
+            .find("<!-- klaw-results:start -->")
+            .expect("ko_readme fixture results start");
+        let block_end = base
+            .find("<!-- klaw-results:end -->")
+            .expect("ko_readme fixture results end")
+            + "<!-- klaw-results:end -->".len();
         let with_block = |block: &str| {
-            base.replace(
-                "<!-- AUTO_CORPUS_REPORT_START -->",
-                &format!("{block}\n\n<!-- AUTO_CORPUS_REPORT_START -->"),
-            )
+            format!("{}{block}{}", &base[..block_start], &base[block_end..])
         };
 
         // 양성: running 2026-12-18(새 AUTO_KPI 2026-12-14보다 최신) → 성공, klaw-results 는 그대로
@@ -5284,6 +5478,20 @@ mod tests {
         let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
         assert!(err.contains("한 쌍(1개씩)이 아니어서"), "{err}");
         assert_eq!(fs::read_to_string(&ko).unwrap(), only_start_text);
+
+        // 음성: README.md 에서 klaw-results 블록 전체가 없으면 corpus sync 는 쓰지 않는다(validNB-1)
+        let no_block = with_block("");
+        fs::write(&ko, &no_block).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("klaw-results 표지가 없어"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), no_block);
+        assert!(
+            check_results_ready_for_corpus_sync("README.md", "표지 없음\n", "2026-12-14", 15, 5).is_err()
+        );
+        // 양성 대조: README.en.md 부재는 기존대로 허용
+        assert!(
+            check_results_ready_for_corpus_sync("README.en.md", "표지 없음\n", "2026-12-14", 15, 5).is_ok()
+        );
 
         // README.en.md: 부재 허용, 존재하면 같은 규칙
         let en = root.join("README.en.md");

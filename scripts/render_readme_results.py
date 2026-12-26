@@ -12,6 +12,9 @@ from pathlib import Path
 
 START = "<!-- klaw-results:start -->"
 END = "<!-- klaw-results:end -->"
+LAW_DOC_LABEL = "법령·행정규칙 (law)"
+ORDIN_DOC_LABEL = "자치법규 (ordin)"
+KST = datetime.timezone(datetime.timedelta(hours=9))
 
 KPI_BLOCK = re.compile(
     r"<!-- AUTO_KPI_START -->(.*?)<!-- AUTO_KPI_END -->", re.DOTALL
@@ -135,8 +138,15 @@ def render(metrics):
 
 
 def apply_to_readme(readme_text, section):
-    if START not in readme_text or END not in readme_text:
-        raise SystemExit("klaw-results markers not found in README")
+    starts = readme_text.count(START)
+    ends = readme_text.count(END)
+    if starts != 1 or ends != 1:
+        raise SystemExit(
+            f"klaw-results markers must be exactly one pair "
+            f"(start={starts}, end={ends})"
+        )
+    if readme_text.index(START) >= readme_text.index(END):
+        raise SystemExit("klaw-results start marker must come before end marker")
     pattern = re.compile(
         re.escape(START) + r".*?" + re.escape(END), re.DOTALL
     )
@@ -166,14 +176,26 @@ def _iso_date(value):
     return value
 
 
-def _doc_count(metrics, suffix):
-    for d in metrics.get("documents") or []:
-        if isinstance(d, dict) and str(d.get("label", "")).strip().endswith(suffix):
-            n = d.get("count")
-            if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
-                return n
-            return None
-    return None
+def _doc_count(metrics, label):
+    """정확히 같은 라벨의 행이 정확히 하나일 때 그 건수(0 이상 정수)를 돌려준다.
+
+    유사 라벨(가짜 (law) 등)이나 중복 행은 첫 행을 조용히 고르거나 마지막 행이
+    앞 행을 덮게 두지 않고 오류(ValueError)로 닫는다.
+    """
+    docs = metrics.get("documents") or []
+    rows = [
+        d
+        for d in docs
+        if isinstance(d, dict) and str(d.get("label", "")).strip() == label
+    ]
+    if len(rows) != 1:
+        raise ValueError(
+            f"documents 에 '{label}' 행이 {len(rows)}개임(정확히 1개여야 함)"
+        )
+    n = rows[0].get("count")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise ValueError(f"'{label}' 건수가 0 이상 정수가 아님: {n!r}")
+    return n
 
 
 def check_consistency_with_readme(readme_text, metrics):
@@ -181,9 +203,14 @@ def check_consistency_with_readme(readme_text, metrics):
 
     AUTO_KPI 블록이 없는 README(단위 픽스처 등)에서는 대조할 대상이 없어 빈 목록을 돌려준다.
     AUTO_KPI 가 있으면 completed 는 스냅샷 날짜와 law/ordin 수가 완전 같아야 하고,
-    running 은 스냅샷 날짜가 AUTO_KPI 보다 오래되지 않아야 한다.
+    running 은 스냅샷 날짜가 AUTO_KPI 보다 오래되지 않아야 하며 오늘(KST)보다 미래면 안 된다.
+    문서 행은 정확 라벨(법령·행정규칙 (law)·자치법규 (ordin))이 정확히 하나씩 있어야 하고,
+    updated_at 은 정상 README 에 쓰기 전에 항상 달력 날짜여야 한다.
     """
     errors = []
+    updated = metrics.get("updated_at")
+    if _iso_date(updated) is None:
+        errors.append(f"metrics updated_at 이 달력 날짜가 아님: {updated!r}")
     m = KPI_BLOCK.search(readme_text)
     if not m:
         return errors
@@ -204,6 +231,12 @@ def check_consistency_with_readme(readme_text, metrics):
     if _iso_date(kpi_snap) is None:
         errors.append(f"AUTO_KPI 입력 스냅샷 기준일이 달력 날짜가 아님: {kpi_snap!r}")
         return errors
+    counts = {}
+    for label in (LAW_DOC_LABEL, ORDIN_DOC_LABEL):
+        try:
+            counts[label] = _doc_count(metrics, label)
+        except ValueError as e:
+            errors.append(str(e))
     if status == "completed":
         if snap != kpi_snap:
             errors.append(
@@ -212,11 +245,11 @@ def check_consistency_with_readme(readme_text, metrics):
         law_m = KPI_LAWS.search(kpi)
         if not law_m:
             errors.append("AUTO_KPI 에서 규범 분석 법령 수(법령·행정규칙·자치법규)를 읽지 못함")
-        else:
+        elif LAW_DOC_LABEL in counts and ORDIN_DOC_LABEL in counts:
             kpi_law = int(law_m.group(1).replace(",", ""))
             kpi_ordin = int(law_m.group(2).replace(",", ""))
-            law = _doc_count(metrics, "(law)")
-            ordin = _doc_count(metrics, "(ordin)")
+            law = counts[LAW_DOC_LABEL]
+            ordin = counts[ORDIN_DOC_LABEL]
             if law != kpi_law or ordin != kpi_ordin:
                 errors.append(
                     f"completed 인데 klaw-results 수치(law {law}, ordin {ordin}, 스냅샷 {snap})가 "
@@ -226,6 +259,11 @@ def check_consistency_with_readme(readme_text, metrics):
         if snap < kpi_snap:
             errors.append(
                 f"running 인데 klaw-results 스냅샷({snap})이 AUTO_KPI 스냅샷({kpi_snap})보다 오래됨"
+            )
+        today_kst = datetime.datetime.now(KST).date().isoformat()
+        if snap > today_kst:
+            errors.append(
+                f"running 인데 klaw-results 스냅샷({snap})이 오늘({today_kst}, KST)보다 미래임"
             )
     return errors
 

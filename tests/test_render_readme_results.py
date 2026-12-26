@@ -4,6 +4,7 @@
 기존 렌더 검사 + INV-10 대조 검사(양성/음성 쌍, 뮤턴트 사망 대조).
 실행: python3 tests/test_render_readme_results.py
 """
+import datetime
 import json
 import re
 import shlex
@@ -782,6 +783,11 @@ DONE_MATCH = {
     ],
 }
 
+RUNNING_DOCS = [
+    {"label": "법령·행정규칙 (law)", "count": 21, "coverage": 0.99, "note": "1차 확정치"},
+    {"label": "자치법규 (ordin)", "count": 11, "coverage": 0.98, "note": "1차 확정치"},
+]
+
 
 def _run_render_with_kpi(td, metrics):
     readme = td / "README.md"
@@ -855,7 +861,12 @@ def test_consistency_snapshot_pairs():
 
     # (5) running: 최신 기준일(2026-12-18 > 2026-12-09) + 한정어 → 통과(양성)
     with tempfile.TemporaryDirectory() as td:
-        run = {**BASE, "snapshot_date": "2026-12-18", "build_status": "running"}
+        run = {
+            **BASE,
+            "snapshot_date": "2026-12-18",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
         r, text = _run_render_with_kpi(Path(td), run)
         check(
             "consistency-running-newer-accepted",
@@ -866,7 +877,12 @@ def test_consistency_snapshot_pairs():
 
     # (6) running: 기준일이 AUTO_KPI 보다 오래됨 → 실패, 두 날짜 병기(음성)
     with tempfile.TemporaryDirectory() as td:
-        stale = {**BASE, "snapshot_date": "2026-12-08", "build_status": "running"}
+        stale = {
+            **BASE,
+            "snapshot_date": "2026-12-08",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
         r, text = _run_render_with_kpi(Path(td), stale)
         check(
             "consistency-running-stale-rejected",
@@ -878,7 +894,12 @@ def test_consistency_snapshot_pairs():
 
     # (7) running: 같은 날짜는 허용(경계 양성)
     with tempfile.TemporaryDirectory() as td:
-        same = {**BASE, "snapshot_date": "2026-12-09", "build_status": "running"}
+        same = {
+            **BASE,
+            "snapshot_date": "2026-12-09",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
         r, _text = _run_render_with_kpi(Path(td), same)
         check("consistency-running-equal-accepted", r.returncode == 0)
 
@@ -904,6 +925,149 @@ def test_consistency_snapshot_pairs():
     )
 
 
+def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers():
+    """Blk1·validNB2 (INV-10): 렌더러 가드가 중복·유사 라벨·잘못된 updated_at·표지 2쌍·미래 running 날짜를 거부한다."""
+    # (1) 양성 대조: 정확 라벨·유일 행·유효 updated_at·1쌍 표지 → 통과
+    with tempfile.TemporaryDirectory() as td:
+        r, text = _run_render_with_kpi(Path(td), DONE_MATCH)
+        check(
+            "guard-positive-exact-labels-and-updated-at-accepted",
+            r.returncode == 0
+            and "old" not in text
+            and "| 법령·행정규칙 (law) | 20 | 0.9900 |" in text,
+        )
+
+    # (2) 음성: law 행 중복(20 뒤 999) → 거부, README 그대로(중복 행의 999 가 쓰이지 않음)
+    with tempfile.TemporaryDirectory() as td:
+        dup = {
+            **DONE_MATCH,
+            "documents": DONE_MATCH["documents"]
+            + [{"label": "법령·행정규칙 (law)", "count": 999, "coverage": 0.99, "note": ""}],
+        }
+        r, text = _run_render_with_kpi(Path(td), dup)
+        check(
+            "guard-duplicate-law-row-rejected",
+            r.returncode != 0 and "old" in text and "999" not in text,
+        )
+
+    # (2b) 음성: ordin 행 중복 → 거부
+    with tempfile.TemporaryDirectory() as td:
+        dup = {
+            **DONE_MATCH,
+            "documents": DONE_MATCH["documents"]
+            + [{"label": "자치법규 (ordin)", "count": 11, "coverage": 0.98, "note": ""}],
+        }
+        r, text = _run_render_with_kpi(Path(td), dup)
+        check("guard-duplicate-ordin-row-rejected", r.returncode != 0 and "old" in text)
+
+    # (3) 음성: 유사 라벨(가짜 (law)) — 정확 라벨 행이 없어 거부, 양성 대조는 (1)
+    with tempfile.TemporaryDirectory() as td:
+        fake = {
+            **DONE_MATCH,
+            "documents": [
+                {"label": "가짜 (law)", "count": 20, "coverage": 0.99, "note": ""},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), fake)
+        check(
+            "guard-fake-law-label-rejected",
+            r.returncode != 0 and "old" in text and "law" in r.stderr,
+        )
+
+    # (4) 음성: updated_at 누락 → 거부
+    with tempfile.TemporaryDirectory() as td:
+        missing = {k: v for k, v in DONE_MATCH.items() if k != "updated_at"}
+        r, text = _run_render_with_kpi(Path(td), missing)
+        check(
+            "guard-updated-at-missing-rejected",
+            r.returncode != 0 and "updated_at" in r.stderr and "old" in text,
+        )
+
+    # (5) 음성: updated_at 무효 달력 날짜(2026-02-30) → 거부
+    with tempfile.TemporaryDirectory() as td:
+        bad_date = {**DONE_MATCH, "updated_at": "2026-02-30"}
+        r, text = _run_render_with_kpi(Path(td), bad_date)
+        check(
+            "guard-updated-at-invalid-calendar-rejected",
+            r.returncode != 0 and "2026-02-30" in r.stderr and "old" in text,
+        )
+
+    # (6) 음성: klaw-results 표지 2쌍 → 첫 쌍만 바꾸고 성공하지 않고 거부, 두 블록 모두 그대로
+    two_pairs = (
+        KPI_README
+        + "\n<!-- klaw-results:start -->\nOLD_SECOND\n<!-- klaw-results:end -->\n"
+    )
+    raised = False
+    try:
+        apply_to_readme(two_pairs, "new section\n")
+    except SystemExit:
+        raised = True
+    check("guard-two-marker-pairs-rejected", raised)
+    with tempfile.TemporaryDirectory() as td:
+        readme = Path(td) / "README.md"
+        readme.write_text(two_pairs, encoding="utf-8")
+        m = Path(td) / "metrics.json"
+        m.write_text(json.dumps(DONE_MATCH, ensure_ascii=False), encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+             str(m), str(readme)],
+            capture_output=True, text=True,
+        )
+        text = readme.read_text(encoding="utf-8")
+        check(
+            "guard-two-marker-pairs-cli-untouched",
+            r.returncode != 0 and text == two_pairs and "OLD_SECOND" in text,
+        )
+
+    # (6b) 음성: 표지 순서 뒤바뀜(end 가 먼저) → 거부
+    reversed_markers = KPI_README.replace(
+        "<!-- klaw-results:start -->\nold\n<!-- klaw-results:end -->",
+        "<!-- klaw-results:end -->\nOLD_REV\n<!-- klaw-results:start -->",
+    )
+    assert reversed_markers != KPI_README
+    raised = False
+    try:
+        apply_to_readme(reversed_markers, "new section\n")
+    except SystemExit:
+        raised = True
+    check("guard-reversed-markers-rejected", raised)
+
+    # (7) validNB2: running 미래 스냅샷(9999-12-31·today+30d) → 거부, README 그대로
+    today_kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    future_30 = (today_kst + datetime.timedelta(days=30)).isoformat()
+    for label, future_date in [("9999", "9999-12-31"), ("plus30d", future_30)]:
+        with tempfile.TemporaryDirectory() as td:
+            future = {
+                **BASE,
+                "snapshot_date": future_date,
+                "build_status": "running",
+                "documents": RUNNING_DOCS,
+            }
+            r, text = _run_render_with_kpi(Path(td), future)
+            check(
+                f"guard-running-future-snapshot-{label}-rejected",
+                r.returncode != 0
+                and future_date in r.stderr
+                and "미래" in r.stderr
+                and "old" in text,
+            )
+
+    # (8) 양성 대조: running 오늘(KST) 스냅샷은 통과(오늘 >= AUTO_KPI 2026-12-09)
+    with tempfile.TemporaryDirectory() as td:
+        today_run = {
+            **BASE,
+            "snapshot_date": today_kst.isoformat(),
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), today_run)
+        check(
+            "guard-running-today-snapshot-accepted",
+            r.returncode == 0 and "old" not in text,
+        )
+
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -916,6 +1080,7 @@ if __name__ == "__main__":
     test_workflow_opens_bot_pr_never_pushes_develop()
     test_workflow_pr_create_fail_closed_guard_mutations()
     test_consistency_snapshot_pairs()
+    test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)
