@@ -12428,19 +12428,20 @@ fn run_full(argv: &[String]) -> i32 {
             if !doc_kind_selected(kind, no_bulk, docs_filter.as_deref()) {
                 continue;
             }
-            let (mut doc_raw, is_list_fallback) = match resolve_doc_source(&snap_p, &raw_dirs, kind) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
+            let doc_source = match resolve_doc_source(&snap_p, &raw_dirs, kind) {
+                Ok(v) => v,
                 Err(msg) => fail_full!("{msg}"),
             };
-            if kind == "prec" && !is_list_fallback {
-                if let Some(np) = &nts_prec {
-                    // 위에서 명시 경로를 이미 검증했다. 여기서 다시 `is_dir()` 로
-                    // 거르면 그 사이 사라진 경로가 침묵 탈락하므로 무조건 합치고,
-                    // 부재·비디렉터리는 하위 수집이 명시 오류로 드러내게 한다 (INV-05).
-                    doc_raw = format!("{doc_raw},{np}");
-                }
-            }
+            // 명시 `--nts-prec` 는 prec doc 코퍼스 입력이다. 스냅샷에 prec/body·list 가
+            // 없어 소스가 None 이어도, list 폴백이어도 침묵 탈락시키지 않고 합친다 (INV-05).
+            let (doc_raw, is_list_fallback) = match if kind == "prec" {
+                merge_nts_prec_doc_source(doc_source, nts_prec.as_deref())
+            } else {
+                doc_source
+            } {
+                Some(v) => v,
+                None => continue,
+            };
             let doc_out = out_p.join(kind);
             let gpu_doc = gpu_arg_s.clone();
             let gpu_rem_doc_base = eff_gpu_remote_opt.clone();
@@ -12984,6 +12985,27 @@ fn has_xml_files(dir: &Path) -> R<bool> {
 
 /// 스냅샷 안에서 `kind` 문서의 원문 경로와 목록 폴백 여부를 결정한다.
 /// 디렉터리 읽기 오류는 빈 디렉터리로 접지 않고 Err 로 전파한다 (#865).
+/// 명시 `--nts-prec` 를 prec doc 코퍼스 소스에 무조건 합친다 (INV-05, #1181).
+///
+/// - 스냅샷 소스(body 또는 list 폴백)가 있으면 뒤에 합류시킨다. list 폴백이라고
+///   제외하면 유효한 명시 입력이 진단 없이 빠진다.
+/// - 스냅샷 소스가 없으면(`None`) 명시 경로 자체가 소스가 돼 prec 단계가 생성된다.
+/// - 여기서 `is_dir()` 로 다시 거르지 않는다. 경로는 단계 실행 전에 이미 검증됐고,
+///   그 사이 사라진 경로는 하위 수집(`xml_files`)의 명시 오류로 드러나야 한다.
+fn merge_nts_prec_doc_source(
+    source: Option<(String, bool)>,
+    nts_prec: Option<&str>,
+) -> Option<(String, bool)> {
+    match (source, nts_prec) {
+        (Some((raw, is_list_fallback)), Some(np)) => {
+            Some((format!("{raw},{np}"), is_list_fallback))
+        }
+        (Some(v), None) => Some(v),
+        (None, Some(np)) => Some((np.to_string(), false)),
+        (None, None) => None,
+    }
+}
+
 fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> R<Option<(String, bool)>> {
     if kind == "licbyl" {
         if !check_optional_dir(&snap_p.join("licbyl"))? {
@@ -30591,6 +30613,103 @@ fn main() {
             st_file["steps"],
             json!([]),
             "regular-file --nts-prec without --prec must fail early, before any step runs"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_m2s3b_validnb_nts_prec_doc_source_never_silently_dropped() {
+        // INV-05 / INV-10 pair (#1181, pickle independent validNB + NB1):
+        // a valid explicit `--nts-prec` must reach the prec doc corpus in every
+        // snapshot shape, and the unconditional merge must be pinned by tests
+        // (mutants M2 `is_dir()` re-guard and M7 merge-block deletion survived).
+        let dir = mk_temp_dir("inv10_m2s3b_validnb_doc_src");
+        let nts = dir.join("nts_prec");
+        fs::create_dir_all(&nts).unwrap();
+        let nts_file = nts.join("N0001.xml");
+        fs::write(&nts_file, "<PrecService/>").unwrap();
+        let nts_s = nts.to_string_lossy().into_owned();
+        let nts_file_s = nts_file.to_string_lossy().into_owned();
+
+        // (A) No `<snap>/prec/body`, no `<snap>/prec/list`: snapshot source is
+        //     None, so the explicit dir itself becomes the source and the prec
+        //     step is created with the nts XML in its corpus.
+        let snap_a = dir.join("snap_a");
+        fs::create_dir_all(snap_a.join("law/body")).unwrap();
+        let raw_a = vec![snap_a.join("law/body").to_string_lossy().into_owned()];
+        assert_eq!(resolve_doc_source(&snap_a, &raw_a, "prec").unwrap(), None);
+        let (doc_raw_a, fb_a) =
+            merge_nts_prec_doc_source(None, Some(&nts_s)).expect("nts-only source must exist");
+        assert_eq!(doc_raw_a, nts_s);
+        assert!(!fb_a);
+        assert_eq!(xml_files(&doc_raw_a).unwrap(), vec![nts_file_s.clone()]);
+
+        // (C) `prec/list` fallback: nts dir joins the fallback source instead
+        //     of being silently excluded; fallback flag (no-sem/no-lean) stays.
+        let snap_c = dir.join("snap_c");
+        fs::create_dir_all(snap_c.join("law/body")).unwrap();
+        let list_c = snap_c.join("prec/list");
+        fs::create_dir_all(&list_c).unwrap();
+        let list_file = list_c.join("L0001.xml");
+        fs::write(&list_file, "<PrecSearch/>").unwrap();
+        let raw_c = vec![snap_c.join("law/body").to_string_lossy().into_owned()];
+        let src_c = resolve_doc_source(&snap_c, &raw_c, "prec").unwrap();
+        assert_eq!(src_c, Some((list_c.to_string_lossy().into_owned(), true)));
+        let (doc_raw_c, fb_c) =
+            merge_nts_prec_doc_source(src_c, Some(&nts_s)).expect("fallback+nts source");
+        assert!(fb_c, "list fallback flag must be preserved");
+        let files_c = xml_files(&doc_raw_c).unwrap();
+        assert!(
+            files_c.contains(&list_file.to_string_lossy().into_owned())
+                && files_c.contains(&nts_file_s),
+            "list fallback corpus must include nts XML: {files_c:?}"
+        );
+
+        // (NB1) `<snap>/prec/body` present: body + nts both in corpus. Deleting
+        //       the merge block (M7) fails this assertion.
+        let snap_b = dir.join("snap_b");
+        fs::create_dir_all(snap_b.join("law/body")).unwrap();
+        let body_b = snap_b.join("prec/body");
+        fs::create_dir_all(&body_b).unwrap();
+        let body_file = body_b.join("P0001.xml");
+        fs::write(&body_file, "<PrecService/>").unwrap();
+        let raw_b = vec![snap_b.join("law/body").to_string_lossy().into_owned()];
+        let src_b = resolve_doc_source(&snap_b, &raw_b, "prec").unwrap();
+        let (doc_raw_b, fb_b) =
+            merge_nts_prec_doc_source(src_b, Some(&nts_s)).expect("body+nts source");
+        assert!(!fb_b);
+        let files_b = xml_files(&doc_raw_b).unwrap();
+        assert!(
+            files_b.contains(&body_file.to_string_lossy().into_owned())
+                && files_b.contains(&nts_file_s),
+            "prec doc corpus must include nts XML: {files_b:?}"
+        );
+
+        // (M2) TOCTOU: a path validated earlier but gone by doc-load time must
+        //      still be merged so downstream collection errors explicitly,
+        //      never re-guarded away by `is_dir()`.
+        let gone = dir.join("nts_prec_gone");
+        let gone_s = gone.to_string_lossy().into_owned();
+        let (doc_raw_gone, _) = merge_nts_prec_doc_source(
+            Some((body_b.to_string_lossy().into_owned(), false)),
+            Some(&gone_s),
+        )
+        .expect("gone nts path must still merge");
+        assert!(
+            doc_raw_gone.ends_with(&format!(",{gone_s}")),
+            "merge must be unconditional: {doc_raw_gone}"
+        );
+        assert!(
+            xml_files(&doc_raw_gone).is_err(),
+            "gone explicit dir must surface as explicit collection error"
+        );
+
+        // Negative controls: no explicit input keeps prior behavior.
+        assert_eq!(merge_nts_prec_doc_source(None, None), None);
+        assert_eq!(
+            merge_nts_prec_doc_source(Some(("body".into(), false)), None),
+            Some(("body".into(), false))
         );
 
         let _ = fs::remove_dir_all(&dir);
