@@ -249,6 +249,13 @@ fn kind_name(k: &str) -> &str {
         "junyongCycle" => "준용 순환",
         "unconstitutionalInForce" => "위헌 결정 조문이 남음",
         "unconstitutionalAmendedAfter" => "위헌 결정 뒤 개정됨",
+        // klaw-verify 교차 검증이 방출하는 kind: 대법원 위임입법 무효 판시(--prec)·
+        // 유권해석↔현행 행정규칙 충돌(--expc, 해석일자 미상 포함).
+        "ultraViresInForce" => "위임입법 무효 판시 조문이 남음",
+        "ultraViresAmendedAfter" => "위임입법 무효 판시 뒤 개정됨",
+        "expcConflictInForce" => "유권해석 충돌 조문이 남음",
+        "expcConflictAmendedAfter" => "유권해석 충돌 뒤 개정됨",
+        "expcConflictDateUnknown" => "유권해석 충돌(해석일자 미상)",
         "itemJump" => "호 번호 건너뜀",
         "paraJump" => "항 번호 건너뜀",
         "effectiveDate" => "시행일 불일치 후보",
@@ -3251,6 +3258,58 @@ mod tests {
         assert_eq!(doc_group("ttSpecialDecc").name, "특별행정심판례");
         assert_eq!(kind_name("addendumDateClash"), "부칙 시행일 충돌 후보");
         assert_eq!(kind_name("validityExpired"), "유효기간 만료 조문");
+    }
+
+    #[test]
+    fn m2s3c_kind_name_syncs_ultra_vires_and_expc_conflict_kinds() {
+        // klaw-verify#98 대법원 위임입법 무효 판시 계열과 #101 유권해석↔현행 행정규칙 충돌 계열
+        // (해석일자 미상 포함)이 방출하는 kind 문자열. 표시 라벨이 없으면 보고서에 영문 원문이 노출된다.
+        let cases = [
+            ("ultraViresInForce", "위임입법 무효 판시 조문이 남음"),
+            ("ultraViresAmendedAfter", "위임입법 무효 판시 뒤 개정됨"),
+            ("expcConflictInForce", "유권해석 충돌 조문이 남음"),
+            ("expcConflictAmendedAfter", "유권해석 충돌 뒤 개정됨"),
+            ("expcConflictDateUnknown", "유권해석 충돌(해석일자 미상)"),
+        ];
+        for (raw, label) in cases {
+            assert_eq!(kind_name(raw), label, "kind_name({raw})");
+            assert_ne!(kind_name(raw), raw, "미매핑 kind가 원문 그대로 노출됨: {raw}");
+        }
+        // 음성 대조: 대소문자가 어긋난 kind 는 조용히 라벨로 덮지 않고 원문 폴백을 유지한다.
+        assert_eq!(kind_name("ultraviresInForce"), "ultraviresInForce");
+        assert_eq!(kind_name("expcConflictInforce"), "expcConflictInforce");
+        assert_eq!(kind_name("ultraViresInForcex"), "ultraViresInForcex");
+        // 기존 위헌 결정 계열 라벨은 그대로다.
+        assert_eq!(kind_name("unconstitutionalInForce"), "위헌 결정 조문이 남음");
+        assert_eq!(kind_name("unconstitutionalAmendedAfter"), "위헌 결정 뒤 개정됨");
+    }
+
+    #[test]
+    fn m2s3c_corpus_detection_breakdown_uses_new_kind_labels() {
+        // build.json faults 집계 키 `등급/kind` 가 보고서 분류표에서 한국어 라벨로 집계된다.
+        let faults = json!({
+            "M/ultraViresInForce": 2,
+            "M/ultraViresAmendedAfter": 1,
+            "M/expcConflictInForce": 3,
+            "M/expcConflictAmendedAfter": 1,
+            "M/expcConflictDateUnknown": 4,
+        });
+        let mut bf = serde_json::Map::new();
+        bf.insert("prec".into(), faults.clone());
+        bf.insert("expc".into(), faults);
+        let d = corpus_detection("prec", None, Some(&bf));
+        let labels: Vec<&str> = d.breakdown.iter().map(|(_, l, _)| l.as_str()).collect();
+        assert!(labels.contains(&"M 위임입법 무효 판시 조문이 남음"), "{labels:?}");
+        assert!(labels.contains(&"M 위임입법 무효 판시 뒤 개정됨"), "{labels:?}");
+        assert!(labels.contains(&"M 유권해석 충돌 조문이 남음"), "{labels:?}");
+        assert!(labels.contains(&"M 유권해석 충돌 뒤 개정됨"), "{labels:?}");
+        assert!(labels.contains(&"M 유권해석 충돌(해석일자 미상)"), "{labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.contains("ultraVires") || l.contains("expcConflict")),
+            "영문 kind 원문이 분류표에 노출됨: {labels:?}"
+        );
+        // 합계 보존(INV-02): 등급 M 합계는 11건.
+        assert_eq!(d.m, Some(11));
     }
 
     #[test]
