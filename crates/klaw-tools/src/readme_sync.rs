@@ -2240,6 +2240,17 @@ fn first_date(inner: &str, pattern: &str) -> Option<String> {
     Some(rx.captures(inner)?.get(1)?.as_str().to_string())
 }
 
+/// 패턴의 1번 캡처를 등장 순서대로 모두 돌려준다. 필수 메타 항목이 두 번
+/// 이상 나오면 첫 값만 골라 모순 줄을 침묵으로 무시하지 않도록 개수를 센다.
+fn all_captures(inner: &str, pattern: &str) -> Vec<String> {
+    let Ok(rx) = Regex::new(pattern) else {
+        return Vec::new();
+    };
+    rx.captures_iter(inner)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect()
+}
+
 fn parse_comma_u64(s: &str) -> Option<u64> {
     let cleaned = s.trim().replace("%2C", "").replace(',', "");
     if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit()) {
@@ -2316,26 +2327,39 @@ struct KlawResults {
 /// 하나라도 빠지거나 형식이 틀리면 오류를 남기고 None 을 돌려준다.
 fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option<KlawResults> {
     let before = errs.len();
-    let snap = match first_date(inner, r"입력 스냅샷 기준일:\s*\*\*([^*]+)\*\*") {
-        Some(v) if is_iso_date(v.trim()) => Some(v.trim().to_string()),
-        Some(v) => {
+    let snaps = all_captures(inner, r"입력 스냅샷 기준일:\s*\*\*([^*]+)\*\*");
+    let snap = match snaps.as_slice() {
+        [] => {
+            errs.push(format!(
+                "{name}: klaw-results 안에 입력 스냅샷 기준일이 없음"
+            ));
+            None
+        }
+        [v] if is_iso_date(v.trim()) => Some(v.trim().to_string()),
+        [v] => {
             errs.push(format!(
                 "{name}: klaw-results 입력 스냅샷 기준일이 달력 날짜가 아님: {:?}",
                 v.trim()
             ));
             None
         }
-        None => {
+        many => {
             errs.push(format!(
-                "{name}: klaw-results 안에 입력 스냅샷 기준일이 없음"
+                "{name}: klaw-results 입력 스냅샷 기준일이 {}개로 중복됨",
+                many.len()
             ));
             None
         }
     };
     // 생성기(scripts/render_readme_results.py)가 쓰는 정확 라벨만 허용한다.
     // "미완료"·"완료 예정 · 진행 중"·"완료 아님" 같은 부분 문자열을 완료로 오독하지 않는다.
-    let status = match first_date(inner, r"상태:\s*\*\*([^*]+)\*\*") {
-        Some(v) => match v.trim() {
+    let statuses = all_captures(inner, r"상태:\s*\*\*([^*]+)\*\*");
+    let status = match statuses.as_slice() {
+        [] => {
+            errs.push(format!("{name}: klaw-results 안에 상태가 없음"));
+            None
+        }
+        [v] => match v.trim() {
             "코퍼스 빌드 완료" => Some(ResultsStatus::Completed),
             "코퍼스 빌드 진행 중" => Some(ResultsStatus::Running),
             other => {
@@ -2345,18 +2369,26 @@ fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option
                 None
             }
         },
-        None => {
-            errs.push(format!("{name}: klaw-results 안에 상태가 없음"));
+        many => {
+            errs.push(format!(
+                "{name}: klaw-results 상태가 {}개로 중복됨",
+                many.len()
+            ));
             None
         }
     };
-    match first_date(inner, r"지표 갱신:\s*([^\s·*]+)") {
-        Some(v) if is_iso_date(v.trim()) => {}
-        Some(v) => errs.push(format!(
+    let updates = all_captures(inner, r"지표 갱신:\s*([^\s·*]+)");
+    match updates.as_slice() {
+        [] => errs.push(format!("{name}: klaw-results 안에 지표 갱신일이 없음")),
+        [v] if is_iso_date(v.trim()) => {}
+        [v] => errs.push(format!(
             "{name}: klaw-results 지표 갱신일이 달력 날짜가 아님: {:?}",
             v.trim()
         )),
-        None => errs.push(format!("{name}: klaw-results 안에 지표 갱신일이 없음")),
+        many => errs.push(format!(
+            "{name}: klaw-results 지표 갱신일이 {}개로 중복됨",
+            many.len()
+        )),
     }
     let mut law: Option<u64> = None;
     let mut ordin: Option<u64> = None;
@@ -2366,14 +2398,17 @@ fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option
         let Some(cells) = split_md_cells(line) else {
             continue;
         };
-        if cells.len() == 4 && cells[0] == "법령·행정규칙 (law)" {
+        // GFM 은 헤더(4열)보다 셀이 많은 행의 초과 셀을 잘라 4열 행으로 렌더하므로,
+        // 법령/자치법규 라벨은 열 수와 무관하게 행 수를 세어 5열 우회 중복 행도 닫는다.
+        // 값은 정상 4열 행에서만 읽어, 유일한 5열 행은 기존대로 건수 미확인 오류가 된다.
+        if cells.first() == Some(&"법령·행정규칙 (law)") {
             law_rows += 1;
-            if law_rows == 1 {
+            if law_rows == 1 && cells.len() == 4 {
                 law = parse_comma_u64(cells[1]);
             }
-        } else if cells.len() == 4 && cells[0] == "자치법규 (ordin)" {
+        } else if cells.first() == Some(&"자치법규 (ordin)") {
             ordin_rows += 1;
-            if ordin_rows == 1 {
+            if ordin_rows == 1 && cells.len() == 4 {
                 ordin = parse_comma_u64(cells[1]);
             }
         }
@@ -2419,22 +2454,24 @@ fn results_region_for(name: &str, txt: &str, errs: &mut Vec<String>) -> Option<S
     }
 }
 
-/// running 스냅샷 기준일의 미래 상한. 오늘(KST)보다 미래인 날짜는 오타·조작으로 보고 오류로 닫는다.
-fn running_snapshot_future_error(name: &str, snapshot: &str) -> Option<String> {
+/// klaw-results 스냅샷 기준일의 미래 상한(completed·running 공통). 오늘(KST)보다
+/// 미래인 날짜는 오타·조작으로 보고 오류로 닫는다.
+fn snapshot_future_error(name: &str, snapshot: &str) -> Option<String> {
     match default_today() {
         Ok(today) if snapshot > today.as_str() => Some(format!(
-            "{name}: klaw-results(running) 스냅샷({snapshot})이 오늘({today}, KST)보다 미래임"
+            "{name}: klaw-results 스냅샷({snapshot})이 오늘({today}, KST)보다 미래임"
         )),
         Ok(_) => None,
         Err(e) => Some(format!(
-            "{name}: 오늘 날짜를 정할 수 없어 klaw-results(running) 스냅샷({snapshot})의 미래 상한을 확인하지 못함: {e}"
+            "{name}: 오늘 날짜를 정할 수 없어 klaw-results 스냅샷({snapshot})의 미래 상한을 확인하지 못함: {e}"
         )),
     }
 }
 
 /// klaw-results 블록과 AUTO_KPI 스냅샷·수치의 정합성을 본다(P0-1).
 /// completed 는 스냅샷 날짜와 법령/자치법규 수가 완전 일치해야 하고, running 은
-/// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며 오늘(KST)보다 미래면 안 되고 한정어가 있어야 한다.
+/// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며, 두 상태 모두 기준일이 오늘(KST)보다
+/// 미래면 안 된다(running 은 한정어도 있어야 한다).
 fn check_results_consistency(
     name: &str,
     kpi: Option<&str>,
@@ -2477,6 +2514,9 @@ fn check_results_consistency(
                     res.snapshot_date, kpi_snap
                 ));
             }
+            if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
+                errs.push(e);
+            }
             if let Some((law_k, ord_k)) = kpi_laws {
                 if res.law != law_k || res.ordin != ord_k {
                     errs.push(format!(
@@ -2493,7 +2533,7 @@ fn check_results_consistency(
                     res.snapshot_date, kpi_snap
                 ));
             }
-            if let Some(e) = running_snapshot_future_error(name, &res.snapshot_date) {
+            if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
                 errs.push(e);
             }
             if !inner.contains("코퍼스 빌드 진행 중") {
@@ -2567,6 +2607,9 @@ fn check_results_ready_for_corpus_sync(
                     res.snapshot_date
                 ));
             }
+            if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
+                return Err(format!("{e} — 쓰지 않음"));
+            }
             if res.law != new_law || res.ordin != new_ordin {
                 return Err(format!(
                     "{name}: corpus sync 새 AUTO_KPI 법령 수({new_law}·{new_ordin}, 스냅샷 {new_snapshot})와 klaw-results 수치({}·{}, 스냅샷 {})가 다름 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
@@ -2581,7 +2624,7 @@ fn check_results_ready_for_corpus_sync(
                     res.snapshot_date
                 ));
             }
-            if let Some(e) = running_snapshot_future_error(name, &res.snapshot_date) {
+            if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
                 return Err(format!("{e} — 쓰지 않음"));
             }
             if !inner.contains("코퍼스 빌드 진행 중") || !inner.contains("1차 확정치") {
@@ -5666,7 +5709,195 @@ mod tests {
             "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
             r"| 법령·행정규칙 (law) | 20 | 0.9981 | 확정치 \\| 다섯째열 |",
         );
+        assert_ne!(unescaped_pipe, base_ok);
         fs::write(&ko, &unescaped_pipe).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 건수를 읽지 못함")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_completed_rejects_future_snapshot() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-completed-future");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: completed 오늘(KST) — AUTO_KPI 스냅샷도 오늘로 맞추면 통과(경계).
+        let today = default_today().unwrap();
+        let today_fixture =
+            results_fixture_ko("코퍼스 빌드 완료", &today, 20, 10).replace("2026-12-09", &today);
+        fs::write(&ko, &today_fixture).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "completed today(KST) must pass: {errs:?}");
+
+        // 음성: klaw-results 와 AUTO_KPI 스냅샷이 둘 다 미래(9999-12-31·today+30일)면
+        // 동일성만으로 통과하지 않고 미래 오류로 닫힌다(validNB-1).
+        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
+            + chrono::Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
+        for future_date in ["9999-12-31", today_plus_30.as_str()] {
+            let future = results_fixture_ko("코퍼스 빌드 완료", future_date, 20, 10)
+                .replace("2026-12-09", future_date);
+            fs::write(&ko, &future).unwrap();
+            let errs = check_repo(&root);
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains(&format!("스냅샷({future_date})")) && e.contains("미래")),
+                "completed future {future_date} errors: {errs:?}"
+            );
+        }
+
+        // corpus sync 도 completed 미래 스냅샷(둘 다 9999-12-31)을 쓰기 전에 Err 로 닫는다.
+        let future_block = results_block("코퍼스 빌드 완료", "9999-12-31", 20, 10);
+        let err =
+            check_results_ready_for_corpus_sync("README.md", &future_block, "9999-12-31", 20, 10)
+                .unwrap_err();
+        assert!(
+            err.contains("스냅샷(9999-12-31)") && err.contains("미래") && err.contains("쓰지 않음"),
+            "{err}"
+        );
+        // 양성 대조: completed 오늘(KST)은 corpus sync 도 허용.
+        let today_block = results_block("코퍼스 빌드 완료", &today, 20, 10);
+        assert!(
+            check_results_ready_for_corpus_sync("README.md", &today_block, &today, 20, 10).is_ok()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_duplicate_metadata_lines_rejected() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-duplicate-meta");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: 단일 메타 줄은 기존대로 통과.
+        let ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "single meta line must pass: {errs:?}");
+
+        let meta = "입력 스냅샷 기준일: **2026-12-09** · 상태: **코퍼스 빌드 완료** · 지표 갱신: 2026-12-25\n";
+        assert!(ok.contains(meta));
+        let cases = [
+            (
+                "snapshot-contradictory",
+                "입력 스냅샷 기준일: **2026-12-10** · 상태: **코퍼스 빌드 완료** · 지표 갱신: 2026-12-25\n",
+                "입력 스냅샷 기준일이 2개로 중복됨",
+            ),
+            (
+                "snapshot-identical",
+                meta,
+                "입력 스냅샷 기준일이 2개로 중복됨",
+            ),
+            (
+                "status-contradictory",
+                "입력 스냅샷 기준일: **2026-12-09** · 상태: **코퍼스 빌드 진행 중** · 지표 갱신: 2026-12-25\n",
+                "상태가 2개로 중복됨",
+            ),
+            (
+                "updated-contradictory",
+                "입력 스냅샷 기준일: **2026-12-09** · 상태: **코퍼스 빌드 완료** · 지표 갱신: 2026-02-30\n",
+                "지표 갱신일이 2개로 중복됨",
+            ),
+            (
+                "inline-contradictory",
+                " · 입력 스냅샷 기준일: **2026-12-10**\n",
+                "입력 스냅샷 기준일이 2개로 중복됨",
+            ),
+        ];
+        for (label, extra, needle) in cases {
+            let mutated = if label == "inline-contradictory" {
+                ok.replace(meta, &format!("{}{extra}", meta.trim_end()))
+            } else {
+                ok.replace(meta, &format!("{meta}{extra}"))
+            };
+            assert_ne!(mutated, ok, "{label}");
+            fs::write(&ko, &mutated).unwrap();
+            let errs = check_repo(&root);
+            assert!(errs.iter().any(|e| e.contains(needle)), "{label}: {errs:?}");
+        }
+
+        // corpus sync 경로도 같은 중복 메타를 쓰기 전에 Err 로 닫는다.
+        let dup = ok.replace(meta, &format!("{meta}{meta}"));
+        let err = check_results_ready_for_corpus_sync("README.md", &dup, "2026-12-09", 20, 10)
+            .unwrap_err();
+        assert!(err.contains("입력 스냅샷 기준일이 2개로 중복됨"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_overwide_duplicate_rows_rejected() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-overwide-dup");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성 대조: 정확히 4열인 law·ordin 행은 기존대로 통과.
+        let ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "well-formed rows must pass: {errs:?}");
+
+        // 음성: 비고에 비이스케이프 `|` 가 들어가 5열로 갈라진 중복 law 행(validNB-3).
+        // GFM 은 초과 셀을 잘라 4열 중복 행으로 렌더하므로 행 수에서 빠지면 안 된다.
+        let dup_law = ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n| 법령·행정규칙 (law) | 999 | 0.9981 | 우회 | 시도 |\n",
+        );
+        assert_ne!(dup_law, ok);
+        fs::write(&ko, &dup_law).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 음성: 5열로 갈라진 중복 ordin 행.
+        let dup_ordin = ok.replace(
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n",
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |\n| 자치법규 (ordin) | 777 | 0.9996 | 우회 | 시도 |\n",
+        );
+        assert_ne!(dup_ordin, ok);
+        fs::write(&ko, &dup_ordin).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("자치법규 (ordin) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 음성: 5열 행이 정상 4열 행보다 먼저 와도 두 행을 모두 세어 중복으로 닫는다.
+        let overwide_first = ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+            "| 법령·행정규칙 (law) | 999 | 0.9981 | 우회 | 시도 |\n| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |\n",
+        );
+        assert_ne!(overwide_first, ok);
+        fs::write(&ko, &overwide_first).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("법령·행정규칙 (law) 행이 2개로 중복됨")),
+            "{errs:?}"
+        );
+
+        // 음성: 유일한 law 행 자체가 5열이면 값은 읽지 않아 건수 미확인으로 닫힌다(기존 계약).
+        let single_overwide = ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 우회 | 시도 |",
+        );
+        assert_ne!(single_overwide, ok);
+        fs::write(&ko, &single_overwide).unwrap();
         let errs = check_repo(&root);
         assert!(
             errs.iter()

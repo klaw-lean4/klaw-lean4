@@ -790,8 +790,12 @@ RUNNING_DOCS = [
 
 
 def _run_render_with_kpi(td, metrics):
+    return _run_render_text(td, KPI_README, metrics)
+
+
+def _run_render_text(td, readme_text, metrics):
     readme = td / "README.md"
-    readme.write_text(KPI_README, encoding="utf-8")
+    readme.write_text(readme_text, encoding="utf-8")
     m = td / "metrics.json"
     m.write_text(json.dumps(metrics, ensure_ascii=False), encoding="utf-8")
     r = subprocess.run(
@@ -910,6 +914,32 @@ def test_consistency_snapshot_pairs():
         check(
             "consistency-unknown-status-rejected",
             r.returncode != 0 and "old" in text,
+        )
+
+    # (8b) validNB1: completed 미래 스냅샷(klaw-results 와 AUTO_KPI 둘 다 미래) → 거부, README 그대로
+    today_kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    future_30 = (today_kst + datetime.timedelta(days=30)).isoformat()
+    for label, future_date in [("9999", "9999-12-31"), ("plus30d", future_30)]:
+        with tempfile.TemporaryDirectory() as td:
+            readme_text = KPI_README.replace("2026-12-09", future_date)
+            completed_future = {**DONE_MATCH, "snapshot_date": future_date}
+            r, text = _run_render_text(Path(td), readme_text, completed_future)
+            check(
+                f"consistency-completed-future-snapshot-{label}-rejected",
+                r.returncode != 0
+                and future_date in r.stderr
+                and "미래" in r.stderr
+                and "old" in text,
+            )
+    # (8c) validNB1 양성 대조: completed 오늘(KST)은 미래가 아니므로 통과(경계)
+    with tempfile.TemporaryDirectory() as td:
+        today_iso = today_kst.isoformat()
+        readme_text = KPI_README.replace("2026-12-09", today_iso)
+        completed_today = {**DONE_MATCH, "snapshot_date": today_iso}
+        r, text = _run_render_text(Path(td), readme_text, completed_today)
+        check(
+            "consistency-completed-today-snapshot-accepted",
+            r.returncode == 0 and "old" not in text,
         )
 
     # (9) runining 한정어는 렌더 본문에 반드시 둘 다 있어야 한다(양성 대조: completed 엔 1차 확정치 없음)

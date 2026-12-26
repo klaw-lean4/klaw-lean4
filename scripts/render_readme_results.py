@@ -204,7 +204,8 @@ def check_consistency_with_readme(readme_text, metrics):
 
     AUTO_KPI 블록이 없는 README(단위 픽스처 등)에서는 대조할 대상이 없어 빈 목록을 돌려준다.
     AUTO_KPI 가 있으면 completed 는 스냅샷 날짜와 law/ordin 수가 완전 같아야 하고,
-    running 은 스냅샷 날짜가 AUTO_KPI 보다 오래되지 않아야 하며 오늘(KST)보다 미래면 안 된다.
+    running 은 스냅샷 날짜가 AUTO_KPI 보다 오래되지 않아야 하며, 두 상태 모두 오늘(KST)보다
+    미래인 스냅샷 날짜는 거부한다.
     문서 행은 정확 라벨(법령·행정규칙 (law)·자치법규 (ordin))이 정확히 하나씩 있어야 하고,
     updated_at 은 정상 README 에 쓰기 전에 항상 달력 날짜여야 한다.
     """
@@ -238,6 +239,11 @@ def check_consistency_with_readme(readme_text, metrics):
             counts[label] = _doc_count(metrics, label)
         except ValueError as e:
             errors.append(str(e))
+    today_kst = datetime.datetime.now(KST).date().isoformat()
+    if snap > today_kst:
+        errors.append(
+            f"{status} 인데 klaw-results 스냅샷({snap})이 오늘({today_kst}, KST)보다 미래임"
+        )
     if status == "completed":
         if snap != kpi_snap:
             errors.append(
@@ -260,11 +266,6 @@ def check_consistency_with_readme(readme_text, metrics):
         if snap < kpi_snap:
             errors.append(
                 f"running 인데 klaw-results 스냅샷({snap})이 AUTO_KPI 스냅샷({kpi_snap})보다 오래됨"
-            )
-        today_kst = datetime.datetime.now(KST).date().isoformat()
-        if snap > today_kst:
-            errors.append(
-                f"running 인데 klaw-results 스냅샷({snap})이 오늘({today_kst}, KST)보다 미래임"
             )
     return errors
 
