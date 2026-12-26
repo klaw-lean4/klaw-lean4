@@ -5276,4 +5276,120 @@ mod tests {
         assert_ne!(base.emit_laws, with_prec_a.emit_laws);
         assert_ne!(base.store, with_prec_a.store);
     }
+
+    #[test]
+    fn inv10_issue1182_check_detc_prec_positions_anchored() {
+        // `sig.check.v2` must hash `detc` in slot 2 and `prec` in slot 3 (after `resolve`,
+        // before trty/date/eff_date/binary digests). The rotation test above only asserts
+        // inequality, which still passes when the two arguments are swapped; here the
+        // expected digest is independently recomputed with `sha256_strs` in exact slot order.
+        let bs = sample_bin_sigs();
+        let mk = |detc: &str, prec: &str| {
+            StageSigs::compute(&StageSigInputs {
+                parse_cache_ver_base: "pv1",
+                parse_ctx_ver_base: "cv1",
+                build_src_hash: "bsh1",
+                raw: "raw_dir",
+                part: "",
+                context: "",
+                date: "20261219",
+                eff_date: "20261219",
+                detc,
+                prec,
+                trty: "",
+                has_trty: false,
+                no_lean: false,
+                no_sem: false,
+                np_layer: Some(false),
+                latest_mst: false,
+                doc: "",
+                ordin_shard: None,
+                gpu_mode: "off",
+                python: "python3",
+                ksem: "",
+                parse_cache: "",
+                parse_cache_readonly: false,
+                files_sha: "",
+                cache_dir: "cache",
+                ord_deleg_sig: "",
+                knp_hash: "knp1",
+                kiwi_args_json: "null",
+                kb_salt_hex: "",
+                lean_src: "",
+                lean_toolchain: "leanprover/lean4:v4.35.0",
+                group_schema: "2",
+                store_dir: Some("store"),
+                bin_sigs: &bs,
+            })
+        };
+        // Independent recomputation of `sig.check.v2` with `has_trty == false`.
+        let anchored_check = |resolve: &str, detc: &str, prec: &str| {
+            sha256_strs(&[
+                "sig.check.v2",
+                resolve,
+                detc,
+                prec,
+                "",
+                "20261219",
+                "20261219",
+                &bs.full_digest("klaw-check"),
+                "no_trty",
+            ])
+        };
+
+        // 1. Positive anchor: each input lands in its exact slot.
+        let base = mk("", "");
+        assert_eq!(base.check, anchored_check(&base.resolve, "", ""));
+        let detc_only = mk("snap/detc/body", "");
+        let prec_only = mk("", "snap/prec/body");
+        assert_eq!(
+            detc_only.check,
+            anchored_check(&detc_only.resolve, "snap/detc/body", ""),
+            "detc must hash into the slot right after resolve"
+        );
+        assert_eq!(
+            prec_only.check,
+            anchored_check(&prec_only.resolve, "", "snap/prec/body"),
+            "prec must hash into the slot right after detc"
+        );
+        // Swapped slots must NOT match the anchored digest.
+        assert_ne!(
+            detc_only.check,
+            anchored_check(&detc_only.resolve, "", "snap/detc/body"),
+            "detc hashed in the prec slot (mutant E) must mismatch the anchored digest"
+        );
+        assert_ne!(
+            prec_only.check,
+            anchored_check(&prec_only.resolve, "snap/prec/body", ""),
+            "prec hashed in the detc slot (mutant E) must mismatch the anchored digest"
+        );
+
+        // 2. Equivalence: detc == prec is order-independent and still matches the anchor.
+        let shared = "snap/shared/body";
+        let same = mk(shared, shared);
+        assert_eq!(same.check, anchored_check(&same.resolve, shared, shared));
+        assert_ne!(same.check, base.check);
+        assert_ne!(same.check, detc_only.check);
+        assert_ne!(same.check, prec_only.check);
+
+        // 3. Single-side negatives: changing only detc or only prec must rotate `check`
+        //    without leaking into `resolve`/upstream stages.
+        assert_ne!(base.check, detc_only.check, "detc-only change must rotate check");
+        assert_ne!(base.check, prec_only.check, "prec-only change must rotate check");
+        assert_ne!(
+            detc_only.check, prec_only.check,
+            "detc-only and prec-only must not collide"
+        );
+        for (name, sig) in [
+            ("base", &base),
+            ("detc_only", &detc_only),
+            ("prec_only", &prec_only),
+            ("same", &same),
+        ] {
+            assert_eq!(sig.resolve, base.resolve, "{name}: check inputs must not leak into resolve");
+            assert_eq!(sig.parse_raw, base.parse_raw, "{name}: parse_raw must stay unchanged");
+            assert_eq!(sig.laws_set, base.laws_set, "{name}: laws_set must stay unchanged");
+            assert_eq!(sig.tables, base.tables, "{name}: tables must stay unchanged");
+        }
+    }
 }
