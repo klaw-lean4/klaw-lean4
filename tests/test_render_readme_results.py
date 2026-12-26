@@ -4,6 +4,7 @@
 기존 렌더 검사 + INV-10 대조 검사(양성/음성 쌍, 뮤턴트 사망 대조).
 실행: python3 tests/test_render_readme_results.py
 """
+import datetime
 import json
 import re
 import shlex
@@ -753,6 +754,388 @@ def test_workflow_opens_bot_pr_never_pushes_develop():
     assert first == [["set", "-euo", "pipefail"]], first
     _assert_pr_create_fail_closed(wf)
 
+KPI_README = """# Title
+
+<!-- AUTO_KPI_START -->
+<table>
+<tr><td>
+<h3>30건</h3>
+<strong>규범 분석 완료 법령</strong><br />
+<sub>법령·행정규칙 20 + 자치법규 10</sub>
+</td></tr>
+</table>
+
+> 입력 스냅샷 기준일: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**
+<!-- AUTO_KPI_END -->
+
+<!-- klaw-results:start -->
+old
+<!-- klaw-results:end -->
+"""
+
+DONE_MATCH = {
+    **BASE,
+    "snapshot_date": "2026-12-09",
+    "build_status": "completed",
+    "documents": [
+        {"label": "법령·행정규칙 (law)", "count": 20, "coverage": 0.99, "note": ""},
+        {"label": "자치법규 (ordin)", "count": 10, "coverage": 0.98, "note": ""},
+    ],
+}
+
+RUNNING_DOCS = [
+    {"label": "법령·행정규칙 (law)", "count": 21, "coverage": 0.99, "note": "1차 확정치"},
+    {"label": "자치법규 (ordin)", "count": 11, "coverage": 0.98, "note": "1차 확정치"},
+]
+
+
+def _run_render_with_kpi(td, metrics):
+    return _run_render_text(td, KPI_README, metrics)
+
+
+def _run_render_text(td, readme_text, metrics):
+    readme = td / "README.md"
+    readme.write_text(readme_text, encoding="utf-8")
+    m = td / "metrics.json"
+    m.write_text(json.dumps(metrics, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+         str(m), str(readme)],
+        capture_output=True, text=True,
+    )
+    return r, readme.read_text(encoding="utf-8")
+
+
+def test_consistency_snapshot_pairs():
+    """INV-10: klaw-results↔AUTO_KPI 스냅샷·수치 정합성 양성/음성 쌍(P0-1/P0-3)."""
+    # (1) completed: 날짜·수치 모두 일치 → 통과(양성)
+    with tempfile.TemporaryDirectory() as td:
+        r, text = _run_render_with_kpi(Path(td), DONE_MATCH)
+        check(
+            "consistency-completed-match-accepted",
+            r.returncode == 0
+            and "| 법령·행정규칙 (law) | 20 | 0.9900 |" in text
+            and "| 자치법규 (ordin) | 10 | 0.9800 |" in text
+            and "old" not in text,
+        )
+
+    # (2) completed: 날짜 불일치 → 실패, 두 날짜 병기, README 그대로(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {**DONE_MATCH, "snapshot_date": "2026-12-10"}
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-date-mismatch-rejected",
+            r.returncode != 0
+            and "2026-12-10" in r.stderr
+            and "2026-12-09" in r.stderr,
+        )
+        check("consistency-completed-date-mismatch-untouched", "old" in text)
+
+    # (3) completed: law 수치 불일치 → 실패(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {
+            **DONE_MATCH,
+            "documents": [
+                {**DONE_MATCH["documents"][0], "count": 21},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-law-count-mismatch-rejected",
+            r.returncode != 0 and "law 21" in r.stderr and "law 20" in r.stderr,
+        )
+        check("consistency-completed-law-count-mismatch-untouched", "old" in text)
+
+    # (4) completed: ordin 수치 불일치 → 실패(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {
+            **DONE_MATCH,
+            "documents": [
+                DONE_MATCH["documents"][0],
+                {**DONE_MATCH["documents"][1], "count": 11},
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-ordin-count-mismatch-rejected",
+            r.returncode != 0 and "ordin 11" in r.stderr and "ordin 10" in r.stderr,
+        )
+        check("consistency-completed-ordin-count-mismatch-untouched", "old" in text)
+
+    # (5) running: 최신 기준일(2026-12-18 > 2026-12-09) + 한정어 → 통과(양성)
+    with tempfile.TemporaryDirectory() as td:
+        run = {
+            **BASE,
+            "snapshot_date": "2026-12-18",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), run)
+        check(
+            "consistency-running-newer-accepted",
+            r.returncode == 0
+            and "코퍼스 빌드 진행 중" in text
+            and "1차 확정치" in text,
+        )
+
+    # (6) running: 기준일이 AUTO_KPI 보다 오래됨 → 실패, 두 날짜 병기(음성)
+    with tempfile.TemporaryDirectory() as td:
+        stale = {
+            **BASE,
+            "snapshot_date": "2026-12-08",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), stale)
+        check(
+            "consistency-running-stale-rejected",
+            r.returncode != 0
+            and "2026-12-08" in r.stderr
+            and "2026-12-09" in r.stderr,
+        )
+        check("consistency-running-stale-untouched", "old" in text)
+
+    # (7) running: 같은 날짜는 허용(경계 양성)
+    with tempfile.TemporaryDirectory() as td:
+        same = {
+            **BASE,
+            "snapshot_date": "2026-12-09",
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
+        r, _text = _run_render_with_kpi(Path(td), same)
+        check("consistency-running-equal-accepted", r.returncode == 0)
+
+    # (8) build_status unknown → 거부(음성)
+    with tempfile.TemporaryDirectory() as td:
+        unknown = {**DONE_MATCH, "build_status": "unknown"}
+        r, text = _run_render_with_kpi(Path(td), unknown)
+        check(
+            "consistency-unknown-status-rejected",
+            r.returncode != 0 and "old" in text,
+        )
+
+    # (8b) validNB1: completed 미래 스냅샷(klaw-results 와 AUTO_KPI 둘 다 미래) → 거부, README 그대로
+    today_kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    future_30 = (today_kst + datetime.timedelta(days=30)).isoformat()
+    for label, future_date in [("9999", "9999-12-31"), ("plus30d", future_30)]:
+        with tempfile.TemporaryDirectory() as td:
+            readme_text = KPI_README.replace("2026-12-09", future_date)
+            completed_future = {**DONE_MATCH, "snapshot_date": future_date}
+            r, text = _run_render_text(Path(td), readme_text, completed_future)
+            check(
+                f"consistency-completed-future-snapshot-{label}-rejected",
+                r.returncode != 0
+                and future_date in r.stderr
+                and "미래" in r.stderr
+                and "old" in text,
+            )
+    # (8c) validNB1 양성 대조: completed 오늘(KST)은 미래가 아니므로 통과(경계)
+    with tempfile.TemporaryDirectory() as td:
+        today_iso = today_kst.isoformat()
+        readme_text = KPI_README.replace("2026-12-09", today_iso)
+        completed_today = {**DONE_MATCH, "snapshot_date": today_iso}
+        r, text = _run_render_text(Path(td), readme_text, completed_today)
+        check(
+            "consistency-completed-today-snapshot-accepted",
+            r.returncode == 0 and "old" not in text,
+        )
+
+    # (9) runining 한정어는 렌더 본문에 반드시 둘 다 있어야 한다(양성 대조: completed 엔 1차 확정치 없음)
+    run_out = render_mod.render({**BASE, "build_status": "running"})
+    done_out = render_mod.render({**BASE, "build_status": "completed"})
+    check(
+        "render-running-both-qualifiers",
+        "코퍼스 빌드 진행 중" in run_out and "1차 확정치" in run_out,
+    )
+    check(
+        "render-completed-no-running-qualifiers",
+        "진행 중" not in done_out and "1차 확정치" not in done_out,
+    )
+
+
+def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers():
+    """Blk1·validNB2 (INV-10): 렌더러 가드가 중복·유사 라벨·잘못된 updated_at·표지 2쌍·미래 running 날짜를 거부한다."""
+    # (1) 양성 대조: 정확 라벨·유일 행·유효 updated_at·1쌍 표지 → 통과
+    with tempfile.TemporaryDirectory() as td:
+        r, text = _run_render_with_kpi(Path(td), DONE_MATCH)
+        check(
+            "guard-positive-exact-labels-and-updated-at-accepted",
+            r.returncode == 0
+            and "old" not in text
+            and "| 법령·행정규칙 (law) | 20 | 0.9900 |" in text,
+        )
+
+    # (2) 음성: law 행 중복(20 뒤 999) → 거부, README 그대로(중복 행의 999 가 쓰이지 않음)
+    with tempfile.TemporaryDirectory() as td:
+        dup = {
+            **DONE_MATCH,
+            "documents": DONE_MATCH["documents"]
+            + [{"label": "법령·행정규칙 (law)", "count": 999, "coverage": 0.99, "note": ""}],
+        }
+        r, text = _run_render_with_kpi(Path(td), dup)
+        check(
+            "guard-duplicate-law-row-rejected",
+            r.returncode != 0 and "old" in text and "999" not in text,
+        )
+
+    # (2b) 음성: ordin 행 중복 → 거부
+    with tempfile.TemporaryDirectory() as td:
+        dup = {
+            **DONE_MATCH,
+            "documents": DONE_MATCH["documents"]
+            + [{"label": "자치법규 (ordin)", "count": 11, "coverage": 0.98, "note": ""}],
+        }
+        r, text = _run_render_with_kpi(Path(td), dup)
+        check("guard-duplicate-ordin-row-rejected", r.returncode != 0 and "old" in text)
+
+    # (2c) validNB-2 음성: 라벨 내부 개행(LF/CRLF/CR) 및 외곽 개행 중복 행 → esc() 정규화 후 중복으로 거부
+    for tag, dup_doc in [
+        ("law-lf", {"label": "법령·행정규칙\n(law)", "count": 999, "coverage": 0.99, "note": ""}),
+        ("law-crlf-pad", {"label": "\r\n법령·행정규칙\r\n(law) ", "count": 999, "coverage": 0.99, "note": ""}),
+        ("ordin-cr", {"label": "자치법규\r(ordin)", "count": 777, "coverage": 0.98, "note": ""}),
+    ]:
+        with tempfile.TemporaryDirectory() as td:
+            dup_nl = {
+                **DONE_MATCH,
+                "documents": DONE_MATCH["documents"] + [dup_doc],
+            }
+            r, text = _run_render_with_kpi(Path(td), dup_nl)
+            check(
+                f"guard-duplicate-newline-normalized-{tag}-rejected",
+                r.returncode != 0
+                and "행이 2개임" in r.stderr
+                and "old" in text
+                and "999" not in text
+                and "777" not in text,
+            )
+
+    # (2d) validNB-2 양성 대조: 단일 행의 내부 개행이 esc() 후 정확 라벨 1개로 정규화되면 렌더 결과도 단일 정확 라벨과 일치
+    with tempfile.TemporaryDirectory() as td:
+        single_nl = {
+            **DONE_MATCH,
+            "documents": [
+                {"label": "\n법령·행정규칙\n(law)\r\n", "count": 20, "coverage": 0.99, "note": ""},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), single_nl)
+        check(
+            "guard-single-newline-normalized-law-label-consistent",
+            r.returncode == 0
+            and "old" not in text
+            and text.count("법령·행정규칙 (law)") >= 1,
+        )
+
+    # (3) 음성: 유사 라벨(가짜 (law)) — 정확 라벨 행이 없어 거부, 양성 대조는 (1)
+    with tempfile.TemporaryDirectory() as td:
+        fake = {
+            **DONE_MATCH,
+            "documents": [
+                {"label": "가짜 (law)", "count": 20, "coverage": 0.99, "note": ""},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), fake)
+        check(
+            "guard-fake-law-label-rejected",
+            r.returncode != 0 and "old" in text and "law" in r.stderr,
+        )
+
+    # (4) 음성: updated_at 누락 → 거부
+    with tempfile.TemporaryDirectory() as td:
+        missing = {k: v for k, v in DONE_MATCH.items() if k != "updated_at"}
+        r, text = _run_render_with_kpi(Path(td), missing)
+        check(
+            "guard-updated-at-missing-rejected",
+            r.returncode != 0 and "updated_at" in r.stderr and "old" in text,
+        )
+
+    # (5) 음성: updated_at 무효 달력 날짜(2026-02-30) → 거부
+    with tempfile.TemporaryDirectory() as td:
+        bad_date = {**DONE_MATCH, "updated_at": "2026-02-30"}
+        r, text = _run_render_with_kpi(Path(td), bad_date)
+        check(
+            "guard-updated-at-invalid-calendar-rejected",
+            r.returncode != 0 and "2026-02-30" in r.stderr and "old" in text,
+        )
+
+    # (6) 음성: klaw-results 표지 2쌍 → 첫 쌍만 바꾸고 성공하지 않고 거부, 두 블록 모두 그대로
+    two_pairs = (
+        KPI_README
+        + "\n<!-- klaw-results:start -->\nOLD_SECOND\n<!-- klaw-results:end -->\n"
+    )
+    raised = False
+    try:
+        apply_to_readme(two_pairs, "new section\n")
+    except SystemExit:
+        raised = True
+    check("guard-two-marker-pairs-rejected", raised)
+    with tempfile.TemporaryDirectory() as td:
+        readme = Path(td) / "README.md"
+        readme.write_text(two_pairs, encoding="utf-8")
+        m = Path(td) / "metrics.json"
+        m.write_text(json.dumps(DONE_MATCH, ensure_ascii=False), encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+             str(m), str(readme)],
+            capture_output=True, text=True,
+        )
+        text = readme.read_text(encoding="utf-8")
+        check(
+            "guard-two-marker-pairs-cli-untouched",
+            r.returncode != 0 and text == two_pairs and "OLD_SECOND" in text,
+        )
+
+    # (6b) 음성: 표지 순서 뒤바뀜(end 가 먼저) → 거부
+    reversed_markers = KPI_README.replace(
+        "<!-- klaw-results:start -->\nold\n<!-- klaw-results:end -->",
+        "<!-- klaw-results:end -->\nOLD_REV\n<!-- klaw-results:start -->",
+    )
+    assert reversed_markers != KPI_README
+    raised = False
+    try:
+        apply_to_readme(reversed_markers, "new section\n")
+    except SystemExit:
+        raised = True
+    check("guard-reversed-markers-rejected", raised)
+
+    # (7) validNB2: running 미래 스냅샷(9999-12-31·today+30d) → 거부, README 그대로
+    today_kst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+    future_30 = (today_kst + datetime.timedelta(days=30)).isoformat()
+    for label, future_date in [("9999", "9999-12-31"), ("plus30d", future_30)]:
+        with tempfile.TemporaryDirectory() as td:
+            future = {
+                **BASE,
+                "snapshot_date": future_date,
+                "build_status": "running",
+                "documents": RUNNING_DOCS,
+            }
+            r, text = _run_render_with_kpi(Path(td), future)
+            check(
+                f"guard-running-future-snapshot-{label}-rejected",
+                r.returncode != 0
+                and future_date in r.stderr
+                and "미래" in r.stderr
+                and "old" in text,
+            )
+
+    # (8) 양성 대조: running 오늘(KST) 스냅샷은 통과(오늘 >= AUTO_KPI 2026-12-09)
+    with tempfile.TemporaryDirectory() as td:
+        today_run = {
+            **BASE,
+            "snapshot_date": today_kst.isoformat(),
+            "build_status": "running",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), today_run)
+        check(
+            "guard-running-today-snapshot-accepted",
+            r.returncode == 0 and "old" not in text,
+        )
+
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -764,6 +1147,8 @@ if __name__ == "__main__":
     test_document_note_none_renders_empty_cell()
     test_workflow_opens_bot_pr_never_pushes_develop()
     test_workflow_pr_create_fail_closed_guard_mutations()
+    test_consistency_snapshot_pairs()
+    test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)
