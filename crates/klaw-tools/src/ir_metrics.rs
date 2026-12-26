@@ -559,6 +559,7 @@ fn format_art_loc(
             15 => "용어정의",
             16 => "용어연계",
             17 => "목록",
+            18 => "판시사항",
             _ => "본문",
         };
         let n = art % 100_000_000;
@@ -576,6 +577,17 @@ fn format_art_loc(
         };
         if para > 0 {
             out.push_str(&format!(" 문단 {para}"));
+        }
+        // 섹션 코드라도 호(item) 좌표는 침묵 탈락시키지 않고 접미 보존한다(INV-02/03).
+        if item > 0 {
+            let (iq, ir) = (item / 1000, item % 1000);
+            if iq == 0 {
+                out.push_str(&format!(" 제{item}호"));
+            } else if ir != 0 {
+                out.push_str(&format!(" 제{iq}호의{ir}"));
+            } else {
+                out.push_str(&format!(" 제{iq}호"));
+            }
         }
         return out;
     }
@@ -2169,6 +2181,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn m2s1_format_art_loc_maps_all_18_sections_and_preserves_unknown_fallback() {
+        for (k, expected) in [
+            (1, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+        ] {
+            let base = k * 100_000_000i64;
+            assert_eq!(format_art_loc(Some(&json!(base)), None, None), expected);
+            assert_eq!(
+                format_art_loc(Some(&json!(base + 1)), None, None),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                format_art_loc(Some(&json!(base + 1002)), Some(&json!(2)), None),
+                format!("{expected} 1의2 문단 2")
+            );
+        }
+        // 음성 대조(INV-10): 미지원 섹션(19·99)은 "본문" 폴백을 유지하고 일반 조문 코드는 "제N조"를 유지한다.
+        assert_eq!(format_art_loc(Some(&json!(1_900_000_000i64)), None, None), "본문");
+        assert_eq!(format_art_loc(Some(&json!(9_900_000_000i64)), None, None), "본문");
+        assert_eq!(
+            format_art_loc(Some(&json!(1002)), Some(&json!(1)), Some(&json!(2000))),
+            "제1조의2 제1항 제2호"
+        );
+        // blk1 대조: 섹션 코드 + 유효 호(item>=1000)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
+        assert_eq!(
+            format_art_loc(Some(&json!(1_800_000_000i64)), Some(&json!(2)), Some(&json!(1500))),
+            "판시사항 문단 2 제1호의500"
+        );
+        assert_eq!(
+            format_art_loc(Some(&json!(1_800_000_000i64)), None, Some(&json!(1000))),
+            "판시사항 제1호"
+        );
+        assert_eq!(
+            format_art_loc(Some(&json!(600_000_000i64)), None, Some(&json!(2000))),
+            "별표 제2호"
+        );
     }
 
     #[test]

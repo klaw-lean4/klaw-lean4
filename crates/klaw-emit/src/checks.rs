@@ -212,40 +212,97 @@ fn nat_ge_1000(c: &str) -> bool {
     c.len() > 4 || (c.len() == 4 && c >= "1000")
 }
 
-/// `ksem_label(r)`: 조 번호는 내림 나눗셈.
+fn sec_name_of_str(k: &str) -> &'static str {
+    match k {
+        "1" => "주문",
+        "2" => "판결요지",
+        "3" => "결정요지",
+        "4" => "재결요지",
+        "5" => "회답",
+        "6" => "별표",
+        "7" => "서식",
+        "8" => "부록",
+        "9" => "구조문",
+        "10" => "신조문",
+        "11" => "삼단비교",
+        "12" => "위임정보",
+        "13" => "관련법령",
+        "14" => "체계도",
+        "15" => "용어정의",
+        "16" => "용어연계",
+        "17" => "목록",
+        "18" => "판시사항",
+        _ => "",
+    }
+}
+
+/// `ksem_label(r)`: 조 번호는 내림 나눗셈, 100_000_000 이상 섹션 코드(1..=18)는 섹션 라벨로 표기한다.
 /// 조·호 번호는 조 코드(1000 이상)여야 한다. 1·true 같은 값이 `제0조의1` 표기가 되지 않게 한다(#875).
 fn ksem_label(r: &V) -> R<String> {
     let art = art_code_canon(r.at("art")?, "art")?;
-    let (q, rem) = divmod1000(&art);
-    let mut out = format!("제{}조", q);
-    if rem != 0 {
-        out.push_str(&format!("의{}", rem));
-    }
-    if let Some(p) = r.get("para") {
-        if matches!(p, V::Null) {
-            // 항 없음
-        } else {
+    let pc_opt = match r.get("para") {
+        None | Some(V::Null) => None,
+        Some(p) => {
             let pc = nat_canon(p, "para")?;
-            if pc != "0" {
-                out.push_str(&format!(" 제{}항", pc));
-            }
+            if pc != "0" { Some(pc) } else { None }
         }
-    }
-    if let Some(it) = r.get("item") {
-        if matches!(it, V::Null) {
-            // 호 없음
-        } else {
+    };
+    let ic_opt = match r.get("item") {
+        None | Some(V::Null) => None,
+        Some(it) => {
             let ic = nat_canon(it, "item")?;
             if ic != "0" {
                 if !nat_ge_1000(&ic) {
                     return Err(format!("ValueError: 호 번호가 호 코드(1000 이상)가 아니다: {}", ic));
                 }
-                let (iq, irem) = divmod1000(&ic);
+                Some(divmod1000(&ic))
+            } else {
+                None
+            }
+        }
+    };
+    if art.len() >= 9 {
+        let sec = sec_name_of_str(&art[..art.len() - 8]);
+        if !sec.is_empty() {
+            let n_raw = art[art.len() - 8..].trim_start_matches('0');
+            let mut out = if n_raw.is_empty() {
+                sec.to_string()
+            } else {
+                let (nq, nrem) = divmod1000(n_raw);
+                if nq == "0" {
+                    format!("{sec} {nrem}")
+                } else if nrem != 0 {
+                    format!("{sec} {nq}의{nrem}")
+                } else {
+                    format!("{sec} {nq}")
+                }
+            };
+            if let Some(pc) = pc_opt {
+                out.push_str(&format!(" 문단 {}", pc));
+            }
+            // 섹션 코드라도 유효한 호(item) 좌표는 침묵 탈락시키지 않고
+            // para(문단)와 같은 방식으로 접미 보존한다(INV-02/03).
+            if let Some((iq, irem)) = ic_opt {
                 out.push_str(&format!(" 제{}호", iq));
                 if irem != 0 {
                     out.push_str(&format!("의{}", irem));
                 }
             }
+            return Ok(out);
+        }
+    }
+    let (q, rem) = divmod1000(&art);
+    let mut out = format!("제{}조", q);
+    if rem != 0 {
+        out.push_str(&format!("의{}", rem));
+    }
+    if let Some(pc) = pc_opt {
+        out.push_str(&format!(" 제{}항", pc));
+    }
+    if let Some((iq, irem)) = ic_opt {
+        out.push_str(&format!(" 제{}호", iq));
+        if irem != 0 {
+            out.push_str(&format!("의{}", irem));
         }
     }
     Ok(out)
@@ -2601,9 +2658,63 @@ mod tests {
         // frac: i128 최소값은 패닉이 아니라 오류다.
         let min = pj(&format!("[{},1]", i128::MIN));
         assert!(frac(&min).is_err());
-        // ksem_label: 음수 조 거부, 호 가지번호 보존.
+        // ksem_label: 음수 조 거부, 호 가지번호 보존, 섹션 코드(1..=18) 라벨 동기화.
         assert!(ksem_label(&pj(r#"{"art":-1000}"#)).is_err());
         assert_eq!(ksem_label(&pj(r#"{"art":1000,"item":1500}"#)).unwrap(), "제1조 제1호의500");
+        for (k, expected) in [
+            (1i64, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+        ] {
+            let base = k * 100_000_000i64;
+            assert_eq!(ksem_label(&pj(&format!(r#"{{"art":{base}}}"#))).unwrap(), expected);
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{}}}"#, base + 1))).unwrap(),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{}}}"#, base + 1000))).unwrap(),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{},"para":2}}"#, base + 1002))).unwrap(),
+                format!("{expected} 1의2 문단 2")
+            );
+            assert_eq!(
+                ksem_label(&pj(&format!(r#"{{"art":{base},"para":2,"item":1500}}"#))).unwrap(),
+                format!("{expected} 문단 2 제1호의500")
+            );
+        }
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000}"#)).unwrap(), "판시사항");
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000001,"para":2}"#)).unwrap(), "판시사항 1 문단 2");
+        assert_eq!(ksem_label(&pj(r#"{"art":600001002}"#)).unwrap(), "별표 1의2");
+        assert_eq!(ksem_label(&pj(r#"{"art":1700000001}"#)).unwrap(), "목록 1");
+        assert_eq!(ksem_label(&pj(r#"{"art":1900000000,"para":1}"#)).unwrap(), "제1900000조 제1항");
+        assert_eq!(ksem_label(&pj(r#"{"art":9900000000}"#)).unwrap(), "제9900000조");
+        assert!(ksem_label(&pj(r#"{"art":1800000000,"item":5}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":1800000000,"item":999}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":1000,"item":999}"#)).is_err());
+        assert!(ksem_label(&pj(r#"{"art":999}"#)).is_err());
+        // blk1 대조: 섹션 코드 + 유효 호(item>=1000, 5자리 10000=제10호 포함)는 침묵 탈락이 아니라 접미 보존(INV-02/03).
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"para":2,"item":1500}"#)).unwrap(), "판시사항 문단 2 제1호의500");
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"item":1000}"#)).unwrap(), "판시사항 제1호");
+        assert_eq!(ksem_label(&pj(r#"{"art":1800000000,"item":10000}"#)).unwrap(), "판시사항 제10호");
+        assert_eq!(ksem_label(&pj(r#"{"art":600000000,"item":2000}"#)).unwrap(), "별표 제2호");
         // deleg 문자열은 전체가 원자이며, 규범 조건(conds)에 양의 조건으로 있어야 한다.
         assert_eq!(
             deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[["대통령령으로 정한다",false]]}"#))
