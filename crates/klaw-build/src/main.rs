@@ -30966,4 +30966,71 @@ fn fixture() {}
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn issue_1187_emit_garbage_stdout_does_not_record_emit_input_stats() {
+        // INV-03/INV-10: klaw-emit 이 exit 0 이어도 mods stdout 이 JSON 이 아니면 파싱 실패로
+        // emit 단계가 실패하고, 집계 기록은 그 뒤에만 일어나므로 선행 오염이 없어야 한다.
+        // (기록을 mods 파싱 앞으로 옮기는 뮤턴트는 exit 1 실패 테스트만으로는 생존한다.)
+        let dir = mk_temp_dir("issue1187_emit_garbage_atomic");
+        let out = dir.join("out");
+        let raw = dir.join("raw");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&raw).unwrap();
+        let law = law_1186(
+            "TRTY2308",
+            json!([{
+                "code": 16000,
+                "deleted": false,
+                "paras": [{"no": 1, "deleted": false, "items": [{"no": 1}]}]
+            }]),
+        );
+        let laws_in = dir.join("laws.in.jsonl");
+        let mut law_line = std_line(&law);
+        law_line.push(b'\n');
+        fs::write(&laws_in, law_line).unwrap();
+        let refs_in = dir.join("refs.in.jsonl");
+        fs::write(&refs_in, b"").unwrap();
+        fs::write(out.join("faults.jsonl"), b"").unwrap();
+        write_bytes(&out.join("summary.json"), &indent1(&json!({"laws": 1}))).unwrap();
+        let summary_before = fs::read(out.join("summary.json")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake = dir.join("klaw-emit-garbage.sh");
+            fs::write(&fake, "#!/bin/sh\necho 'not json'\nexit 0\n").unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let args = parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw.to_string_lossy().into(),
+                "--out".into(),
+                out.to_string_lossy().into(),
+                "--jobs".into(),
+                "1".into(),
+            ]);
+            let env = Env {
+                rust_root: dir.clone(),
+                bins: HashMap::from([("klaw-emit", fake.to_string_lossy().into_owned())]),
+                probe: json!({"lean_src": dir.to_string_lossy()}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            b.laws_path = Some(laws_in.clone());
+            b.refs_checked = Some(refs_in.clone());
+            assert!(
+                stage_emit_inner(&b).is_err(),
+                "garbage mods stdout must fail the emit stage"
+            );
+            assert!(
+                !out.join("emit_inputs.json").exists(),
+                "mods parse failure must not write emit_inputs.json"
+            );
+            assert_eq!(
+                fs::read(out.join("summary.json")).unwrap(),
+                summary_before,
+                "mods parse failure must not mutate summary.json"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

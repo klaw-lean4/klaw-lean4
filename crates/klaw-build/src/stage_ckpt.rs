@@ -4685,6 +4685,113 @@ mod tests {
     }
 
     #[test]
+    fn inv03_issue1187_sem_no_lean_check_summary_exempt_and_norm_pin() {
+        // --no-lean 이어도 sem 이 켜져 있으면 norm_checks 가 summary.json 을 다시 쓰므로
+        // check 레코드의 summary.json 해시는 면제되고(!no_sem 축), 최종 해시는 norm_checks
+        // 레코드가 고정한다. 면제 조건에서 !no_sem 축을 빼는 뮤턴트(!no_lean 만)는
+        // no-sem 슬라이스 테스트만으로는 생존하므로 이 슬라이스로 고정한다(INV-03/INV-07).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_1187_sem_nolean_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+        let mk_build = || -> Build {
+            let v: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--date".into(),
+                "20261223".into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            let args = crate::parse_args(&v);
+            let env = crate::Env {
+                rust_root: dir.clone(),
+                bins: HashMap::new(),
+                probe: serde_json::json!({}),
+            };
+            let mut b = Build::new(args, env).unwrap();
+            init_runtime(&mut b);
+            b
+        };
+        let b_base = mk_build();
+        let slice_key = b_base.ckpt.slice_key.clone();
+        let blobs_dir = b_base.ckpt.blobs_dir.clone().unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let s0 = "{\"laws\":1}\n";
+        let s1 = "{\"laws\":1,\"norm_edges\":2}\n";
+        fs::write(blobs_dir.join("summary_check.json"), s0).unwrap();
+        fs::write(out_dir.join("summary.json"), s1).unwrap();
+        let s0_sha = sha256_file(&blobs_dir.join("summary_check.json").to_string_lossy()).unwrap();
+        let s1_sha = sha256_file(&out_dir.join("summary.json").to_string_lossy()).unwrap();
+        let mut stages = BTreeMap::new();
+        for st in required_active_stages() {
+            let mut rec = StageRecord {
+                sig: b_base.stage_sigs.sig_for_stage(st).unwrap_or_default(),
+                ..Default::default()
+            };
+            if st == "check" {
+                rec.blobs.insert("summary_check.json".into(), s0_sha.clone());
+                rec.outputs.insert("summary.json".into(), s0_sha.clone());
+            } else if st == "norm_checks" {
+                rec.outputs.insert("summary.json".into(), s1_sha.clone());
+            } else {
+                rec.absent_outputs
+                    .push(format!("__absent_probe_{st}__.out"));
+            }
+            stages.insert(st.to_string(), rec);
+        }
+        let manifest = CkptManifest {
+            schema: CKPT_SCHEMA,
+            slices: BTreeMap::from([(
+                slice_key,
+                SliceCkpt {
+                    last_flush_unix_ms: 0,
+                    input_files_sha256: b_base.ckpt.cur_input_sha.clone(),
+                    input_files_meta: BTreeMap::new(),
+                    stages,
+                },
+            )]),
+        };
+        let mp = manifest_path(&cache_dir);
+        fs::create_dir_all(mp.parent().unwrap()).unwrap();
+        fs::write(&mp, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        // 양성: check 의 S0 해시는 norm_checks 재작성으로 면제되고 norm_checks 가 S1 을 고정한다.
+        let b_pos = mk_build();
+        assert!(
+            verify_fast_unchanged_guard(&b_pos),
+            "sem no-lean slice with check(S0) + norm_checks(S1) summary pins must pass"
+        );
+        // 음성: 최종 summary.json 변조는 norm_checks 고정에 걸려 거부된다.
+        fs::write(out_dir.join("summary.json"), "{\"laws\":1,\"norm_edges\":99}\n").unwrap();
+        let b_neg = mk_build();
+        assert!(
+            !verify_fast_unchanged_guard(&b_neg),
+            "tampered final summary.json must fail fast_unchanged guard in sem no-lean slice"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv03_inv10_laws_and_checks_module_requires_files() {
         let dir = std::env::temp_dir().join(format!(
             "klaw_ckpt_laws_checks_req_{}_{}",
