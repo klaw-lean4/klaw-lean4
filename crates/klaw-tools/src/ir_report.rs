@@ -302,7 +302,7 @@ fn split_fault_key(k: &str) -> (&str, &str) {
 /// - 정수가 아닌 값(문자열·실수·null·불리언·배열·객체): 0 으로 접지 않고 무효 사유를 남긴다.
 ///
 /// 무효 항목을 조용히 버리면 `breakdown` 은 비고 `m = Some(0)`·`measured = true` 가 되어
-/// "측정했는데 검출 0건"으로 위장된다. 무효 항목은 1건으로 세어 등급 합계(`a`/`m`)와
+/// "측정했는데 검출 0건"으로 위장된다. 무효 항목은 1건으로 세어 등급 합계(`a`/`b`/`c`/`m`)와
 /// `breakdown` 합계가 서로 맞도록 한다.
 fn fault_count(v: &Value) -> Option<(i64, Option<String>)> {
     match v.as_i64() {
@@ -388,6 +388,8 @@ fn corpus_detection(
     };
 
     let mut fault_a = 0i64;
+    let mut fault_b = 0i64;
+    let mut fault_c = 0i64;
     let mut fault_m = 0i64;
     let mut fault_unranked = 0i64;
     let mut breakdown: Vec<(u8, String, i64)> = Vec::new();
@@ -403,6 +405,10 @@ fn corpus_detection(
             } else {
                 if gr == "A" {
                     fault_a += n;
+                } else if gr == "B" {
+                    fault_b += n;
+                } else if gr == "C" {
+                    fault_c += n;
                 } else if gr == "M" {
                     fault_m += n;
                 }
@@ -427,8 +433,17 @@ fn corpus_detection(
         .and_then(|o| o.get("grade_a"))
         .and_then(Value::as_i64)
         .or_else(|| fm.map(|_| fault_a));
-    let b = m.and_then(|o| o.get("grade_b")).and_then(Value::as_i64);
-    let c_gr = m.and_then(|o| o.get("grade_c")).and_then(Value::as_i64);
+    // B·C 등급도 A·M 과 같이 `faults` 집계로 폴백한다 (#1184 validNB-1).
+    // metrics 행이 없거나 `grade_b`/`grade_c` 가 null 인 코퍼스에 `B/*`·`C/*` faults 만 있으면
+    // b·c 가 None 으로 남아 breakdown 은 비지 않는데 total_signals()==0 이 되는 모순이 생긴다.
+    let b = m
+        .and_then(|o| o.get("grade_b"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_b));
+    let c_gr = m
+        .and_then(|o| o.get("grade_c"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_c));
     let m_gr = m
         .and_then(|o| o.get("grade_m"))
         .and_then(Value::as_i64)
@@ -3447,6 +3462,171 @@ mod tests {
         assert_eq!(d_ok.breakdown.len(), 2);
         assert_eq!(d_ok.m, Some(5));
         assert_eq!(d_ok.total_signals(), 5);
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_bc_grade_faults_fallback_without_metrics() {
+        // #1184 validNB-1: `a`·`m` 만 faults 집계 폴백이 있고 `b`·`c` 에는 없으면, metrics 행이
+        // 없거나 grade_b/grade_c 가 null 인 코퍼스에 `B/*`·`C/*` faults 만 있을 때 breakdown 은
+        // 비어 있지 않은데 total_signals()==0 이 되는 모순이 생긴다. B·C 도 faults 집계로
+        // 폴백해 breakdown 합과 total_signals() 가 서로 맞도록 한다(INV-10 음성 단언).
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "B/danglingArticle": 2,
+                "B/deletedArticle": 1,
+                "C/danglingPara": 3,
+                "C/unconstitutionalInForce": 4,
+            }),
+        );
+        let expected: Vec<(u8, String, i64)> = vec![
+            (1, "B 없는 조 인용".into(), 2),
+            (1, "B 삭제된 조 인용".into(), 1),
+            (2, "C 위헌 결정 조문이 남음".into(), 4),
+            (2, "C 없는 항 인용".into(), 3),
+        ];
+        let breakdown_sum: i64 = expected.iter().map(|(_, _, n)| *n).sum();
+        assert_eq!(breakdown_sum, 10);
+
+        // ① metrics 행 자체가 없는 코퍼스
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        assert_eq!(d.a, Some(0), "A/* 키가 없으면 0");
+        assert_eq!(d.b, Some(3), "B 등급 합 = B/* faults 합");
+        assert_eq!(d.c, Some(7), "C 등급 합 = C/* faults 합");
+        assert_eq!(d.m, Some(0), "M/* 키가 없으면 0");
+        assert_eq!(
+            d.total_signals(),
+            breakdown_sum,
+            "총 신호 수 = breakdown 합"
+        );
+        assert!(
+            d.total_signals() > 0,
+            "breakdown 이 비지 않는데 0건이면 안 된다"
+        );
+
+        // ② metrics 행은 있으나 grade_b/grade_c 가 null 인 코퍼스 — 같은 폴백이 적용된다.
+        let mut metrics_null = serde_json::Map::new();
+        metrics_null.insert(
+            "prec".into(),
+            json!({
+                "laws": 50,
+                "refs": 100,
+                "refs_ok": 90,
+                "units": 20,
+                "parsed": 18,
+                "grade_a": null,
+                "grade_b": null,
+                "grade_c": null,
+                "grade_m": null,
+            }),
+        );
+        let d_null = corpus_detection("prec", Some(&metrics_null), Some(&bf));
+        assert!(d_null.detection_measured());
+        assert_eq!(d_null.breakdown, expected, "breakdown 은 ①과 같다");
+        assert_eq!(d_null.a, Some(0));
+        assert_eq!(d_null.b, Some(3), "grade_b null → faults B 합 폴백");
+        assert_eq!(d_null.c, Some(7), "grade_c null → faults C 합 폴백");
+        assert_eq!(d_null.m, Some(0));
+        assert_eq!(d_null.total_signals(), breakdown_sum);
+        assert!(
+            d_null.has_refs && d_null.has_parse,
+            "metrics 행의 refs·parse 지표도 읽힌다"
+        );
+
+        // ③ 양성 대조: metrics 의 grade_b/grade_c 가 숫자면 metrics 값이 우선한다.
+        let mut metrics_full = serde_json::Map::new();
+        metrics_full.insert(
+            "prec".into(),
+            json!({"grade_a": 0, "grade_b": 9, "grade_c": 11, "grade_m": 0}),
+        );
+        let d_full = corpus_detection("prec", Some(&metrics_full), Some(&bf));
+        assert_eq!(d_full.b, Some(9), "metrics grade_b 우선");
+        assert_eq!(d_full.c, Some(11), "metrics grade_c 우선");
+        assert_eq!(d_full.total_signals(), 20, "metrics 값(9+11)이 신호 합이다");
+    }
+
+    #[test]
+    fn issue_1184_corpus_detection_a_grade_invalid_fault_counts() {
+        // #1184 validNB-2: 기존 NB1 테스트는 무효 집계값 fixture 가 모두 `M/*` 키뿐이라
+        // `A/*` 키의 무효값 처리 변이(무효 A 값을 fault_a 누적에서 빼는 등)가 SURVIVED 했다.
+        // A 등급의 비정수·비양수 집계값도 M 과 같은 사유 라벨로 1건씩 세어 `a` 합계와
+        // breakdown 합, total_signals() 가 서로 맞는지 음성/양성 쌍으로 고정한다.
+        let mut bf = serde_json::Map::new();
+        bf.insert(
+            "prec".into(),
+            json!({
+                "A/danglingArticle": "2",   // 비정수: 문자열
+                "A/deletedArticle": 1.5,    // 비정수: 실수
+                "A/danglingPara": -3,       // 비양수: 음수
+                "A/danglingItem": null,     // 비정수: null
+                "A/citeOrder": 0,           // 0 은 결함 없음(정상 제외)
+            }),
+        );
+        let d = corpus_detection("prec", None, Some(&bf));
+        assert!(d.detection_measured(), "faults 가 있으면 측정된 것이다");
+        let expected: Vec<(u8, String, i64)> = vec![
+            (0, "A 삭제된 조 인용 (비정수 집계값 1.5)".into(), 1),
+            (0, "A 없는 조 인용 (비정수 집계값 \"2\")".into(), 1),
+            (0, "A 없는 항 인용 (비양수 집계값 -3)".into(), 1),
+            (0, "A 없는 호 인용 (비정수 집계값 null)".into(), 1),
+        ];
+        assert_eq!(d.breakdown.len(), 4, "{:?}", d.breakdown);
+        assert_eq!(d.breakdown, expected);
+        // 무효 A 값을 버리거나 fault_a 누적에서 빼면 여기서 깨진다.
+        assert_eq!(d.a, Some(4), "무효 A 4건도 1건씩 a 에 포함");
+        assert_eq!(
+            d.a,
+            Some(d.breakdown.iter().map(|(_, _, n)| *n).sum::<i64>()),
+            "a 집계와 breakdown 합 정합"
+        );
+        assert_eq!(d.b, Some(0), "B/* 키가 없다");
+        assert_eq!(d.c, Some(0), "C/* 키가 없다");
+        assert_eq!(d.m, Some(0), "M/* 키가 없다");
+        assert_eq!(d.unranked_faults, 0);
+        assert_eq!(d.total_signals(), 4, "검출 0건으로 묻히지 않는다");
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비정수 집계값")),
+            "비정수 사유 라벨: {:?}",
+            d.breakdown
+        );
+        assert!(
+            d.breakdown
+                .iter()
+                .any(|(_, l, _)| l.contains("비양수 집계값")),
+            "비양수 사유 라벨: {:?}",
+            d.breakdown
+        );
+
+        // 양성 대조 ①: 정상 정수 A 값은 건수를 그대로 쓴다.
+        let mut ok = serde_json::Map::new();
+        ok.insert("prec".into(), json!({"A/danglingArticle": 3}));
+        let d_ok = corpus_detection("prec", None, Some(&ok));
+        assert_eq!(d_ok.breakdown, vec![(0, "A 없는 조 인용".to_string(), 3)]);
+        assert_eq!(d_ok.a, Some(3));
+        assert_eq!(d_ok.total_signals(), 3);
+
+        // 양성 대조 ②: 정상 A 값과 무효 A 값이 섞여도 a = 정상 건수 + 무효 항목 수 로 정합한다.
+        let mut mixed = serde_json::Map::new();
+        mixed.insert(
+            "prec".into(),
+            json!({"A/danglingArticle": 3, "A/danglingPara": -1}),
+        );
+        let d_mixed = corpus_detection("prec", None, Some(&mixed));
+        assert_eq!(
+            d_mixed.breakdown,
+            vec![
+                (0, "A 없는 조 인용".to_string(), 3),
+                (0, "A 없는 항 인용 (비양수 집계값 -1)".to_string(), 1),
+            ]
+        );
+        assert_eq!(d_mixed.a, Some(4), "정상 3건 + 무효 1건");
+        assert_eq!(d_mixed.total_signals(), 4);
     }
 
     #[test]
