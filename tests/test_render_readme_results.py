@@ -753,6 +753,157 @@ def test_workflow_opens_bot_pr_never_pushes_develop():
     assert first == [["set", "-euo", "pipefail"]], first
     _assert_pr_create_fail_closed(wf)
 
+KPI_README = """# Title
+
+<!-- AUTO_KPI_START -->
+<table>
+<tr><td>
+<h3>30건</h3>
+<strong>규범 분석 완료 법령</strong><br />
+<sub>법령·행정규칙 20 + 자치법규 10</sub>
+</td></tr>
+</table>
+
+> 입력 스냅샷 기준일: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**
+<!-- AUTO_KPI_END -->
+
+<!-- klaw-results:start -->
+old
+<!-- klaw-results:end -->
+"""
+
+DONE_MATCH = {
+    **BASE,
+    "snapshot_date": "2026-12-09",
+    "build_status": "completed",
+    "documents": [
+        {"label": "법령·행정규칙 (law)", "count": 20, "coverage": 0.99, "note": ""},
+        {"label": "자치법규 (ordin)", "count": 10, "coverage": 0.98, "note": ""},
+    ],
+}
+
+
+def _run_render_with_kpi(td, metrics):
+    readme = td / "README.md"
+    readme.write_text(KPI_README, encoding="utf-8")
+    m = td / "metrics.json"
+    m.write_text(json.dumps(metrics, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/render_readme_results.py"),
+         str(m), str(readme)],
+        capture_output=True, text=True,
+    )
+    return r, readme.read_text(encoding="utf-8")
+
+
+def test_consistency_snapshot_pairs():
+    """INV-10: klaw-results↔AUTO_KPI 스냅샷·수치 정합성 양성/음성 쌍(P0-1/P0-3)."""
+    # (1) completed: 날짜·수치 모두 일치 → 통과(양성)
+    with tempfile.TemporaryDirectory() as td:
+        r, text = _run_render_with_kpi(Path(td), DONE_MATCH)
+        check(
+            "consistency-completed-match-accepted",
+            r.returncode == 0
+            and "| 법령·행정규칙 (law) | 20 | 0.9900 |" in text
+            and "| 자치법규 (ordin) | 10 | 0.9800 |" in text
+            and "old" not in text,
+        )
+
+    # (2) completed: 날짜 불일치 → 실패, 두 날짜 병기, README 그대로(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {**DONE_MATCH, "snapshot_date": "2026-12-10"}
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-date-mismatch-rejected",
+            r.returncode != 0
+            and "2026-12-10" in r.stderr
+            and "2026-12-09" in r.stderr,
+        )
+        check("consistency-completed-date-mismatch-untouched", "old" in text)
+
+    # (3) completed: law 수치 불일치 → 실패(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {
+            **DONE_MATCH,
+            "documents": [
+                {**DONE_MATCH["documents"][0], "count": 21},
+                DONE_MATCH["documents"][1],
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-law-count-mismatch-rejected",
+            r.returncode != 0 and "law 21" in r.stderr and "law 20" in r.stderr,
+        )
+        check("consistency-completed-law-count-mismatch-untouched", "old" in text)
+
+    # (4) completed: ordin 수치 불일치 → 실패(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {
+            **DONE_MATCH,
+            "documents": [
+                DONE_MATCH["documents"][0],
+                {**DONE_MATCH["documents"][1], "count": 11},
+            ],
+        }
+        r, text = _run_render_with_kpi(Path(td), bad)
+        check(
+            "consistency-completed-ordin-count-mismatch-rejected",
+            r.returncode != 0 and "ordin 11" in r.stderr and "ordin 10" in r.stderr,
+        )
+        check("consistency-completed-ordin-count-mismatch-untouched", "old" in text)
+
+    # (5) running: 최신 기준일(2026-12-18 > 2026-12-09) + 한정어 → 통과(양성)
+    with tempfile.TemporaryDirectory() as td:
+        run = {**BASE, "snapshot_date": "2026-12-18", "build_status": "running"}
+        r, text = _run_render_with_kpi(Path(td), run)
+        check(
+            "consistency-running-newer-accepted",
+            r.returncode == 0
+            and "코퍼스 빌드 진행 중" in text
+            and "1차 확정치" in text,
+        )
+
+    # (6) running: 기준일이 AUTO_KPI 보다 오래됨 → 실패, 두 날짜 병기(음성)
+    with tempfile.TemporaryDirectory() as td:
+        stale = {**BASE, "snapshot_date": "2026-12-08", "build_status": "running"}
+        r, text = _run_render_with_kpi(Path(td), stale)
+        check(
+            "consistency-running-stale-rejected",
+            r.returncode != 0
+            and "2026-12-08" in r.stderr
+            and "2026-12-09" in r.stderr,
+        )
+        check("consistency-running-stale-untouched", "old" in text)
+
+    # (7) running: 같은 날짜는 허용(경계 양성)
+    with tempfile.TemporaryDirectory() as td:
+        same = {**BASE, "snapshot_date": "2026-12-09", "build_status": "running"}
+        r, _text = _run_render_with_kpi(Path(td), same)
+        check("consistency-running-equal-accepted", r.returncode == 0)
+
+    # (8) build_status unknown → 거부(음성)
+    with tempfile.TemporaryDirectory() as td:
+        unknown = {**DONE_MATCH, "build_status": "unknown"}
+        r, text = _run_render_with_kpi(Path(td), unknown)
+        check(
+            "consistency-unknown-status-rejected",
+            r.returncode != 0 and "old" in text,
+        )
+
+    # (9) runining 한정어는 렌더 본문에 반드시 둘 다 있어야 한다(양성 대조: completed 엔 1차 확정치 없음)
+    run_out = render_mod.render({**BASE, "build_status": "running"})
+    done_out = render_mod.render({**BASE, "build_status": "completed"})
+    check(
+        "render-running-both-qualifiers",
+        "코퍼스 빌드 진행 중" in run_out and "1차 확정치" in run_out,
+    )
+    check(
+        "render-completed-no-running-qualifiers",
+        "진행 중" not in done_out and "1차 확정치" not in done_out,
+    )
+
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -764,6 +915,7 @@ if __name__ == "__main__":
     test_document_note_none_renders_empty_cell()
     test_workflow_opens_bot_pr_never_pushes_develop()
     test_workflow_pr_create_fail_closed_guard_mutations()
+    test_consistency_snapshot_pairs()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)

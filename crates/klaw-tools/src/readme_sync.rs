@@ -1656,6 +1656,7 @@ fn plan_ko_corpus(
             missing.join(", ")
         ));
     }
+    check_results_ready_for_corpus_sync("README.md", &text, &snap_label, law.laws, ord.laws)?;
 
     if report_rx.is_match(&text) {
         text = report_rx.replace_all(&text, NoExpand(&generated)).into_owned();
@@ -1893,6 +1894,7 @@ fn plan_en_corpus(
             missing.join(", ")
         ));
     }
+    check_results_ready_for_corpus_sync("README.en.md", &text, &snap_label, law.laws, ord.laws)?;
 
     text = report_rx.replace_all(&text, NoExpand(&generated)).into_owned();
     let kpi = format_kpi_en(&law, &ord, &snap_label, &build_date, source_totals);
@@ -2268,13 +2270,273 @@ fn split_md_cells(line: &str) -> Option<Vec<&str>> {
     Some(cells)
 }
 
+const RESULTS_START: &str = "<!-- klaw-results:start -->";
+const RESULTS_END: &str = "<!-- klaw-results:end -->";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultsStatus {
+    Completed,
+    Running,
+}
+
+struct KlawResults {
+    snapshot_date: String,
+    status: ResultsStatus,
+    law: u64,
+    ordin: u64,
+}
+
+/// klaw-results 안쪽 글에서 기준일·상태·갱신일·법령/자치법규 수를 읽는다.
+/// 하나라도 빠지거나 형식이 틀리면 오류를 남기고 None 을 돌려준다.
+fn parse_klaw_results(name: &str, inner: &str, errs: &mut Vec<String>) -> Option<KlawResults> {
+    let before = errs.len();
+    let snap = match first_date(inner, r"입력 스냅샷 기준일:\s*\*\*([^*]+)\*\*") {
+        Some(v) if is_iso_date(v.trim()) => Some(v.trim().to_string()),
+        Some(v) => {
+            errs.push(format!(
+                "{name}: klaw-results 입력 스냅샷 기준일이 달력 날짜가 아님: {:?}",
+                v.trim()
+            ));
+            None
+        }
+        None => {
+            errs.push(format!(
+                "{name}: klaw-results 안에 입력 스냅샷 기준일이 없음"
+            ));
+            None
+        }
+    };
+    let status = match first_date(inner, r"상태:\s*\*\*([^*]+)\*\*") {
+        Some(v) => {
+            let t = v.trim();
+            let lower = t.to_ascii_lowercase();
+            if t.contains("완료") || lower.contains("completed") {
+                Some(ResultsStatus::Completed)
+            } else if t.contains("진행 중") || lower.contains("running") {
+                Some(ResultsStatus::Running)
+            } else {
+                errs.push(format!(
+                    "{name}: klaw-results 상태를 알 수 없음: {t:?}"
+                ));
+                None
+            }
+        }
+        None => {
+            errs.push(format!("{name}: klaw-results 안에 상태가 없음"));
+            None
+        }
+    };
+    match first_date(inner, r"지표 갱신:\s*([^\s·*]+)") {
+        Some(v) if is_iso_date(v.trim()) => {}
+        Some(v) => errs.push(format!(
+            "{name}: klaw-results 지표 갱신일이 달력 날짜가 아님: {:?}",
+            v.trim()
+        )),
+        None => errs.push(format!("{name}: klaw-results 안에 지표 갱신일이 없음")),
+    }
+    let mut law: Option<u64> = None;
+    let mut ordin: Option<u64> = None;
+    for line in inner.lines() {
+        let Some(cells) = split_md_cells(line) else {
+            continue;
+        };
+        if cells.len() == 4 && cells[0] == "법령·행정규칙 (law)" {
+            law = parse_comma_u64(cells[1]);
+        } else if cells.len() == 4 && cells[0] == "자치법규 (ordin)" {
+            ordin = parse_comma_u64(cells[1]);
+        }
+    }
+    if law.is_none() {
+        errs.push(format!(
+            "{name}: klaw-results 표에서 법령·행정규칙 (law) 건수를 읽지 못함"
+        ));
+    }
+    if ordin.is_none() {
+        errs.push(format!(
+            "{name}: klaw-results 표에서 자치법규 (ordin) 건수를 읽지 못함"
+        ));
+    }
+    if errs.len() != before {
+        return None;
+    }
+    Some(KlawResults {
+        snapshot_date: snap?,
+        status: status?,
+        law: law?,
+        ordin: ordin?,
+    })
+}
+
+/// README.md 는 klaw-results 표지가 정확히 한 쌍 있어야 하고, README.en.md 는
+/// 없으면 허용하되 표지가 하나라도 있으면 같은 규칙으로 검증한다.
+fn results_region_for(name: &str, txt: &str, errs: &mut Vec<String>) -> Option<String> {
+    if name == "README.md" || txt.contains(RESULTS_START) || txt.contains(RESULTS_END) {
+        marker_region(txt, name, "klaw-results", RESULTS_START, RESULTS_END, errs)
+    } else {
+        None
+    }
+}
+
+/// klaw-results 블록과 AUTO_KPI 스냅샷·수치의 정합성을 본다(P0-1).
+/// completed 는 스냅샷 날짜와 법령/자치법규 수가 완전 일치해야 하고, running 은
+/// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며 한정어가 있어야 한다.
+fn check_results_consistency(
+    name: &str,
+    kpi: Option<&str>,
+    results: Option<&str>,
+    errs: &mut Vec<String>,
+) {
+    let Some(inner) = results else {
+        return;
+    };
+    let Some(res) = parse_klaw_results(name, inner, errs) else {
+        return;
+    };
+    let is_ko = name == "README.md";
+    let kpi_snap_pat = if is_ko {
+        r"입력 스냅샷 기준일:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*"
+    } else {
+        r"\*\*Input Snapshot:\*\*\s*(\d{4}-\d{2}-\d{2})"
+    };
+    let Some(kpi_snap) = kpi.and_then(|k| first_date(k, kpi_snap_pat)) else {
+        errs.push(format!(
+            "{name}: klaw-results 스냅샷({})과 대조할 AUTO_KPI 입력 스냅샷 날짜가 없음",
+            res.snapshot_date
+        ));
+        return;
+    };
+    let kpi_laws = kpi.and_then(|k| {
+        let pat = if is_ko {
+            r"<h3>([\d,]+)건</h3>\s*<strong>규범 분석 완료 법령</strong><br />\s*<sub>법령·행정규칙 ([\d,]+) \+ 자치법규 ([\d,]+)</sub>"
+        } else {
+            r"<h3>([\d,]+)</h3>\s*<strong>Norm-Analyzed Laws</strong><br />\s*<sub>Statutes &amp; Rules ([\d,]+) \+ Ordinances ([\d,]+)</sub>"
+        };
+        let cap = Regex::new(pat).ok()?.captures(k)?;
+        Some((parse_comma_u64(&cap[2])?, parse_comma_u64(&cap[3])?))
+    });
+    match res.status {
+        ResultsStatus::Completed => {
+            if res.snapshot_date != kpi_snap {
+                errs.push(format!(
+                    "{name}: klaw-results 스냅샷({})과 AUTO_KPI 스냅샷({})이 불일치(completed는 완전 일치 필요)",
+                    res.snapshot_date, kpi_snap
+                ));
+            }
+            if let Some((law_k, ord_k)) = kpi_laws {
+                if res.law != law_k || res.ordin != ord_k {
+                    errs.push(format!(
+                        "{name}: klaw-results 법령·행정규칙 수({})·자치법규 수({})가 AUTO_KPI({law_k}·{ord_k}, 스냅샷 {kpi_snap})와 불일치(klaw-results 스냅샷 {})",
+                        res.law, res.ordin, res.snapshot_date
+                    ));
+                }
+            }
+        }
+        ResultsStatus::Running => {
+            if res.snapshot_date < kpi_snap {
+                errs.push(format!(
+                    "{name}: klaw-results 스냅샷({})이 AUTO_KPI 스냅샷({})보다 오래됨",
+                    res.snapshot_date, kpi_snap
+                ));
+            }
+            if !inner.contains("코퍼스 빌드 진행 중") {
+                errs.push(format!(
+                    "{name}: klaw-results(running)에 '코퍼스 빌드 진행 중' 한정어가 없음"
+                ));
+            }
+            if !inner.contains("1차 확정치") {
+                errs.push(format!(
+                    "{name}: klaw-results(running)에 '1차 확정치' 한정어가 없음"
+                ));
+            }
+        }
+    }
+}
+
+/// corpus sync 로 AUTO_KPI 스냅샷·수치가 갱신된 뒤에도 klaw-results 블록이
+/// check_repo 규칙과 맞도록, 블록이 있으면 표지·필수 항목을 검사하고
+/// 새 AUTO_KPI 와 어긋나면 쓰기 전에 Err 로 멈춘다(P0-2).
+/// klaw-results 날짜 스탬프만 몰래 바꾸지 않는다 — 재렌더는 같은 snapshot_date 의
+/// metrics 를 가진 렌더러가 수치와 함께 해야 한다.
+fn check_results_ready_for_corpus_sync(
+    name: &str,
+    text: &str,
+    new_snapshot: &str,
+    new_law: u64,
+    new_ordin: u64,
+) -> Result<(), String> {
+    let starts = text.matches(RESULTS_START).count();
+    let ends = text.matches(RESULTS_END).count();
+    if starts == 0 && ends == 0 {
+        return Ok(());
+    }
+    if starts != 1 || ends != 1 {
+        return Err(format!(
+            "{name}: klaw-results 표지가 시작 {starts}개·끝 {ends}개로 한 쌍(1개씩)이 아니어서 쓰지 않음"
+        ));
+    }
+    let s = text
+        .find(RESULTS_START)
+        .map(|i| i + RESULTS_START.len())
+        .unwrap_or(0);
+    let e = text.find(RESULTS_END).unwrap_or(0);
+    if s > e {
+        return Err(format!(
+            "{name}: klaw-results 시작 표지가 끝 표지보다 뒤에 있어 쓰지 않음"
+        ));
+    }
+    let inner = &text[s..e];
+    let mut errs = Vec::new();
+    let parsed = parse_klaw_results(name, inner, &mut errs);
+    if !errs.is_empty() {
+        return Err(format!(
+            "{name}: klaw-results 블록이 불완전해 쓰지 않음: {}",
+            errs.join("; ")
+        ));
+    }
+    let Some(res) = parsed else {
+        return Err(format!("{name}: klaw-results 블록을 읽지 못해 쓰지 않음"));
+    };
+    match res.status {
+        ResultsStatus::Completed => {
+            if res.snapshot_date != new_snapshot {
+                return Err(format!(
+                    "{name}: corpus sync 로 AUTO_KPI 스냅샷이 {new_snapshot}가 되는데 klaw-results 스냅샷({})과 다름 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
+                    res.snapshot_date
+                ));
+            }
+            if res.law != new_law || res.ordin != new_ordin {
+                return Err(format!(
+                    "{name}: corpus sync 새 AUTO_KPI 법령 수({new_law}·{new_ordin}, 스냅샷 {new_snapshot})와 klaw-results 수치({}·{}, 스냅샷 {})가 다름 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
+                    res.law, res.ordin, res.snapshot_date
+                ));
+            }
+        }
+        ResultsStatus::Running => {
+            if res.snapshot_date.as_str() < new_snapshot {
+                return Err(format!(
+                    "{name}: corpus sync 로 AUTO_KPI 스냅샷이 {new_snapshot}가 되는데 klaw-results 스냅샷({})이 더 오래됨 — 날짜 스탬프만 바꾸지 않고 쓰기를 멈춤; 동일 스냅샷 metrics로 klaw-results를 먼저 재렌더해야 함",
+                    res.snapshot_date
+                ));
+            }
+            if !inner.contains("코퍼스 빌드 진행 중") || !inner.contains("1차 확정치") {
+                return Err(format!(
+                    "{name}: klaw-results(running)에 필요한 한정어('코퍼스 빌드 진행 중'·'1차 확정치')가 빠져 쓰지 않음"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_corpus_consistency(
     name: &str,
     txt: &str,
     kpi: Option<&str>,
     corpus: Option<&str>,
+    results: Option<&str>,
     errs: &mut Vec<String>,
 ) {
+    check_results_consistency(name, kpi, results, errs);
     let is_ko = name == "README.md";
     let kpi_laws = kpi.and_then(|k| {
         let pat = if is_ko {
@@ -2582,6 +2844,7 @@ pub fn check_repo(root: &Path) -> Vec<String> {
                 &mut errs,
             );
         }
+        let results = results_region_for(name, &txt, &mut errs);
 
         if let Some(inner) = &build_date {
             let value = inner.trim();
@@ -2655,7 +2918,14 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             }
         }
 
-        check_corpus_consistency(name, &txt, kpi.as_deref(), corpus.as_deref(), &mut errs);
+        check_corpus_consistency(
+            name,
+            &txt,
+            kpi.as_deref(),
+            corpus.as_deref(),
+            results.as_deref(),
+            &mut errs,
+        );
 
         if name == "README.md" {
             if let Some(block) = corpus.as_deref() {
@@ -4012,7 +4282,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "monorepo-only test; feature moved to split repo"]
     fn real_repo_readmes_pass_check_and_survive_roundtrip_sync() {
         let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -4042,7 +4311,7 @@ mod tests {
         let ko_after = fs::read_to_string(&ko_copy).unwrap();
         assert!(ko_after.contains("입력 스냅샷: **2026-12-14**"));
         assert!(ko_after.contains("<h3>20건</h3>"));
-        assert!(ko_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
+        assert!(ko_after.contains("전체 코드 검증 실행일: **2026-12-14**"));
         assert!(ko_after.contains("837개 선언 통과"));
         assert!(ko_after.contains("Axioms_Audited_law%2Badmrul-12-blueviolet.svg"));
         assert!(!ko_after.contains("독립 Python/분석 시험"));
@@ -4051,7 +4320,7 @@ mod tests {
 
         let en_after = fs::read_to_string(&en_copy).unwrap();
         assert!(en_after.contains("<h3>20</h3>"));
-        assert!(en_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
+        assert!(en_after.contains("- **Run Date:** 2026-12-14"));
         assert!(en_after.contains("837 declarations passed (0 Lean warnings)"));
         assert!(en_after.contains("Axioms_Audited_law%2Badmrul-12-blueviolet.svg"));
         assert!(!en_after.contains("Python / Analysis Suites"));
@@ -4074,7 +4343,15 @@ mod tests {
                 "<!-- AUTO_CORPUS_REPORT_END -->",
                 &mut post_errs,
             );
-            check_corpus_consistency(name, body, kpi.as_deref(), corp.as_deref(), &mut post_errs);
+            let res = results_region_for(name, body, &mut post_errs);
+            check_corpus_consistency(
+                name,
+                body,
+                kpi.as_deref(),
+                corp.as_deref(),
+                res.as_deref(),
+                &mut post_errs,
+            );
         }
         assert!(post_errs.is_empty(), "post-roundtrip consistency errors: {post_errs:?}");
         let _ = fs::remove_dir_all(&tmp);
@@ -4388,7 +4665,8 @@ mod tests {
             "<!-- AUTO_CORPUS_REPORT_END -->",
             &mut errs,
         );
-        check_corpus_consistency("README.md", &inflated, kpi.as_deref(), corp.as_deref(), &mut errs);
+        let res = results_region_for("README.md", &inflated, &mut errs);
+        check_corpus_consistency("README.md", &inflated, kpi.as_deref(), corp.as_deref(), res.as_deref(), &mut errs);
         assert!(
             errs.iter().any(|e| e.contains("자치법규 분석 건수(167988)가 정상 본문 XML(162348)")),
             "{errs:?}"
@@ -4500,7 +4778,8 @@ mod tests {
             "<!-- AUTO_CORPUS_REPORT_END -->",
             &mut errs,
         );
-        check_corpus_consistency("README.md", &missing_row, kpi.as_deref(), corp.as_deref(), &mut errs);
+        let res = results_region_for("README.md", &missing_row, &mut errs);
+        check_corpus_consistency("README.md", &missing_row, kpi.as_deref(), corp.as_deref(), res.as_deref(), &mut errs);
         assert!(
             errs.iter().any(|e| e.contains("형식이 올바르지 않음")),
             "{errs:?}"
@@ -4530,7 +4809,8 @@ mod tests {
             "<!-- AUTO_CORPUS_REPORT_END -->",
             &mut ov_errs,
         );
-        check_corpus_consistency("README.md", &overflow_kpi, ov_k.as_deref(), ov_c.as_deref(), &mut ov_errs);
+        let ov_r = results_region_for("README.md", &overflow_kpi, &mut ov_errs);
+        check_corpus_consistency("README.md", &overflow_kpi, ov_k.as_deref(), ov_c.as_deref(), ov_r.as_deref(), &mut ov_errs);
         assert!(
             ov_errs.iter().any(|e| e.contains("u64 범위를 초과함")),
             "{ov_errs:?}"
@@ -4599,7 +4879,8 @@ mod tests {
             "<!-- AUTO_CORPUS_REPORT_END -->",
             &mut s_errs,
         );
-        check_corpus_consistency("README.md", &stripped, s_k.as_deref(), s_c.as_deref(), &mut s_errs);
+        let s_r = results_region_for("README.md", &stripped, &mut s_errs);
+        check_corpus_consistency("README.md", &stripped, s_k.as_deref(), s_c.as_deref(), s_r.as_deref(), &mut s_errs);
         assert!(
             s_errs.iter().any(|e| e.contains("전체 원문 분류 합계")),
             "{s_errs:?}"
@@ -4627,5 +4908,401 @@ mod tests {
         let pre = UNIX_EPOCH - std::time::Duration::from_secs(1);
         assert!(kst_today_from(pre).is_err());
         assert_eq!(kst_today_from(UNIX_EPOCH).unwrap(), "1970-01-01");
+    }
+
+    /// klaw-results 블록 한 개(P0-1·P0-2 시험용).
+    fn results_block(status_label: &str, res_snap: &str, res_law: u64, res_ordin: u64) -> String {
+        let running = status_label.contains("진행 중") || status_label.eq_ignore_ascii_case("running");
+        let qualifier = if running {
+            "\n> 빌드 진행 중이므로 아래 수치는 1차 확정치 기준이며, 빌드 완료 후 최종 수치로 갱신됩니다.\n"
+        } else {
+            "\n> 코퍼스 빌드가 완료되어 아래 수치는 최종 수치입니다.\n"
+        };
+        let note = if running { "1차 확정치" } else { "최종 확정치" };
+        format!(
+            "<!-- klaw-results:start -->\n\
+             ## 빌드·분석 결과 (자동 갱신)\n\n\
+             입력 스냅샷 기준일: **{res_snap}** · 상태: **{status_label}** · 지표 갱신: 2026-12-25\n\
+             {qualifier}\
+             ### 문서 종류별 건수\n\n\
+             | 종류 | 건수 | coverage | 비고 |\n\
+             |---|---:|---:|---|\n\
+             | 법령·행정규칙 (law) | {res_law} | 0.9981 | {note} |\n\
+             | 자치법규 (ordin) | {res_ordin} | 0.9996 | {note} |\n\
+             <!-- klaw-results:end -->"
+        )
+    }
+
+    /// check_repo 가 빈 오류를 내는 최소 README.md. AUTO_KPI 스냅샷은 2026-12-09,
+    /// 법령 20·자치법규 10 고정이고 klaw-results 블록만 바꿔 넣는다.
+    fn results_fixture_ko(status_label: &str, res_snap: &str, res_law: u64, res_ordin: u64) -> String {
+        let results = results_block(status_label, res_snap, res_law, res_ordin);
+        let template = "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-10-blueviolet.svg)](https://example.com)\n\n\
+             ## 핵심 검증 결과\n\n\
+             <!-- AUTO_KPI_START -->\n\
+             <table>\n<tr><td>\n\
+             <h3>30건</h3>\n\
+             <strong>규범 분석 완료 법령</strong><br />\n\
+             <sub>법령·행정규칙 20 + 자치법규 10</sub>\n\
+             </td><td>\n\
+             <h3>15선언</h3>\n\
+             <strong>Lean 4 공리 감사 통과</strong><br />\n\
+             <sub>실행 합계 · sorry 0 · native_decide 0 · LLM 0</sub>\n\
+             </td></tr>\n</table>\n\n\
+             > 입력 스냅샷 기준일: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**  \n\
+             > 전체 원문 3개 유형 **30건**, 총 **1,000자(약 0.00억 자)** XML 구조·본문 점검 완료.\n\
+             <!-- AUTO_KPI_END -->\n\n\
+             __KLAW_RESULTS__\n\n\
+             ## 전체 코퍼스 상세 통계\n\n\
+             <details>\n<summary><b>상세 통계</b></summary>\n\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\n\
+             ### 최신 전체 코퍼스 빌드\n\n\
+             입력 스냅샷: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**\n\n\
+             | 코퍼스 | 법령 | 유효 인용 / 전체 | 원문 왕복 | IR 파싱 | 구조 신호(A) | 충돌 후보 | 해소 쌍 | 수치 충돌 | 정의 충돌 | 위임 미이행 후보(M) | 법률유보 후보 | Lean 감사 선언(실행 합계) |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n\
+             | 법령·행정규칙 | 20 | 9/10 (90.00%) | 9/10 (90.000%) | 9/10 (90.00%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 10 |\n\
+             | 자치법규 | 10 | 9/10 (90.00%) | 9/10 (90.000%) | 9/10 (90.00%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 5 |\n\n\
+             | 원문 유형 | 카탈로그 항목 | 본문 XML 정상/전체 | 목록 XML 정상/전체 | 본문 미확보 추정 | XML 텍스트 문자 | 처리 범위 |\n\
+             |---|---:|---:|---:|---:|---:|---|\n\
+             | 법령 | 10 | 10/10 | 1/1 | 0 | 500 | 규범 분석 |\n\
+             | 행정규칙 | 10 | 10/10 | 1/1 | 0 | 300 | 규범 분석 |\n\
+             | 자치법규 | 10 | 10/10 | 1/1 | 0 | 200 | 규범 분석 |\n\
+             <!-- AUTO_CORPUS_REPORT_END -->\n\n\
+             > [!WARNING]\n> 경고 문구\n\n\
+             </details>\n\n\
+             ### 최근 전체 빌드 결과\n\n\
+             전체 코드 검증 실행일: **<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->**\n\n\
+             ---\n\n\
+             ### 한계\n\n내용\n\n### 다음\n\n내용\n";
+        template.replace("__KLAW_RESULTS__", &results)
+    }
+
+    /// check_repo 가 빈 오류를 내는 최소 README.en.md. klaw-results 블록은 선택이다.
+    fn results_fixture_en(with_results: Option<&str>) -> String {
+        let template = "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-10-blueviolet.svg)](https://example.com)\n\n\
+             ## Key Verification Results\n\n\
+             <!-- AUTO_KPI_START -->\n\
+             <table>\n<tr><td>\n\
+             <h3>30</h3>\n\
+             <strong>Norm-Analyzed Laws</strong><br />\n\
+             <sub>Statutes &amp; Rules 20 + Ordinances 10</sub>\n\
+             </td><td>\n\
+             <h3>15</h3>\n\
+             <strong>Lean 4 Axiom Audits Passed</strong><br />\n\
+             <sub>Sum across runs · sorry 0 · native_decide 0 · LLM 0</sub>\n\
+             </td></tr>\n</table>\n\n\
+             > **Input Snapshot:** 2026-12-09 · **Corpus Reanalysis Completed:** 2026-12-12  \n\
+             > **Full 3-Category Source Audit:** **30** catalog items, totaling **1,000** XML text characters.\n\
+             <!-- AUTO_KPI_END -->\n\n\
+             __KLAW_RESULTS__\n\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\n\
+             ### Latest Full Corpus Build\n\n\
+             Input snapshot: **2026-12-09** · Corpus reanalysis completed: **2026-12-12**\n\n\
+             | Corpus | Laws | Valid Citations / Total | Round-Trip | IR Parsing | Structural Signals (A) | Conflict Candidates | Resolved Pairs | Numeric Conflicts | Definition Conflicts | Unfulfilled Delegation (M) | Reservation Candidates | Lean Audited Declarations (Sum) |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n\
+             | Statutes &amp; Admin. Rules | 20 | 9/10 (90.00%) | 9/10 (90.000%) | 9/10 (90.00%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 10 |\n\
+             | Local Ordinances | 10 | 9/10 (90.00%) | 9/10 (90.000%) | 9/10 (90.00%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 5 |\n\n\
+             | Source Category | Catalog Items | Body XML Valid/All | List XML Valid/All | Body Missing (est.) | XML Text Characters | Processing Scope |\n\
+             |---|---:|---:|---:|---:|---:|---|\n\
+             | Statutes (Acts &amp; Decrees) | 10 | 10/10 | 1/1 | 0 | 500 | Normative analysis |\n\
+             | Administrative Rules | 10 | 10/10 | 1/1 | 0 | 300 | Normative analysis |\n\
+             | Local Ordinances | 10 | 10/10 | 1/1 | 0 | 200 | Normative analysis |\n\
+             <!-- AUTO_CORPUS_REPORT_END -->\n\n\
+             <!-- AUTO_BUILD_REPORT_START -->\n\
+             Full code verification (`scripts/check.sh`) run: **<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->**\n\
+             <!-- AUTO_BUILD_REPORT_END -->\n";
+        template.replace("__KLAW_RESULTS__", with_results.unwrap_or(""))
+    }
+
+    #[test]
+    fn klaw_results_completed_requires_exact_date_and_counts() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-completed");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성: completed + AUTO_KPI 스냅샷·수치 완전 일치 → 오류 없음
+        let ok = results_fixture_ko("코퍼스 빌드 완료", "2026-12-09", 20, 10);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "positive fixture errors: {errs:?}");
+
+        // 음성: completed 인데 날짜 불일치 → 실패, 두 날짜 모두 에러에 포함
+        let bad_date = ok.replace(
+            "입력 스냅샷 기준일: **2026-12-09** · 상태: **코퍼스 빌드 완료**",
+            "입력 스냅샷 기준일: **2026-12-10** · 상태: **코퍼스 빌드 완료**",
+        );
+        assert_ne!(bad_date, ok);
+        fs::write(&ko, &bad_date).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("klaw-results 스냅샷(2026-12-10)")
+                && e.contains("AUTO_KPI 스냅샷(2026-12-09)")
+                && e.contains("불일치")),
+            "{errs:?}"
+        );
+
+        // 음성: completed 인데 law 수치 불일치 → 실패
+        let bad_law = ok.replace(
+            "| 법령·행정규칙 (law) | 20 | 0.9981 | 최종 확정치 |",
+            "| 법령·행정규칙 (law) | 21 | 0.9981 | 최종 확정치 |",
+        );
+        assert_ne!(bad_law, ok);
+        fs::write(&ko, &bad_law).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("klaw-results 법령·행정규칙 수(21)·자치법규 수(10)")),
+            "{errs:?}"
+        );
+
+        // 음성: completed 인데 ordin 수치 불일치 → 실패
+        let bad_ord = ok.replace(
+            "| 자치법규 (ordin) | 10 | 0.9996 | 최종 확정치 |",
+            "| 자치법규 (ordin) | 11 | 0.9996 | 최종 확정치 |",
+        );
+        assert_ne!(bad_ord, ok);
+        fs::write(&ko, &bad_ord).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("klaw-results 법령·행정규칙 수(20)·자치법규 수(11)")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_running_requires_newer_snapshot_and_qualifiers() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-running");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // 양성: running + 최신 기준일(2026-12-18 > AUTO_KPI 2026-12-09) + 한정어 → 오류 없음.
+        // running 에서는 수치가 AUTO_KPI 와 달라도 된다(현행 develop 의 2026-12-18/2026-12-09 처럼).
+        let ok = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-18", 21, 11);
+        fs::write(&ko, &ok).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "positive running errors: {errs:?}");
+
+        // 같은 날짜는 running 에서 허용(오래되지 않음)
+        let equal = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-09", 21, 11);
+        fs::write(&ko, &equal).unwrap();
+        assert!(check_repo(&root).is_empty(), "equal-date running must pass");
+
+        // 음성(a): klaw-results 기준일이 AUTO_KPI 스냅샷보다 오래됨 → 두 날짜 병기
+        let stale = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-08", 21, 11);
+        fs::write(&ko, &stale).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("klaw-results 스냅샷(2026-12-08)")
+                && e.contains("AUTO_KPI 스냅샷(2026-12-09)")
+                && e.contains("보다 오래됨")),
+            "{errs:?}"
+        );
+
+        // 음성(b1): running 인데 '1차 확정치' 한정어 누락 → 실패
+        let no_qual = ok.replace("1차 확정치", "확정치");
+        assert_ne!(no_qual, ok);
+        fs::write(&ko, &no_qual).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("'1차 확정치' 한정어가 없음")),
+            "{errs:?}"
+        );
+
+        // 음성(b2): running 인데 '코퍼스 빌드 진행 중' 한정어 누락(상태를 영문 running 으로만 표기) → 실패
+        let no_label = ok.replace("상태: **코퍼스 빌드 진행 중**", "상태: **running**");
+        assert_ne!(no_label, ok);
+        fs::write(&ko, &no_label).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("'코퍼스 빌드 진행 중' 한정어가 없음")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn klaw_results_markers_strict_single_pair_and_en_optional() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-markers");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+
+        // README.en.md 는 klaw-results 블록 부재 허용
+        let ok = results_fixture_ko("코퍼스 빌드 진행 중", "2026-12-18", 21, 11);
+        fs::write(&ko, &ok).unwrap();
+        fs::write(&en, results_fixture_en(None)).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "EN without results block errors: {errs:?}");
+
+        // README.en.md 에 존재하면 같은 규칙: 유효 1쌍은 통과
+        let en_block = results_block("코퍼스 빌드 진행 중", "2026-12-18", 20, 10);
+        fs::write(&en, results_fixture_en(Some(&en_block))).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "valid EN results block errors: {errs:?}");
+
+        // README.en.md 두 개 → 실패(같은 규칙)
+        let en_dup = format!("{en_block}\n\n{en_block}");
+        fs::write(&en, results_fixture_en(Some(&en_dup))).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("README.en.md: klaw-results 시작 표지가 2개")),
+            "{errs:?}"
+        );
+        // README.en.md 에 존재하지만 completed 날짜 불일치 → 실패
+        let en_bad = results_block("코퍼스 빌드 완료", "2026-12-08", 20, 10);
+        fs::write(&en, results_fixture_en(Some(&en_bad))).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("README.en.md: klaw-results 스냅샷(2026-12-08)")
+                && e.contains("AUTO_KPI 스냅샷(2026-12-09)")),
+            "{errs:?}"
+        );
+        fs::write(&en, results_fixture_en(None)).unwrap();
+
+        // README.md: 0개 → 실패
+        let block = results_block("코퍼스 빌드 진행 중", "2026-12-18", 21, 11);
+        let zero = ok.replace(&block, "");
+        assert_ne!(zero, ok);
+        fs::write(&ko, &zero).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("README.md: klaw-results 시작 표지가 0개임")),
+            "{errs:?}"
+        );
+
+        // README.md: 2개 → 실패
+        let dup = format!("{ok}\n\n{block}\n");
+        fs::write(&ko, &dup).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("README.md: klaw-results 시작 표지가 2개임")),
+            "{errs:?}"
+        );
+
+        // README.md: 순서 뒤바뀜 → 실패
+        let reversed = ok
+            .replace("<!-- klaw-results:start -->", "<!-- TMP_SWAP -->")
+            .replace("<!-- klaw-results:end -->", "<!-- klaw-results:start -->")
+            .replace("<!-- TMP_SWAP -->", "<!-- klaw-results:end -->");
+        assert_ne!(reversed, ok);
+        fs::write(&ko, &reversed).unwrap();
+        let errs = check_repo(&root);
+        assert!(
+            errs.iter().any(|e| e.contains("README.md: klaw-results 시작 표지가 끝 표지보다 뒤에 있음")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corpus_sync_checks_klaw_results_before_writing() {
+        let _sg = crate::sensitive_guard::isolate_local_patterns();
+        let root = temp_dir("results-sync");
+        let out = make_synthetic_corpus(&root); // law 15, ordin 5
+        let snap = snapshot_dir(&root, "2026-12-14");
+        let ko = root.join("README.md");
+        let base = ko_readme();
+        let with_block = |block: &str| {
+            base.replace(
+                "<!-- AUTO_CORPUS_REPORT_START -->",
+                &format!("{block}\n\n<!-- AUTO_CORPUS_REPORT_START -->"),
+            )
+        };
+
+        // 양성: running 2026-12-18(새 AUTO_KPI 2026-12-14보다 최신) → 성공, klaw-results 는 그대로
+        let ok_block = results_block("코퍼스 빌드 진행 중", "2026-12-18", 29_546, 168_111);
+        let ok_text = with_block(&ok_block);
+        fs::write(&ko, &ok_text).unwrap();
+        let planned = plan_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None)
+            .unwrap()
+            .expect("positive plan");
+        assert!(planned.contains("입력 스냅샷: **2026-12-14**"), "AUTO_CORPUS_REPORT must update");
+        assert!(planned.contains(&ok_block), "klaw-results block must stay untouched");
+        assert!(!ok_block.contains("2026-12-14"));
+        let mut post = Vec::new();
+        let kpi = marker_region(&planned, "README.md", "AUTO_KPI", "<!-- AUTO_KPI_START -->", "<!-- AUTO_KPI_END -->", &mut post);
+        let corp = marker_region(&planned, "README.md", "AUTO_CORPUS_REPORT", "<!-- AUTO_CORPUS_REPORT_START -->", "<!-- AUTO_CORPUS_REPORT_END -->", &mut post);
+        let res = results_region_for("README.md", &planned, &mut post);
+        check_corpus_consistency("README.md", &planned, kpi.as_deref(), corp.as_deref(), res.as_deref(), &mut post);
+        assert!(post.is_empty(), "post-sync errors: {post:?}");
+
+        // 양성: completed + 새 AUTO_KPI 와 스냅샷·수치 모두 일치 → 성공
+        let done_block = results_block("코퍼스 빌드 완료", "2026-12-14", 15, 5);
+        fs::write(&ko, with_block(&done_block)).unwrap();
+        let planned = plan_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None)
+            .unwrap()
+            .expect("completed matching plan");
+        assert!(planned.contains(&done_block));
+
+        // 음성: running 인데 새 AUTO_KPI(2026-12-14)보다 오래됨 → 쓰기 전 Err + 파일 그대로
+        let stale_block = results_block("코퍼스 빌드 진행 중", "2026-12-10", 29_546, 168_111);
+        let stale_text = with_block(&stale_block);
+        fs::write(&ko, &stale_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("2026-12-10") && err.contains("2026-12-14") && err.contains("오래됨"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), stale_text, "stale sync must not write");
+
+        // 음성: completed 인데 스냅샷 날짜 불일치 → 두 날짜 병기 Err + 파일 그대로
+        let bad_date = results_block("코퍼스 빌드 완료", "2026-12-13", 15, 5);
+        let bad_date_text = with_block(&bad_date);
+        fs::write(&ko, &bad_date_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("2026-12-13") && err.contains("2026-12-14"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), bad_date_text);
+
+        // 음성: completed 인데 수치 불일치 → Err + 파일 그대로
+        let bad_counts = results_block("코퍼스 빌드 완료", "2026-12-14", 16, 4);
+        let bad_counts_text = with_block(&bad_counts);
+        fs::write(&ko, &bad_counts_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("16·4") && err.contains("15·5"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), bad_counts_text);
+
+        // 음성: 슬롯 누락(자치법규 행 없음) → Err + 파일 그대로
+        let missing_row = ok_block.replace("| 자치법규 (ordin) | 168111 | 0.9996 | 1차 확정치 |\n", "");
+        assert_ne!(missing_row, ok_block);
+        let missing_text = with_block(&missing_row);
+        fs::write(&ko, &missing_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("자치법규 (ordin) 건수를 읽지 못함"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), missing_text);
+
+        // 음성: 표지 중복·짝 없음 → Err + 파일 그대로
+        let dup = format!("{ok_block}\n\n{ok_block}");
+        let dup_text = with_block(&dup);
+        fs::write(&ko, &dup_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("한 쌍(1개씩)이 아니어서"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), dup_text);
+        let only_start = ok_block.replace("<!-- klaw-results:end -->", "");
+        let only_start_text = with_block(&only_start);
+        fs::write(&ko, &only_start_text).unwrap();
+        let err = update_readme_ko_corpus(&ko, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("한 쌍(1개씩)이 아니어서"), "{err}");
+        assert_eq!(fs::read_to_string(&ko).unwrap(), only_start_text);
+
+        // README.en.md: 부재 허용, 존재하면 같은 규칙
+        let en = root.join("README.en.md");
+        fs::write(&en, en_readme()).unwrap();
+        assert!(plan_en_corpus(&en, &snap, &out, Some("2026-12-14"), None).unwrap().is_some());
+        let en_ok = en_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            &format!("{ok_block}\n\n<!-- AUTO_CORPUS_REPORT_START -->"),
+        );
+        fs::write(&en, &en_ok).unwrap();
+        assert!(plan_en_corpus(&en, &snap, &out, Some("2026-12-14"), None).unwrap().is_some());
+        let en_stale = en_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            &format!("{stale_block}\n\n<!-- AUTO_CORPUS_REPORT_START -->"),
+        );
+        fs::write(&en, &en_stale).unwrap();
+        let err = plan_en_corpus(&en, &snap, &out, Some("2026-12-14"), None).unwrap_err();
+        assert!(err.contains("README.en.md") && err.contains("2026-12-10") && err.contains("2026-12-14"), "{err}");
+        assert_eq!(fs::read_to_string(&en).unwrap(), en_stale);
+        let _ = fs::remove_dir_all(&root);
     }
 }
