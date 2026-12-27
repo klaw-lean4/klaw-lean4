@@ -6639,6 +6639,7 @@ struct EmitInputStats {
     live_moks_merged: usize,
     annexes_dropped: usize,
     refs_dropped: usize,
+    period_faults_dropped: usize,
 }
 
 impl EmitInputStats {
@@ -6651,6 +6652,7 @@ impl EmitInputStats {
             + self.live_moks_merged
             + self.annexes_dropped
             + self.refs_dropped
+            + self.period_faults_dropped
     }
 }
 
@@ -6981,6 +6983,21 @@ fn prepare_emit_inputs(
             let grade_a = f.get("grade").and_then(|v| v.as_str()) == Some("A");
             let kernel = truthy(f.get("kernel"));
             let generated = grade_a || kernel;
+            // 기간 결함은 등급과 무관하게 klaw-emit 이 Periods.lean 으로 만들므로(#221),
+            // 무조문 등으로 제외된 법령의 기간 결함이 남으면 법령 표 대조(#875)에서
+            // 빌드 전체가 실패한다(#1188). 인용·생성 결함과 같은 kept_ids 기준으로
+            // 거르되 건수를 집계에 남긴다. law 칸이 없거나 빈 형식 오류는 거르지 않고
+            // 후단 klaw-emit 오류로 드러낸다(INV-05).
+            let is_period = matches!(kind, "validityExpired" | "provisionExpired")
+                || (kind == "effectiveDate"
+                    && f.get("form").and_then(|v| v.as_str()) == Some("elapsed"));
+            if is_period {
+                let law_id = f.get("law").map(id_str).unwrap_or_default();
+                if !law_id.is_empty() && !kept_ids.contains(&law_id) {
+                    stats.period_faults_dropped += 1;
+                    continue;
+                }
+            }
             if generated {
                 let law_id = f.get("law").map(id_str).unwrap_or_default();
                 if !kept_ids.contains(&law_id) {
@@ -7072,6 +7089,7 @@ fn record_emit_input_stats(out: &Path, st: &EmitInputStats) -> R<()> {
         "live_moks_merged": st.live_moks_merged,
         "annexes_dropped": st.annexes_dropped,
         "refs_dropped": st.refs_dropped,
+        "period_faults_dropped": st.period_faults_dropped,
     });
     write_bytes(&out.join("emit_inputs.json"), &indent1(&stats_v))?;
     inject_emit_input_stats_into_summary(out)
@@ -7160,7 +7178,7 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     }
     if stats.adjustments() > 0 {
         logs.push(format!(
-            "[4 emit] 반복 항·호 병합: 항 {}·호 {}·목 {} / 제외: 조 {}·항 {}·호 {}·별표 {}·인용 {} (건수는 summary.json emit_inputs)",
+            "[4 emit] 반복 항·호 병합: 항 {}·호 {}·목 {} / 제외: 조 {}·항 {}·호 {}·별표 {}·인용 {}·기간 결함 {} (건수는 summary.json emit_inputs)",
             stats.live_paras_merged,
             stats.live_items_merged,
             stats.live_moks_merged,
@@ -7168,7 +7186,8 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
             stats.paras_dropped_no_number,
             stats.items_dropped_no_number,
             stats.annexes_dropped,
-            stats.refs_dropped
+            stats.refs_dropped,
+            stats.period_faults_dropped
         ));
     }
     Ok((mods, logs, true))
@@ -30550,6 +30569,90 @@ fn fixture() {}
     }
 
     #[test]
+    fn issue_1188_period_faults_of_skipped_laws_are_dropped_and_counted() {
+        // #1188: 무조문(별표 전용·전문뿐) 법령은 skipped_laws 로 emit 입력에서 빠지는데,
+        // 등급 M 기간 결함이 그대로 남아 klaw-emit 법령 표 대조(#875)에서 빌드가 실패했다.
+        let dir = mk_temp_dir("issue1188_period_faults");
+        let kept = law_1186(
+            "000001",
+            json!([{
+                "code": 1000,
+                "deleted": false,
+                "paras": [{"no": 1, "deleted": false, "items": [{"no": 1}]}]
+            }]),
+        );
+        // 별표 전용 법령(조문 0개)과 전문뿐인 법령(조 코드 0)은 둘 다 제외된다.
+        let mut annex_only = law_1186("000002", json!([]));
+        annex_only["annexes"] = json!([{"kind": 1, "code": 1000}]);
+        let preamble_only = law_1186(
+            "000003",
+            json!([{"code": 0, "deleted": false, "paras": []}]),
+        );
+        let laws_in = dir.join("laws.jsonl");
+        let refs_in = dir.join("refs.jsonl");
+        let faults_in = dir.join("faults.jsonl");
+        let mut laws_body = Vec::new();
+        for l in [&kept, &annex_only, &preamble_only] {
+            laws_body.extend_from_slice(&std_line(l));
+            laws_body.push(b'\n');
+        }
+        fs::write(&laws_in, laws_body).unwrap();
+        fs::write(&refs_in, b"").unwrap();
+        let faults = [
+            // 양성 대조: 남은 법령의 기간 결함은 그대로 통과한다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000001",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 제외된 법령의 기간 결함 셋은 빠지고 건수로 남는다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000002",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            json!({"kind": "validityExpired", "grade": "M", "law": "000003",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            json!({"kind": "effectiveDate", "form": "elapsed", "grade": "M", "law": "000002",
+                   "law_name": "시험조약", "prom": [2026, 1, 1], "eff": [2026, 2, 1],
+                   "n": 30, "unit": "days", "msg": "m"}),
+            // 음성 대조: law 칸이 없는 기간 결함은 형식 오류라 거르지 않고 남겨
+            // 후단 klaw-emit 오류로 드러낸다(INV-05).
+            json!({"kind": "provisionExpired", "grade": "M",
+                   "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 기간 결함이 아닌 등급 M 결함은 종전대로 통과한다(emit 이 만들지 않는 신호).
+            json!({"kind": "effectiveDate", "form": "date", "grade": "M", "law": "000002",
+                   "msg": "m"}),
+        ];
+        let mut faults_body = Vec::new();
+        for f in &faults {
+            faults_body.extend_from_slice(&std_line(f));
+            faults_body.push(b'\n');
+        }
+        fs::write(&faults_in, faults_body).unwrap();
+        let emit_dir = dir.join("emit_in");
+        let prepared = prepare_emit_inputs(&emit_dir, &laws_in, &refs_in, &faults_in)
+            .unwrap()
+            .expect("비문맥 법령이 있으면 방출 입력이 나와야 한다");
+        let kept_laws: Vec<Value> = fs::read_to_string(&prepared.0)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(kept_laws.len(), 1, "조문 있는 법령만 방출 입력에 남는다");
+        assert_eq!(prepared.3.skipped_laws, 2);
+        let out_faults: Vec<Value> = fs::read_to_string(&prepared.2)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(prepared.3.period_faults_dropped, 3, "제외 법령 기간 결함 3건 집계");
+        assert_eq!(out_faults.len(), 3, "양성 1 + 형식 오류 1 + 비기간 신호 1");
+        assert_eq!(out_faults[0]["law"], "000001");
+        assert!(out_faults[1].get("law").is_none(), "law 없는 형식 오류는 남는다");
+        assert_eq!(out_faults[2]["form"], "date");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn issue_1186_emit_input_stats_are_recorded_in_summary_and_summed_across_shards() {
         let dir = mk_temp_dir("issue1186_summary");
         fs::write(dir.join("summary.json"), "{\"laws\": 3}\n").unwrap();
@@ -30563,6 +30666,7 @@ fn fixture() {}
             live_moks_merged: 7,
             annexes_dropped: 8,
             refs_dropped: 9,
+            period_faults_dropped: 10,
         };
         record_emit_input_stats(&dir, &st).unwrap();
         // 집계는 summary.json 과 별도 emit_inputs.json 양쪽에 남는다(체크포인트 복원 대비).
@@ -30581,6 +30685,7 @@ fn fixture() {}
         assert_eq!(ei["live_moks_merged"], 7);
         assert_eq!(ei["annexes_dropped"], 8);
         assert_eq!(ei["refs_dropped"], 9);
+        assert_eq!(ei["period_faults_dropped"], 10);
         // 샤드 병합의 일반 객체 규칙이 emit_inputs 숫자를 합산한다(merge_summary_object).
         let mut dst = s.as_object().unwrap().clone();
         let mut src = Map::new();
