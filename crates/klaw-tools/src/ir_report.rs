@@ -362,6 +362,13 @@ impl CorpusDet {
     }
 }
 
+/// 비객체 `faults` 값(코퍼스 값·루트)의 무효 라벨 (#1184 validNB-1 재검증).
+/// breakdown·구조표·루트 섹션이 같은 문구를 써서 어느 쪽에서도 검출 0건으로
+/// 위장되지 않게 한다.
+fn faults_invalid_label(scope: &str, v: &Value) -> String {
+    format!("faults {scope} 무효 (비객체 값 {v})")
+}
+
 fn corpus_detection(
     c: &str,
     metrics_corps: Option<&serde_json::Map<String, Value>>,
@@ -370,9 +377,8 @@ fn corpus_detection(
     let m = metrics_corps
         .and_then(|mc| mc.get(c))
         .and_then(Value::as_object);
-    let fm = build_faults
-        .and_then(|bf| bf.get(c))
-        .and_then(Value::as_object);
+    let fm_raw = build_faults.and_then(|bf| bf.get(c));
+    let fm = fm_raw.and_then(Value::as_object);
 
     let (refs_ok, refs, has_refs) = match (
         m.and_then(|o| o.get("refs_ok")).and_then(Value::as_i64),
@@ -395,6 +401,13 @@ fn corpus_detection(
     let mut fault_m = 0i64;
     let mut fault_unranked = 0i64;
     let mut breakdown: Vec<(u8, String, i64)> = Vec::new();
+    // 코퍼스 값이 객체가 아니면(문자열·배열·숫자·null 등) 침묵 탈락시키지 않는다
+    // (#1184 validNB-1 재검증). 등급을 알 수 없으므로 unranked 무효 1건으로 세어
+    // breakdown 비움 + total_signals=0 인 "검출 0건" 위장을 막는다.
+    if let Some(v) = fm_raw.filter(|v| !v.is_object()) {
+        fault_unranked += 1;
+        breakdown.push((FAULT_RANK_UNGRADED, faults_invalid_label("코퍼스 값", v), 1));
+    }
     if let Some(fmap) = fm {
         for (k, v) in fmap {
             let Some((n, invalid)) = fault_count(v) else {
@@ -434,22 +447,22 @@ fn corpus_detection(
     let a = m
         .and_then(|o| o.get("grade_a"))
         .and_then(Value::as_i64)
-        .or_else(|| fm.map(|_| fault_a));
+        .or_else(|| fm_raw.map(|_| fault_a));
     // B·C 등급도 A·M 과 같이 `faults` 집계로 폴백한다 (#1184 validNB-1).
     // metrics 행이 없거나 `grade_b`/`grade_c` 가 null 인 코퍼스에 `B/*`·`C/*` faults 만 있으면
     // b·c 가 None 으로 남아 breakdown 은 비지 않는데 total_signals()==0 이 되는 모순이 생긴다.
     let b = m
         .and_then(|o| o.get("grade_b"))
         .and_then(Value::as_i64)
-        .or_else(|| fm.map(|_| fault_b));
+        .or_else(|| fm_raw.map(|_| fault_b));
     let c_gr = m
         .and_then(|o| o.get("grade_c"))
         .and_then(Value::as_i64)
-        .or_else(|| fm.map(|_| fault_c));
+        .or_else(|| fm_raw.map(|_| fault_c));
     let m_gr = m
         .and_then(|o| o.get("grade_m"))
         .and_then(Value::as_i64)
-        .or_else(|| fm.map(|_| fault_m));
+        .or_else(|| fm_raw.map(|_| fault_m));
 
     let has_sem_metrics = [
         "conflicts",
@@ -554,6 +567,13 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
     // kind별 합계와 무효 사유(중복 제거, 코퍼스 순서 유지).
     let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
     let mut kind_notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // 비객체 코퍼스 값은 breakdown 과 같은 무효 라벨 행으로 남긴다 (#1184 validNB-1
+    // 재검증). 예전에는 해당 코퍼스 열이 전부 0으로만 보여 검출 0건으로 위장됐다.
+    let invalid_corpora: Vec<(&String, &Value)> = cs
+        .iter()
+        .filter(|c| !faults[**c].is_object())
+        .map(|c| (*c, &faults[*c]))
+        .collect();
     for c in &cs {
         if let Some(fm) = faults[*c].as_object() {
             for (k, v) in fm {
@@ -618,6 +638,13 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
             }
             frows.push(row);
         }
+        for (c, v) in &invalid_corpora {
+            let mut row = vec![String::new(), esc(&faults_invalid_label("코퍼스 값", v))];
+            for col in &cs {
+                row.push(fmt_comma(if col == c { 1 } else { 0 }));
+            }
+            frows.push(row);
+        }
         let right: Vec<usize> = (2..2 + cs.len()).collect();
         table(&head_refs, &frows, &right)
     } else {
@@ -639,6 +666,19 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
                 fmt_comma(*tot),
             ]);
         }
+        for (c, v) in &invalid_corpora {
+            let mut buckets = [0i64; 4];
+            buckets[macro_bucket(c)] = 1;
+            frows.push(vec![
+                String::new(),
+                esc(&faults_invalid_label("코퍼스 값", v)),
+                fmt_comma(buckets[0]),
+                fmt_comma(buckets[1]),
+                fmt_comma(buckets[2]),
+                fmt_comma(buckets[3]),
+                fmt_comma(1),
+            ]);
+        }
         table(
             &[
                 "등급",
@@ -652,6 +692,30 @@ fn render_structure_fault_table(faults: &serde_json::Map<String, Value>) -> Stri
             &frows,
             &[2, 3, 4, 5, 6],
         )
+    }
+}
+
+/// "구조 검사별 신호 수" 섹션 (#1184 validNB-1 재검증).
+/// `faults` 루트 자체가 객체가 아니면 섹션을 통째로 빼지 않고 무효 1건 행으로
+/// 표시한다. 루트가 없으면(`None`) 기존처럼 섹션을 만들지 않는다.
+fn render_faults_section(faults: Option<&Value>) -> Option<String> {
+    match faults {
+        None => None,
+        Some(Value::Object(map)) => Some(format!(
+            "### 구조 검사별 신호 수\n\n{}",
+            render_structure_fault_table(map)
+        )),
+        Some(other) => {
+            let label = faults_invalid_label("루트", other);
+            Some(format!(
+                "### 구조 검사별 신호 수\n\n{label} — 검출 건수를 셀 수 없어 무효 1건으로 표시한다. 위 검출 요약의 0건은 측정 결과가 아니다.\n\n{}",
+                table(
+                    &["등급", "검사", "합계"],
+                    &[vec![String::new(), esc(&label), fmt_comma(1)]],
+                    &[2],
+                )
+            ))
+        }
     }
 }
 
@@ -2303,9 +2367,8 @@ pub fn render(
                 out_parts.push(sec);
             }
 
-            if let Some(faults) = build_faults {
-                out_parts.push("### 구조 검사별 신호 수".into());
-                out_parts.push(render_structure_fault_table(faults));
+            if let Some(sec) = render_faults_section(build.get("faults")) {
+                out_parts.push(sec);
             }
             if let Some(levels) = build.get("levels").and_then(Value::as_object) {
                 let mut body = Vec::new();
@@ -4075,6 +4138,118 @@ mod tests {
             0,
             "전부 0건이면 구조 검사 표 데이터 행도 없어야 한다: {table_zero_only}"
         );
+    }
+
+    #[test]
+    fn issue_1184_non_object_faults_corpus_and_root_are_invalid_not_zero() {
+        // #1184 validNB-1 (distinct 재검증): 비객체 faults 코퍼스 값·루트가 침묵
+        // 탈락해 breakdown 비움 + total 0 / 구조표 전부 0 으로 위장되면 안 된다.
+        // INV-10 대조: 비객체(음성 입력) vs 정상 객체·빈 객체(양성 대조).
+        // 1) 비객체 코퍼스 값: 문자열·배열·숫자·불리언·null 모두 무효 1건.
+        for bad in [
+            json!("broken"),
+            json!(["x"]),
+            json!(3),
+            json!(true),
+            json!(null),
+        ] {
+            let mut bf = serde_json::Map::new();
+            bf.insert("law".into(), bad.clone());
+            let d = corpus_detection("law", None, Some(&bf));
+            assert_eq!(d.total_signals(), 1, "비객체 코퍼스 값 {bad}");
+            assert_eq!(d.unranked_faults, 1, "비객체 코퍼스 값 {bad}");
+            assert!(d.detection_measured(), "비객체 코퍼스 값 {bad}");
+            assert_eq!(
+                d.breakdown,
+                vec![(
+                    FAULT_RANK_UNGRADED,
+                    faults_invalid_label("코퍼스 값", &bad),
+                    1
+                )],
+                "비객체 코퍼스 값 {bad}"
+            );
+            let tbl = render_structure_fault_table(&bf);
+            assert!(
+                tbl.contains(&format!(
+                    "|  | {} | 1 |",
+                    esc(&faults_invalid_label("코퍼스 값", &bad))
+                )),
+                "구조표 무효 행 누락 {bad}: {tbl}"
+            );
+        }
+        // 프로브 원형 {"law":"broken"}: 라벨 원문 고정.
+        let mut bf = serde_json::Map::new();
+        bf.insert("law".into(), json!("broken"));
+        let d = corpus_detection("law", None, Some(&bf));
+        assert_eq!(
+            d.breakdown,
+            vec![(
+                FAULT_RANK_UNGRADED,
+                "faults 코퍼스 값 무효 (비객체 값 \"broken\")".to_string(),
+                1
+            )]
+        );
+        // 혼합: 정상 코퍼스와 나란히 있어도 무효 행이 자기 열에만 1로 남는다.
+        bf.insert("prec".into(), json!({"M/ultraViresInForce": 2}));
+        let tbl = render_structure_fault_table(&bf);
+        assert!(
+            tbl.contains("|  | faults 코퍼스 값 무효 (비객체 값 \"broken\") | 1 | 0 |"),
+            "혼합 구조표: {tbl}"
+        );
+        assert!(tbl.contains("위임입법 무효 판시 조문이 남음"), "{tbl}");
+        // >6 코퍼스 분기에서도 무효 행이 합계 1로 남는다.
+        let mut bf_many = bf.clone();
+        for c in ["ordin", "admrul", "detc", "expc", "decc"] {
+            bf_many.insert(c.into(), json!({"A/danglingArticle": 1}));
+        }
+        let tbl_many = render_structure_fault_table(&bf_many);
+        assert!(
+            tbl_many
+                .lines()
+                .any(|l| l.contains("faults 코퍼스 값 무효") && l.ends_with("| 1 |")),
+            ">6 분기 무효 행: {tbl_many}"
+        );
+
+        // 2) faults 루트 비객체: 섹션이 사라지지 않고 무효 1건으로 표시된다.
+        for bad in [json!("broken"), json!(["x"]), json!(null)] {
+            let sec = render_faults_section(Some(&bad)).expect("루트 비객체 섹션");
+            assert!(sec.contains("구조 검사별 신호 수"), "{sec}");
+            assert!(
+                sec.contains(&faults_invalid_label("루트", &bad)),
+                "루트 무효 라벨 {bad}: {sec}"
+            );
+            assert!(sec.contains("무효 1건"), "{sec}");
+            assert!(sec.contains("| 1 |"), "{sec}");
+        }
+        assert!(
+            render_faults_section(None).is_none(),
+            "루트 부재는 섹션 없음"
+        );
+
+        // 3) 양성 대조: 정상 객체는 기존 집계 그대로, 빈 객체는 정당한 0건.
+        let mut ok = serde_json::Map::new();
+        ok.insert("law".into(), json!({"M/ultraViresInForce": 2}));
+        let d_ok = corpus_detection("law", None, Some(&ok));
+        assert_eq!(d_ok.total_signals(), 2);
+        assert_eq!(d_ok.unranked_faults, 0);
+        assert_eq!(
+            d_ok.breakdown,
+            vec![(3, "M 위임입법 무효 판시 조문이 남음".to_string(), 2)]
+        );
+        let sec_ok = render_faults_section(Some(&Value::Object(ok.clone()))).unwrap();
+        assert!(!sec_ok.contains("faults 코퍼스 값 무효"), "{sec_ok}");
+        assert!(
+            sec_ok.contains("| M | 위임입법 무효 판시 조문이 남음 | 2 |"),
+            "{sec_ok}"
+        );
+
+        let mut empty = serde_json::Map::new();
+        empty.insert("law".into(), json!({}));
+        let d_empty = corpus_detection("law", None, Some(&empty));
+        assert_eq!(d_empty.total_signals(), 0, "빈 객체는 정당한 검출 0건");
+        assert!(d_empty.breakdown.is_empty());
+        assert!(d_empty.detection_measured());
+        assert!(!render_structure_fault_table(&empty).contains("faults 코퍼스 값 무효"));
     }
 
     #[test]
