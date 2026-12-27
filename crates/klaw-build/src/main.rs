@@ -7017,11 +7017,11 @@ fn prepare_emit_inputs(
                 // 우회해 그대로 통과시킨다. 형식 오류는 klaw-emit 의 #875·KeyError 로
                 // 드러난다(#1189 NB-1, NB-2, INV-05).
             } else if generated {
-                // 생성 결함 필터: law 가 문자열일 때만 진입해 남은 법령(kept_ids)의 것만
-                // 방출한다. law 가 없거나 문자열이 아니면(정수·null) kept_ids 와 대조할 수
-                // 없으므로 조용히 버리지 않고 필터를 건너뛰어 통과시켜 klaw-emit 오류
-                // (KeyError·#875)로 드러낸다(#1189 NB-3, NB-4, INV-05).
-                if law_val.is_some_and(|v| v.as_str().is_some()) {
+                // 생성 결함 필터: law 가 비어 있지 않은 문자열일 때만 진입해 남은 법령
+                // (kept_ids)의 것만 방출한다. law 가 없거나 빈값·비문자열(정수·null)이면
+                // kept_ids 와 대조할 수 없으므로 조용히 버리지 않고 필터를 건너뛰어
+                // 통과시켜 klaw-emit 오류(KeyError·#875)로 드러낸다(#1189 NB-3~NB-5, INV-05).
+                if !law_id.is_empty() {
                     if !kept_ids.contains(law_id) {
                         continue;
                     }
@@ -30803,6 +30803,10 @@ fn fixture() {}
             // 생성 필터로 조용히 버리지 않고 통과시켜 klaw-emit 오류로 드러낸다.
             json!({"kind": "danglingArticle", "grade": "A",
                    "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // NB-5 음성(비기간 생성 결함): 빈 문자열 law 도 같은 형식 오류라 생성 필터에
+            // 버리지 않고 통과시킨다.
+            json!({"kind": "danglingArticle", "grade": "A", "law": "",
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
             // 양성(비기간 생성 결함): 남은 법령의 정상 생성 결함은 그대로 통과한다.
             json!({"kind": "danglingArticle", "grade": "A", "law": "000001",
                    "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
@@ -30842,8 +30846,8 @@ fn fixture() {}
         );
         assert_eq!(
             out_faults.len(),
-            12,
-            "양성 2 + NB-3 비문자열 law 3 + NB-2 생성 기간 결함 4 + NB-3 비기간/비문자열 1 + NB-4 비기간 생성 law 누락 1 + 통과 1"
+            13,
+            "양성 2 + NB-3 비문자열 law 3 + NB-2 생성 기간 결함 4 + NB-3 비기간/비문자열 1 + NB-4 비기간 생성 law 누락 1 + NB-5 비기간 생성 빈 law 1 + 통과 1"
         );
         assert_eq!(out_faults[0]["law"], "000001");
         assert_eq!(out_faults[1]["law"], 2, "정수 law 2 는 문자열 \"2\" 와 대조하지 않는다");
@@ -30862,9 +30866,12 @@ fn fixture() {}
         );
         assert_eq!(out_faults[9]["kind"], "danglingArticle");
         assert_eq!(out_faults[9]["grade"], "A");
-        assert_eq!(out_faults[10]["law"], "000001");
+        assert_eq!(out_faults[10]["law"], "", "NB-5: 비기간 생성 결함의 빈 law 도 통과한다");
         assert_eq!(out_faults[10]["kind"], "danglingArticle");
-        assert_eq!(out_faults[11]["form"], "date");
+        assert_eq!(out_faults[10]["grade"], "A");
+        assert_eq!(out_faults[11]["law"], "000001");
+        assert_eq!(out_faults[11]["kind"], "danglingArticle");
+        assert_eq!(out_faults[12]["form"], "date");
         let _ = fs::remove_dir_all(&dir);
     }
 
