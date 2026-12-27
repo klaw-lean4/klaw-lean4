@@ -6639,6 +6639,7 @@ struct EmitInputStats {
     live_moks_merged: usize,
     annexes_dropped: usize,
     refs_dropped: usize,
+    period_faults_dropped: usize,
 }
 
 impl EmitInputStats {
@@ -6651,6 +6652,7 @@ impl EmitInputStats {
             + self.live_moks_merged
             + self.annexes_dropped
             + self.refs_dropped
+            + self.period_faults_dropped
     }
 }
 
@@ -6808,6 +6810,9 @@ fn prepare_emit_inputs(
     let faults_out = emit_dir.join("faults.emit.jsonl");
 
     let mut kept_ids: HashSet<String> = HashSet::new();
+    // 입력에서 봤지만 kept_ids 에서 제외된 법령 id. 기간 결함 필터가
+    // "제외된 법령"과 "입력에 아예 없던 법령"을 가르는 기준이다(#1189 NB-1).
+    let mut skipped_ids: HashSet<String> = HashSet::new();
     let mut has_non_ctx = false;
     let mut stats = EmitInputStats::default();
 
@@ -6826,12 +6831,17 @@ fn prepare_emit_inputs(
                 stats.skipped_laws += 1;
                 continue;
             };
-            let id_s = obj.get("id").map(id_str).unwrap_or_default();
+            // law id 는 문자열만 읽는다(#1189 NB-3): 비문자열 id(정수·null)를 문자열로
+            // 바꿔 넣으면 kept_ids·skipped_ids 가 klaw-emit 의 법령 키(V::Str)와 어긋난다.
+            let id_s = obj.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let name_ok = obj.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
             let kind_ok = obj.get("kind").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
             let sha_ok = obj.get("sha256").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
             let eff_ok = obj.get("effective").and_then(|v| v.as_str()).is_some_and(|s| is_valid_emit_ymd(s.trim()));
             if id_s.is_empty() || !name_ok || !kind_ok || !sha_ok || !eff_ok {
+                if !id_s.is_empty() {
+                    skipped_ids.insert(id_s);
+                }
                 stats.skipped_laws += 1;
                 continue;
             }
@@ -6920,6 +6930,7 @@ fn prepare_emit_inputs(
             }
             let art_n = obj.get("articles").and_then(|v| v.as_array()).map_or(0, |a| a.len());
             if art_n == 0 {
+                skipped_ids.insert(id_s);
                 stats.skipped_laws += 1;
                 continue;
             }
@@ -6931,6 +6942,10 @@ fn prepare_emit_inputs(
         }
         w.flush().map_err(e("flush laws.emit"))?;
     }
+
+    // 같은 id 가 제외 사본과 남은 사본으로 함께 오면 법령 표에는 있는 id 이므로
+    // 제외 집합에서 뺀다. 기간 결함이 남은 법령의 것으로 통과해야 한다.
+    skipped_ids.retain(|id| !kept_ids.contains(id));
 
     if !has_non_ctx {
         return Ok(None);
@@ -6981,43 +6996,68 @@ fn prepare_emit_inputs(
             let grade_a = f.get("grade").and_then(|v| v.as_str()) == Some("A");
             let kernel = truthy(f.get("kernel"));
             let generated = grade_a || kernel;
-            if generated {
-                let law_id = f.get("law").map(id_str).unwrap_or_default();
-                if !kept_ids.contains(&law_id) {
+            // 기간 결함은 등급과 무관하게 klaw-emit 이 Periods.lean 으로 만들므로(#221),
+            // 무조문 등으로 제외된 법령의 기간 결함이 남으면 법령 표 대조(#875)에서
+            // 빌드 전체가 실패한다(#1188). 입력에서 봤지만 제외된 법령(skipped_ids)의
+            // 기간 결함만 거르고 건수를 집계에 남긴다. law 는 문자열일 때만 id 로 읽는다
+            // (#1189 NB-3): 비문자열 law(정수·null)는 klaw-emit 의 법령 키(V::Str)와
+            // 어긋나므로 문자열로 접지 않고 통과시켜 #875 거부로 드러낸다(INV-05).
+            let is_period = matches!(kind, "validityExpired" | "provisionExpired")
+                || (kind == "effectiveDate"
+                    && f.get("form").and_then(|v| v.as_str()) == Some("elapsed"));
+            let law_val = f.get("law");
+            let law_id = law_val.and_then(|v| v.as_str()).unwrap_or("");
+            if is_period {
+                if !law_id.is_empty() && skipped_ids.contains(law_id) {
+                    stats.period_faults_dropped += 1;
                     continue;
                 }
-                if let Some(d) = f.get("dst") {
-                    let ds = id_str(d);
-                    if ds.is_empty() || !kept_ids.contains(&ds) {
+                // 제외 법령이 아닌 기간 결함은 등급(A·kernel 포함)과 law 누락·빈값·
+                // 비문자열, 손상된 dst 여부와 무관하게 생성 결함 필터(kept_ids 기준)를
+                // 우회해 그대로 통과시킨다. 형식 오류는 klaw-emit 의 #875·KeyError 로
+                // 드러난다(#1189 NB-1, NB-2, INV-05).
+            } else if generated {
+                // 생성 결함 필터: law 가 비어 있지 않은 문자열일 때만 진입해 남은 법령
+                // (kept_ids)의 것만 방출한다. law 가 없거나 빈값·비문자열(정수·null)이면
+                // kept_ids 와 대조할 수 없으므로 조용히 버리지 않고 필터를 건너뛰어
+                // 통과시켜 klaw-emit 오류(KeyError·#875)로 드러낸다(#1189 NB-3~NB-5, INV-05).
+                if !law_id.is_empty() {
+                    if !kept_ids.contains(law_id) {
                         continue;
                     }
-                }
-                if matches!(
-                    kind,
-                    "danglingArticle"
-                        | "deletedArticle"
-                        | "duplicateArticle"
-                        | "danglingPara"
-                        | "deletedPara"
-                        | "danglingItem"
-                        | "deletedItem"
-                        | "danglingMok"
-                        | "deletedMok"
-                ) {
-                    if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000)
-                        || json_u64(f.get("art")).is_none_or(|c| c < 1000)
-                    {
-                        continue;
+                    if let Some(d) = f.get("dst") {
+                        let ds = id_str(d);
+                        if ds.is_empty() || !kept_ids.contains(&ds) {
+                            continue;
+                        }
                     }
-                } else if kind == "addendumDangling" {
-                    if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000) {
-                        continue;
-                    }
-                } else if kind == "danglingAnnex" {
-                    if json_u64(f.get("annex_kind")).is_none_or(|k| !(1..=2).contains(&k))
-                        || json_u64(f.get("annex_code")).is_none_or(|c| c < 1000)
-                    {
-                        continue;
+                    if matches!(
+                        kind,
+                        "danglingArticle"
+                            | "deletedArticle"
+                            | "duplicateArticle"
+                            | "danglingPara"
+                            | "deletedPara"
+                            | "danglingItem"
+                            | "deletedItem"
+                            | "danglingMok"
+                            | "deletedMok"
+                    ) {
+                        if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000)
+                            || json_u64(f.get("art")).is_none_or(|c| c < 1000)
+                        {
+                            continue;
+                        }
+                    } else if kind == "addendumDangling" {
+                        if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000) {
+                            continue;
+                        }
+                    } else if kind == "danglingAnnex" {
+                        if json_u64(f.get("annex_kind")).is_none_or(|k| !(1..=2).contains(&k))
+                            || json_u64(f.get("annex_code")).is_none_or(|c| c < 1000)
+                        {
+                            continue;
+                        }
                     }
                 }
             }
@@ -7072,6 +7112,7 @@ fn record_emit_input_stats(out: &Path, st: &EmitInputStats) -> R<()> {
         "live_moks_merged": st.live_moks_merged,
         "annexes_dropped": st.annexes_dropped,
         "refs_dropped": st.refs_dropped,
+        "period_faults_dropped": st.period_faults_dropped,
     });
     write_bytes(&out.join("emit_inputs.json"), &indent1(&stats_v))?;
     inject_emit_input_stats_into_summary(out)
@@ -7160,7 +7201,7 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     }
     if stats.adjustments() > 0 {
         logs.push(format!(
-            "[4 emit] 반복 항·호 병합: 항 {}·호 {}·목 {} / 제외: 조 {}·항 {}·호 {}·별표 {}·인용 {} (건수는 summary.json emit_inputs)",
+            "[4 emit] 반복 항·호 병합: 항 {}·호 {}·목 {} / 제외: 조 {}·항 {}·호 {}·별표 {}·인용 {}·기간 결함 {} (건수는 summary.json emit_inputs)",
             stats.live_paras_merged,
             stats.live_items_merged,
             stats.live_moks_merged,
@@ -7168,7 +7209,8 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
             stats.paras_dropped_no_number,
             stats.items_dropped_no_number,
             stats.annexes_dropped,
-            stats.refs_dropped
+            stats.refs_dropped,
+            stats.period_faults_dropped
         ));
     }
     Ok((mods, logs, true))
@@ -30550,6 +30592,290 @@ fn fixture() {}
     }
 
     #[test]
+    fn issue_1188_period_faults_of_skipped_laws_are_dropped_and_counted() {
+        // #1188: 무조문(별표 전용·전문뿐) 법령은 skipped_laws 로 emit 입력에서 빠지는데,
+        // 등급 M 기간 결함이 그대로 남아 klaw-emit 법령 표 대조(#875)에서 빌드가 실패했다.
+        let dir = mk_temp_dir("issue1188_period_faults");
+        let kept = law_1186(
+            "000001",
+            json!([{
+                "code": 1000,
+                "deleted": false,
+                "paras": [{"no": 1, "deleted": false, "items": [{"no": 1}]}]
+            }]),
+        );
+        // 별표 전용 법령(조문 0개)과 전문뿐인 법령(조 코드 0)은 둘 다 제외된다.
+        let mut annex_only = law_1186("000002", json!([]));
+        annex_only["annexes"] = json!([{"kind": 1, "code": 1000}]);
+        let preamble_only = law_1186(
+            "000003",
+            json!([{"code": 0, "deleted": false, "paras": []}]),
+        );
+        // 같은 id(000001)의 별표 전용 사본이 함께 와도 남은 사본이 법령 표에 있으므로
+        // 000001 의 기간 결함은 제외 대상이 아니다.
+        let mut kept_dup_annex_only = law_1186("000001", json!([]));
+        kept_dup_annex_only["annexes"] = json!([{"kind": 1, "code": 1000}]);
+        let laws_in = dir.join("laws.jsonl");
+        let refs_in = dir.join("refs.jsonl");
+        let faults_in = dir.join("faults.jsonl");
+        let mut laws_body = Vec::new();
+        for l in [&kept, &annex_only, &preamble_only, &kept_dup_annex_only] {
+            laws_body.extend_from_slice(&std_line(l));
+            laws_body.push(b'\n');
+        }
+        fs::write(&laws_in, laws_body).unwrap();
+        fs::write(&refs_in, b"").unwrap();
+        let faults = [
+            // 양성 대조: 남은 법령의 기간 결함은 그대로 통과한다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000001",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 제외된 법령의 기간 결함 셋은 빠지고 건수로 남는다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000002",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            json!({"kind": "validityExpired", "grade": "M", "law": "000003",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            json!({"kind": "effectiveDate", "form": "elapsed", "grade": "M", "law": "000002",
+                   "law_name": "시험조약", "prom": [2026, 1, 1], "eff": [2026, 2, 1],
+                   "n": 30, "unit": "days", "msg": "m"}),
+            // 음성 대조: law 칸이 없는 기간 결함은 형식 오류라 거르지 않고 남겨
+            // 후단 klaw-emit 오류로 드러낸다(INV-05).
+            json!({"kind": "provisionExpired", "grade": "M",
+                   "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 음성 대조(#1189 NB-1): 입력에 아예 없던 law(999999)의 기간 결함은
+            // 생산자·샤드 배정 손상이라 제외 카운터로 흡수하지 않고 통과시켜
+            // klaw-emit 의 #875 거부로 드러낸다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "999999",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 생성 결함(등급 A)인 unknown-law 기간 결함도 생성 필터에 조용히
+            // 버려지지 않고 통과한다.
+            json!({"kind": "validityExpired", "grade": "A", "law": "999998",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            // 빈 문자열 law 도 law 없음과 같이 형식 오류라 거르지 않는다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "",
+                   "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 기간 결함이 아닌 등급 M 결함은 종전대로 통과한다(emit 이 만들지 않는 신호).
+            json!({"kind": "effectiveDate", "form": "date", "grade": "M", "law": "000002",
+                   "msg": "m"}),
+        ];
+        let mut faults_body = Vec::new();
+        for f in &faults {
+            faults_body.extend_from_slice(&std_line(f));
+            faults_body.push(b'\n');
+        }
+        fs::write(&faults_in, faults_body).unwrap();
+        let emit_dir = dir.join("emit_in");
+        let prepared = prepare_emit_inputs(&emit_dir, &laws_in, &refs_in, &faults_in)
+            .unwrap()
+            .expect("비문맥 법령이 있으면 방출 입력이 나와야 한다");
+        let kept_laws: Vec<Value> = fs::read_to_string(&prepared.0)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(kept_laws.len(), 1, "조문 있는 법령만 방출 입력에 남는다");
+        assert_eq!(prepared.3.skipped_laws, 3);
+        let out_faults: Vec<Value> = fs::read_to_string(&prepared.2)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(prepared.3.period_faults_dropped, 3, "제외 법령 기간 결함 3건 집계");
+        assert_eq!(
+            out_faults.len(),
+            6,
+            "양성 1 + law 없음 1 + unknown-law 2 + 빈 law 1 + 비기간 신호 1"
+        );
+        assert_eq!(out_faults[0]["law"], "000001");
+        assert!(out_faults[1].get("law").is_none(), "law 없는 형식 오류는 남는다");
+        assert_eq!(out_faults[2]["law"], "999999", "unknown-law 기간 결함은 통과한다");
+        assert_eq!(out_faults[3]["law"], "999998", "등급 A unknown-law 기간 결함도 통과한다");
+        assert_eq!(out_faults[4]["law"], "", "빈 문자열 law 는 통과한다");
+        assert_eq!(out_faults[5]["form"], "date");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1189_nb2_nb3_period_faults_and_non_string_ids_contrast() {
+        // #1189 NB-2/NB-3 INV-10 대조 쌍:
+        // NB-2: 생성 결함(등급 A·kernel) 기간 결함이라도 law 누락·빈값·비문자열이나
+        //       손상된 dst 이면 생성 필터에 버리지 않고 klaw-emit 으로 통과시킨다.
+        // NB-3: 비문자열 law·id(정수 2·null)는 id_str 로 문자열화하지 않고 as_str 로만
+        //       읽어 skipped_ids 와 대조되지 않게 하며 klaw-emit 의 #875 거부로 드러낸다.
+        let dir = mk_temp_dir("issue1189_nb2_nb3");
+        let kept = law_1186(
+            "000001",
+            json!([{
+                "code": 1000,
+                "deleted": false,
+                "paras": [{"no": 1, "deleted": false, "items": [{"no": 1}]}]
+            }]),
+        );
+        // 무조문 별표 전용 법령 둘: 문자열 id "000002" 와 문자열 id "2".
+        let mut annex_000002 = law_1186("000002", json!([]));
+        annex_000002["annexes"] = json!([{"kind": 1, "code": 1000}]);
+        let mut annex_str2 = law_1186("2", json!([]));
+        annex_str2["annexes"] = json!([{"kind": 1, "code": 1000}]);
+        // 머리글 무효로 제외된 문자열 id 법령(양성 대조: skipped_ids 에 들어가야 한다).
+        let mut header_invalid_000004 = law_1186("000004", json!([]));
+        header_invalid_000004["name"] = json!("");
+        // NB-3: 비문자열 id 법령은 문자열 id 로 접지 않는다. 예전 id_str 이라면
+        // "id": null 이 "null" 로, "id": 2 가 "2" 로 skipped_ids 에 들어갔다.
+        let null_id_law = json!({
+            "id": null, "name": "", "kind": "조약", "sha256": "1111222233334444",
+            "effective": "20260101", "context": false, "articles": [], "annexes": []
+        });
+        let int_id_law = json!({
+            "id": 2, "name": "", "kind": "조약", "sha256": "1111222233334444",
+            "effective": "20260101", "context": false, "articles": [], "annexes": []
+        });
+        let laws_in = dir.join("laws.jsonl");
+        let refs_in = dir.join("refs.jsonl");
+        let faults_in = dir.join("faults.jsonl");
+        let mut laws_body = Vec::new();
+        for l in [
+            &kept,
+            &annex_000002,
+            &annex_str2,
+            &header_invalid_000004,
+            &null_id_law,
+            &int_id_law,
+        ] {
+            laws_body.extend_from_slice(&std_line(l));
+            laws_body.push(b'\n');
+        }
+        fs::write(&laws_in, laws_body).unwrap();
+        fs::write(&refs_in, b"").unwrap();
+        let faults = [
+            // 양성(제외 집계): 문자열 id 로 제외된 법령의 기간 결함은 버리고 센다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000004",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000002",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // 생성 결함인 제외 법령 기간 결함도 한 번만 집계되고 버려진다.
+            json!({"kind": "validityExpired", "grade": "A", "law": "000002",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            // 양성(통과): 남은 법령의 기간 결함.
+            json!({"kind": "provisionExpired", "grade": "M", "law": "000001",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // NB-3 음성: 정수 law 2 는 문자열 "2" 와 다른 값이라 "2" 가 skipped_ids 에
+            // 있어도 접수·집계되지 않고 통과한다.
+            json!({"kind": "provisionExpired", "grade": "M", "law": 2,
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // NB-3 음성: null law 와, id:null 법령이 넣지 않은 문자열 "null" law.
+            json!({"kind": "provisionExpired", "grade": "M", "law": null,
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            json!({"kind": "provisionExpired", "grade": "M", "law": "null",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // NB-2 음성: 생성 결함(등급 A) 기간 결함의 law 누락.
+            json!({"kind": "provisionExpired", "grade": "A",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // NB-2 음성: kernel 기간 결함의 빈 law.
+            json!({"kind": "provisionExpired", "grade": "M", "kernel": true, "law": "",
+                   "law_name": "시험조약", "expires": [2020, 1, 1], "basis": [2026, 1, 1],
+                   "prom": [2019, 1, 1], "mark": null, "msg": "m"}),
+            // NB-2 음성: 남은 법령의 생성 기간 결함이라도 dst 가 빈값·미유지면
+            // 생성 필터에 버리지 않고 통과시켜 klaw-emit 검사로 드러낸다.
+            json!({"kind": "validityExpired", "grade": "A", "law": "000001", "dst": "",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            json!({"kind": "validityExpired", "grade": "A", "law": "000001", "dst": "999996",
+                   "law_name": "시험조약", "start": [2020, 1, 1], "n": 1,
+                   "unit": "years", "basis": [2026, 1, 1], "msg": "m"}),
+            // NB-3 음성(비기간 생성 결함): 비문자열 law 는 생성 필터로 버리지 않는다.
+            json!({"kind": "danglingArticle", "grade": "A", "law": 2,
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // NB-4 음성(비기간 생성 결함): law 칸이 아예 없어도 null·정수와 같이
+            // 생성 필터로 조용히 버리지 않고 통과시켜 klaw-emit 오류로 드러낸다.
+            json!({"kind": "danglingArticle", "grade": "A",
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // NB-5 음성(비기간 생성 결함): 빈 문자열 law 도 같은 형식 오류라 생성 필터에
+            // 버리지 않고 통과시킨다.
+            json!({"kind": "danglingArticle", "grade": "A", "law": "",
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // 양성(비기간 생성 결함): 남은 법령의 정상 생성 결함은 그대로 통과한다.
+            json!({"kind": "danglingArticle", "grade": "A", "law": "000001",
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // 음성(제외 법령의 비기간 생성 결함): 종전대로 버리고 기간 결함 집계에는
+            // 넣지 않는다.
+            json!({"kind": "danglingArticle", "grade": "A", "law": "000002",
+                   "dst": "000001", "art": 1000, "dst_art": 1000, "msg": "m"}),
+            // 비기간 등급 M 신호는 종전대로 통과한다.
+            json!({"kind": "effectiveDate", "form": "date", "grade": "M", "law": "000002",
+                   "msg": "m"}),
+        ];
+        let mut faults_body = Vec::new();
+        for f in &faults {
+            faults_body.extend_from_slice(&std_line(f));
+            faults_body.push(b'\n');
+        }
+        fs::write(&faults_in, faults_body).unwrap();
+        let emit_dir = dir.join("emit_in");
+        let prepared = prepare_emit_inputs(&emit_dir, &laws_in, &refs_in, &faults_in)
+            .unwrap()
+            .expect("비문맥 법령이 있으면 방출 입력이 나와야 한다");
+        let kept_laws: Vec<Value> = fs::read_to_string(&prepared.0)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(kept_laws.len(), 1, "남은 법령은 문자열 id 000001 하나뿐");
+        assert_eq!(prepared.3.skipped_laws, 5, "제외 법령 5건(문자열 3·비문자열 id 2)");
+        let out_faults: Vec<Value> = fs::read_to_string(&prepared.2)
+            .unwrap()
+            .lines()
+            .map(|ln| serde_json::from_str(ln).unwrap())
+            .collect();
+        assert_eq!(
+            prepared.3.period_faults_dropped, 3,
+            "문자열로 제외된 법령의 기간 결함만 3건 집계(비문자열 law 는 흡수 금지)"
+        );
+        assert_eq!(
+            out_faults.len(),
+            13,
+            "양성 2 + NB-3 비문자열 law 3 + NB-2 생성 기간 결함 4 + NB-3 비기간/비문자열 1 + NB-4 비기간 생성 law 누락 1 + NB-5 비기간 생성 빈 law 1 + 통과 1"
+        );
+        assert_eq!(out_faults[0]["law"], "000001");
+        assert_eq!(out_faults[1]["law"], 2, "정수 law 2 는 문자열 \"2\" 와 대조하지 않는다");
+        assert!(out_faults[2]["law"].is_null(), "null law 는 통과한다");
+        assert_eq!(out_faults[3]["law"], "null", "id:null 이 skipped_ids 에 \"null\" 을 넣지 않는다");
+        assert!(out_faults[4].get("law").is_none() && out_faults[4]["grade"] == "A");
+        assert_eq!(out_faults[5]["law"], "");
+        assert_eq!(out_faults[5]["kernel"], true);
+        assert_eq!(out_faults[6]["dst"], "");
+        assert_eq!(out_faults[7]["dst"], "999996");
+        assert_eq!(out_faults[8]["law"], 2);
+        assert_eq!(out_faults[8]["kind"], "danglingArticle");
+        assert!(
+            out_faults[9].get("law").is_none(),
+            "NB-4: 비기간 생성 결함의 law 누락도 생성 필터로 버리지 않는다"
+        );
+        assert_eq!(out_faults[9]["kind"], "danglingArticle");
+        assert_eq!(out_faults[9]["grade"], "A");
+        assert_eq!(out_faults[10]["law"], "", "NB-5: 비기간 생성 결함의 빈 law 도 통과한다");
+        assert_eq!(out_faults[10]["kind"], "danglingArticle");
+        assert_eq!(out_faults[10]["grade"], "A");
+        assert_eq!(out_faults[11]["law"], "000001");
+        assert_eq!(out_faults[11]["kind"], "danglingArticle");
+        assert_eq!(out_faults[12]["form"], "date");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn issue_1186_emit_input_stats_are_recorded_in_summary_and_summed_across_shards() {
         let dir = mk_temp_dir("issue1186_summary");
         fs::write(dir.join("summary.json"), "{\"laws\": 3}\n").unwrap();
@@ -30563,6 +30889,7 @@ fn fixture() {}
             live_moks_merged: 7,
             annexes_dropped: 8,
             refs_dropped: 9,
+            period_faults_dropped: 10,
         };
         record_emit_input_stats(&dir, &st).unwrap();
         // 집계는 summary.json 과 별도 emit_inputs.json 양쪽에 남는다(체크포인트 복원 대비).
@@ -30581,6 +30908,7 @@ fn fixture() {}
         assert_eq!(ei["live_moks_merged"], 7);
         assert_eq!(ei["annexes_dropped"], 8);
         assert_eq!(ei["refs_dropped"], 9);
+        assert_eq!(ei["period_faults_dropped"], 10);
         // 샤드 병합의 일반 객체 규칙이 emit_inputs 숫자를 합산한다(merge_summary_object).
         let mut dst = s.as_object().unwrap().clone();
         let mut src = Map::new();
