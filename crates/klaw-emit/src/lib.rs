@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const LAW_BUCKETS: u64 = 128;
 pub const REF_BUCKETS: u64 = 128;
@@ -25,7 +26,7 @@ pub const MAX_REF_BUCKET_BYTES: usize = 2 * 1024 * 1024;
 const LEAN_LIST_LEAF: usize = 32;
 const WINDOW: usize = 256;
 /// emit 이 읽지 않는 큰 값: 건너뛰어 메모리와 시간을 아낀다.
-/// 법령 dict 에서 emit 이 읽는 키는 id, context, name, kind, effective, sha256, articles[].{code, deleted, paras[].{no, deleted, items[].{no, subs[].no}}}, annexes[].{kind, code} 뿐이다.
+/// 법령 dict 에서 emit 이 읽는 키는 id, context, name, kind, effective, sha256, articles[].{code, deleted, future, paras[].{no, deleted, items[].{no, subs[].no}}}, annexes[].{kind, code} 뿐이다.
 const LAW_SKIP: &[&str] = &["text", "title", "fine_text", "addendum", "addendum_date", "file", "org"];
 /// 인용에서 emit 이 읽는 키는 status, src, dst, dst_name, src_art, dst_art, dst_para, dst_item, dst_mok 뿐이다.
 const REF_SKIP: &[&str] = &["quote", "alts", "src_name"];
@@ -1249,6 +1250,40 @@ fn flag_req(v: Option<&V>, what: &str) -> R<bool> {
     }
 }
 
+/// 조가 시행 전(`future`)인가. 생산자는 참일 때만 칸을 실으므로 누락은 거짓이고,
+/// 문자열·숫자 같은 깨진 꼴은 참으로 접지 않고 오류다(#840).
+fn art_future(a: &V) -> R<bool> {
+    flag(a.get("future"), "future")
+}
+
+/// 구조 산출물의 `live`: 시행 중인 조만 참이다(삭제·시행 전 모두 거짓, #840).
+/// 인용 정리가 "시행 중인 조문"을 주장하므로 삭제 여부만으로 정하면 거짓 주장이 된다.
+fn art_live(a: &V) -> R<bool> {
+    Ok(!flag_req(a.get("deleted"), "deleted")? && !art_future(a)?)
+}
+
+/// 조 코드 정규형 → (시행 중 사본이 있는가, 삭제되지 않은 시행 전 사본이 있는가).
+/// 시행 전 조만 있는 코드를 가려 인용·결함 정리의 거짓 명제를 막는다(#840).
+type ArtTemporal = HashMap<String, (bool, bool)>;
+
+fn art_temporal(l: &V) -> R<ArtTemporal> {
+    let mut out: ArtTemporal = HashMap::new();
+    for a in l.at("articles")?.as_list()? {
+        let code = art_code_canon(a.at("code")?, "article.code")?;
+        let deleted = flag_req(a.get("deleted"), "deleted")?;
+        let future = art_future(a)?;
+        let e = out.entry(code).or_insert((false, false));
+        e.0 |= !deleted && !future;
+        e.1 |= !deleted && future;
+    }
+    Ok(out)
+}
+
+/// 이 코드가 시행 중 사본 없이 시행 전 사본만 있는가.
+fn future_only(t: Option<&ArtTemporal>, code: &str) -> bool {
+    matches!(t.and_then(|m| m.get(code)), Some((false, true)))
+}
+
 /// 10진 비음수 글자끼리의 `<` 비교(자릿수 → 사전순). 빅 정수를 u64 로 줄이지 않는다.
 fn nat_lt(a: &str, b: &str) -> bool {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b)) == std::cmp::Ordering::Less
@@ -1378,6 +1413,9 @@ fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
 struct Ref {
     phys: usize,
     dst: V,
+    /// 원본·대상 조 코드 정규형. 시행 전 조 인용을 증명 범위에서 가르는 데 쓴다(#840).
+    src_art: String,
+    dst_art: String,
     sort_key: [(usize, String); 5],
     dst_name: Option<V>,
     canon_key: String,
@@ -1464,7 +1502,10 @@ fn live_items_sig(p: &V) -> R<Vec<(String, Vec<String>)>> {
 fn art_lit(a: &V) -> R<String> {
     art_code_canon(a.at("code")?, "article.code")?;
     let paras = a.at("paras")?.as_list()?;
-    let live = !flag_req(a.get("deleted"), "deleted")?;
+    let deleted = flag_req(a.get("deleted"), "deleted")?;
+    // live 는 시행 중(!deleted && !future)이다(#840). 중복 구조 충돌 검사는
+    // 시행 전 조에서도 구조 오류를 침묵 통과시키지 않게 deleted 기준으로만 가른다.
+    let live = !deleted && !art_future(a)?;
     // (정규형 번호, 항 번호, 항 dict, 삭제 여부) — 번호 정규형으로 같은 수를 가른다
     let mut plist: Vec<(String, &V, &V, bool)> = Vec::with_capacity(paras.len());
     let mut ps: Vec<&V> = Vec::new();
@@ -1474,9 +1515,10 @@ fn art_lit(a: &V) -> R<String> {
         let no = p.at("no")?;
         let k = nat_canon(no, "para.no")?;
         let d = flag_req(p.get("deleted"), "deleted")?;
-        // 삭제된 조(live == false)는 Lean 커널(Refs.lean)의 항·호·목 술어가 모두 x.live 를
+        // 삭제된 조는 Lean 커널(Refs.lean)의 항·호·목 술어가 모두 x.live 를
         // 전제로 하므로 check_law 와 같게 삭제된 조 안의 중복 구조 잔재는 거부하지 않는다.
-        if live && !d {
+        // 시행 전 조(live == false)도 구조 충돌은 거부한다: 시행일이 오면 그대로 현행이 된다.
+        if !deleted && !d {
             let sig = live_items_sig(p)?;
             if let Some(prev) = para_sig.get(&k) {
                 if prev != &sig {
@@ -1507,7 +1549,7 @@ fn art_lit(a: &V) -> R<String> {
             // 0번은 항·호·목 모두 "없음" 자리표시다: 목록에는 넣지 않되 그 아래 단위는 남긴다(#769).
             let ik = nat_canon(ino, "item.no")?;
             let s = live_subs_sig(i)?;
-            if live {
+            if !deleted {
                 if let Some(prev) = item_sig.get(&ik) {
                     if prev != &s {
                         return Err(format!(
@@ -1673,6 +1715,9 @@ fn check_law(l: &V) -> R<()> {
     for a in arts {
         art_code_canon(a.at("code")?, "article.code")?;
         let a_del = flag_req(a.get("deleted"), "deleted")?;
+        // 생성하지 않는 법령도 future 꼴은 검사한다: 문자열 "true" 가 시행 전 표시로
+        // 접히거나 조용히 버려지지 않게 한다(#840).
+        art_future(a)?;
         let mut para_sig: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
         for p in a.at("paras")?.as_list()? {
             let pk = nat_canon(p.at("no")?, "para.no")?;
@@ -1805,10 +1850,11 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
     let (mut primary, mut dups): (Vec<&V>, Vec<&V>) = (Vec::new(), Vec::new());
     for k in codes {
         let mut cs = by_code.remove(&k).unwrap();
-        // key=(deleted, -len(paras)), 안정 정렬
+        // key=(not live, -len(paras)), 안정 정렬. 시행 중 사본이 대표(트리)가 되고
+        // 삭제·시행 전 사본은 dups 로 간다(#840).
         let mut keyed: Vec<(bool, usize, &V)> = Vec::with_capacity(cs.len());
         for a in cs.drain(..) {
-            keyed.push((flag_req(a.get("deleted"), "deleted")?, a.at("paras")?.as_list()?.len(), a));
+            keyed.push((!art_live(a)?, a.at("paras")?.as_list()?.len(), a));
         }
         keyed.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.1.cmp(&x.1)));
         let mut it = keyed.into_iter();
@@ -1863,16 +1909,39 @@ fn ref_chunk(
     id_str: &str,
     name_raw: &str,
     law_names: &HashMap<String, String>,
+    law_temporal: &HashMap<String, Arc<ArtTemporal>>,
+    src_key: &str,
     rs: &[Ref],
     fs: &[(usize, V)],
-) -> R<(String, Vec<(String, usize, String)>, String)> {
+) -> R<(String, Vec<(String, usize, String)>, String, Vec<String>)> {
     let i_ = lean_ident(&V::Str(id_str.to_string()));
     let name = lean_doc_text(name_raw);
     let mut ref_groups: Vec<(String, usize, String)> = Vec::new();
-    if !rs.is_empty() {
+    let mut warnings: Vec<String> = Vec::new();
+    // 시행 전 조를 원본·대상으로 하는 인용은 "시행 중인 조문" 정리의 범위 밖이다.
+    // 거짓 명제를 만들지 않게 증명 그룹에서 빼되, 건수를 경고로 드러낸다(#840).
+    // 인용 자체는 refs 입력과 check 판정에 그대로 남는다.
+    let src_temporal = law_temporal.get(src_key).map(|t| t.as_ref());
+    let mut live_rs: Vec<&Ref> = Vec::with_capacity(rs.len());
+    let mut future_refs = 0usize;
+    for r in rs {
+        let dst_temporal = law_temporal.get(&r.dst.key()?).map(|t| t.as_ref());
+        if future_only(src_temporal, &r.src_art) || future_only(dst_temporal, &r.dst_art) {
+            future_refs += 1;
+        } else {
+            live_rs.push(r);
+        }
+    }
+    if future_refs > 0 {
+        warnings.push(format!(
+            "법령 {}: 시행 전 조를 원본·대상으로 하는 인용 {}건은 커널 증명 범위에서 제외했다 (시행일이 오면 포함된다)",
+            id_str, future_refs
+        ));
+    }
+    if !live_rs.is_empty() {
         let mut order: Vec<&V> = Vec::new();
         let mut by_dst: HashMap<String, Vec<&Ref>> = HashMap::new();
-        for r in rs {
+        for r in live_rs {
             let e = by_dst.entry(r.dst.key()?).or_default();
             if e.is_empty() {
                 order.push(&r.dst);
@@ -1961,6 +2030,7 @@ fn ref_chunk(
     }
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashMap<String, u32> = HashMap::new();
+    let mut future_faults = 0usize;
     for (phys, f) in fs {
         let at = |e: String| format!("{}:{}: {}", faults_path.display(), phys, e);
         // dst 칸이 있는데 거짓값(0·빈 문자열·null)이면 원본 법령 자신으로 바꾸지 않는다(#769).
@@ -2081,15 +2151,38 @@ fn ref_chunk(
             "duplicateArticle" => Some(format!("{}.count {} ≥ 2", i_, g("art")?)),
             _ => None,
         };
+        // 대상 조가 시행 전 사본만 있으면 hasPara·livePara 류 전제가 거짓이 돼
+        // 명제 자체가 거짓이 된다. 정리로 내지 않고 주석으로 남기며 건수를 센다(#840).
+        // 결함 자체는 faults 입력과 findings 에 그대로 남는다.
+        let dst_future_only = uses_dst_art && {
+            let dst_key = match f.get("dst") {
+                None => src_key.to_string(),
+                Some(d) if d.truthy() => d.key().map_err(&at)?,
+                Some(_) => src_key.to_string(),
+            };
+            let code = art_code_canon(f.at("dst_art").map_err(&at)?, "dst_art").map_err(&at)?;
+            future_only(law_temporal.get(&dst_key).map(|t| t.as_ref()), &code)
+        };
         match prop {
-            None => lines.push(format!("/- {}\n", doc)),
-            Some(p) => {
+            Some(p) if !dst_future_only => {
                 lines.push(format!("/-- {}", doc));
                 lines.push(format!("theorem {}_fault_{} : {} := by decide +kernel\n", i_, fault_key(f, &mut seen), p));
             }
+            _ => {
+                if dst_future_only {
+                    future_faults += 1;
+                }
+                lines.push(format!("/- {}\n", doc));
+            }
         }
     }
-    Ok((i_, ref_groups, lines.join("\n")))
+    if future_faults > 0 {
+        warnings.push(format!(
+            "법령 {}: 시행 전 조를 대상으로 하는 결함 정리 {}건은 커널 증명 범위에서 제외했다 (시행일이 오면 포함된다)",
+            id_str, future_faults
+        ));
+    }
+    Ok((i_, ref_groups, lines.join("\n"), warnings))
 }
 
 // ------------------------------------------------------------ emit
@@ -2208,6 +2301,8 @@ struct LawOut {
     /// emit 이 읽는 값의 지문과 사람이 읽는 요약(#823)
     fp: String,
     sig: String,
+    /// 조 코드별 시행 중·시행 전 사본 유무(#840)
+    temporal: Arc<ArtTemporal>,
 }
 
 fn emit_kind_priority(kind: &str) -> u8 {
@@ -2457,6 +2552,8 @@ struct ParsedLaw {
     fp: String,
     /// 다른 점을 사람이 읽을 수 있게 적은 요약(#823).
     sig: String,
+    /// 조 코드별 시행 중·시행 전 사본 유무(#840).
+    temporal: Arc<ArtTemporal>,
 }
 
 /// emit 이 읽는 값만 순서대로 해시한다(사전 키 순서·건너뛰는 값에 흔들리지 않는다).
@@ -2497,6 +2594,8 @@ fn law_fingerprint(l: &V) -> R<String> {
         let ac = art_code_canon(a.at("code")?, "article.code")?;
         feed(&mut h, b'a', &ac);
         feed(&mut h, b'd', if flag_req(a.get("deleted"), "deleted")? { "1" } else { "0" });
+        // future 만 다른 레코드가 같은 지문으로 접혀 경고 없이 버려지지 않게 한다(#840).
+        feed(&mut h, b'f', if art_future(a)? { "1" } else { "0" });
         for p in a.at("paras")?.as_list()? {
             feed(&mut h, b'P', "");
             feed_nat(&mut h, b'p', p.at("no")?, "para.no")?;
@@ -2582,7 +2681,8 @@ impl ParsedLaw {
         };
         let fp = law_fingerprint(&l)?;
         let sig = law_sig(&l);
-        Ok(ParsedLaw { l, key, id_str, kind, name, num, is_ctx, fp, sig })
+        let temporal = Arc::new(art_temporal(&l)?);
+        Ok(ParsedLaw { l, key, id_str, kind, name, num, is_ctx, fp, sig, temporal })
     }
 }
 
@@ -2725,7 +2825,9 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             nat_sort_key(d_mok),
         ];
         let src_key = r.at("src").map_err(&at)?.key().map_err(&at)?;
-        Ok(Some((src_key, Ref { phys: *phys, dst, sort_key, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
+        let src_art = art_code_canon(s_art, "src_art").map_err(&at)?;
+        let dst_art = art_code_canon(d_art, "dst_art").map_err(&at)?;
+        Ok(Some((src_key, Ref { phys: *phys, dst, src_art, dst_art, sort_key, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
     };
     let mut rwin: Vec<(usize, String)> = Vec::with_capacity(WINDOW * 16);
     let mut flush_refs = |rwin: &mut Vec<(usize, String)>, needed: &mut HashSet<String>| -> R<()> {
@@ -2819,7 +2921,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
             .map(|p| {
-                let ParsedLaw { l, key, id_str, kind, name, num, is_ctx, fp, sig } = p;
+                let ParsedLaw { l, key, id_str, kind, name, num, is_ctx, fp, sig, temporal } = p;
                 let bucket = hash_bucket(&key, LAW_BUCKETS);
                 let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let (chunk, pending) = if needed_r.contains(&key) {
@@ -2829,7 +2931,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     check_law(&l)?;
                     (None, Some(strip_law(l, num)))
                 };
-                Ok(LawOut { key, id_str, kind, name, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk: None, fp, sig })
+                Ok(LawOut { key, id_str, kind, name, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk: None, fp, sig, temporal })
             })
             .collect();
         for r in res {
@@ -3062,6 +3164,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         .collect::<R<Vec<()>>>()?;
     // 최종 법령 표: 법령 키 → 실제 이름 원문. 인용 dst_name·Periods 귀속 대조에 쓴다(#875).
     let law_names: HashMap<String, String> = outs.iter().map(|o| (o.key.clone(), o.name.clone())).collect();
+    let law_temporal: HashMap<String, Arc<ArtTemporal>> =
+        outs.iter().map(|o| (o.key.clone(), Arc::clone(&o.temporal))).collect();
     // 인용·결함 정리는 대상 법령 이름을 대조할 수 있게 최종 법령 표가 선 뒤에 만든다.
     for o in &mut outs {
         let rs = by_src.get(&o.key).unwrap_or(&empty_r);
@@ -3081,7 +3185,9 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     }
                 }
             }
-            let (ident, groups, fault_text) = ref_chunk(refs, faults, &o.id_str, &o.name, &law_names, rs, fs)?;
+            let (ident, groups, fault_text, chunk_warnings) =
+                ref_chunk(refs, faults, &o.id_str, &o.name, &law_names, &law_temporal, &o.key, rs, fs)?;
+            warnings.extend(chunk_warnings);
             o.ref_chunk = Some(RefBucketItem { ident, groups, fault_text, deps });
         }
     }

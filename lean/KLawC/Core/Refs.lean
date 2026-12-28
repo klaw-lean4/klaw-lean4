@@ -6,6 +6,7 @@
 namespace KLawC
 structure Art where
   code : Nat
+  /-- 시행 중인 조인가. 삭제된 조와 시행 전(`future`) 조는 모두 거짓이다 (#840) -/
   live : Bool
   paras : List Nat
   /-- (항, 호). 항 없이 조에 바로 달린 호의 항 번호는 0 -/
