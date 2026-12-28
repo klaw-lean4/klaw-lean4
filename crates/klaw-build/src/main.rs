@@ -637,7 +637,7 @@ fn parse_args(argv: &[String]) -> Args {
 
 /// 쉼표 구분 목록 인자(`--raw D[,D…]` 등)에서 값 전체가 쉼표 든 단일 경로로도
 /// 실재하면 목록 해석과 단일 경로 해석이 갈린다 (#865 잔여).
-/// 단일 경로(`--out`·`--snap`·`--cache-dir`·`--store`)는 이미 쉼표를 거부하므로,
+/// 단일 경로(`--out`·`--cache-dir`·`--store`, 그리고 `full`의 `--snap`·`--nts-prec`)는 이미 쉼표를 거부하므로,
 /// 목록 인자도 모호한 경우만 명시 오류로 막는다. 전체 경로가 실재하지 않는 정상
 /// 목록(`a,b` 두 디렉터리)은 그대로 통과한다. 전체만 실재하고 조각이 없으면
 /// 종전에는 조각 부재 오류나 표 무시로 엉뚱하게 실패했고, 둘 다 실재하면 조용히
@@ -18292,6 +18292,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    const COMMA_LIST_FLAGS: [&str; 8] = [
+        "--raw",
+        "--context",
+        "--detc",
+        "--prec",
+        "--trty",
+        "--ordinance-delegations",
+        "--files-sha",
+        "--parse-cache",
+    ];
+
+    /// 목록 인자 8개 중 i번째 자리에 `value` 를 넣은 `Args` (#865 시험 공용).
+    fn args_with_list_value(i: usize, value: &str) -> Args {
+        let mut a = Args::default();
+        match i {
+            0 => a.raw = value.to_string(),
+            1 => a.context = value.to_string(),
+            2 => a.detc = value.to_string(),
+            3 => a.prec = value.to_string(),
+            4 => a.trty = value.to_string(),
+            5 => a.ordinance_delegations = value.to_string(),
+            6 => a.files_sha = Some(value.to_string()),
+            _ => a.parse_cache = Some(value.to_string()),
+        }
+        a
+    }
+
     #[test]
     fn issue_865_comma_list_path_ambiguity_rejected() {
         let dir = mk_temp_dir("865_comma_list");
@@ -18312,14 +18339,17 @@ mod tests {
         // 양성: 쉼표 없는 단일 경로와 빈 값은 통과한다.
         assert!(reject_ambiguous_comma_list_path("--raw", &dir.join("a").to_string_lossy(), true).is_ok());
         assert!(reject_ambiguous_comma_list_path("--raw", "", true).is_ok());
-        // 양성 대조: 파일 인자에 디렉터리인 전체 경로는 모호하지 않다(조각 해석만 남음).
-        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_dir_s, false).is_ok());
 
         // 파일 목록 인자도 같은 규칙이다.
         let comma_file = dir.join("t,1.json");
         fs::write(&comma_file, b"{}").unwrap();
         let comma_file_s = comma_file.to_string_lossy().into_owned();
-        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_file_s, false).is_err());
+        let err = reject_ambiguous_comma_list_path("--files-sha", &comma_file_s, false).unwrap_err();
+        assert!(err.contains("--files-sha") && err.contains("쉼표"), "{err}");
+        // 양성 대조(종류 불일치): 디렉터리 인자에 파일 전체 경로는 모호하지 않다(조각 해석만 남음).
+        assert!(reject_ambiguous_comma_list_path("--raw", &comma_file_s, true).is_ok());
+        // 양성 대조(종류 불일치): 파일 인자에 디렉터리 전체 경로도 모호하지 않다.
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_dir_s, false).is_ok());
         let f1 = dir.join("t1.json");
         let f2 = dir.join("t2.json");
         fs::write(&f1, b"{}").unwrap();
@@ -18327,20 +18357,22 @@ mod tests {
         let file_list = format!("{},{}", f1.display(), f2.display());
         assert!(reject_ambiguous_comma_list_path("--files-sha", &file_list, false).is_ok());
 
-        // validate_comma_list_paths 가 목록 인자 전부를 검사한다.
-        for i in 0..8 {
-            let mut a = Args::default();
-            match i {
-                0 => a.raw = comma_dir_s.clone(),
-                1 => a.context = comma_dir_s.clone(),
-                2 => a.detc = comma_dir_s.clone(),
-                3 => a.prec = comma_dir_s.clone(),
-                4 => a.trty = comma_dir_s.clone(),
-                5 => a.ordinance_delegations = comma_file_s.clone(),
-                6 => a.files_sha = Some(comma_file_s.clone()),
-                _ => a.parse_cache = Some(comma_file_s.clone()),
-            }
-            assert!(validate_comma_list_paths(&a).is_err(), "목록 인자 {i} 가 검사를 통과했다");
+        // validate_comma_list_paths 가 목록 인자 8개 전부를 검사하고, 오류 메시지에 해당 flag 이름을 담는다.
+        for (i, flag) in COMMA_LIST_FLAGS.iter().enumerate() {
+            // 음성: 종류가 맞는 쉼표 든 단일 경로(디렉터리 인자는 디렉터리, 파일 인자는 파일)는 거절한다.
+            let matching_kind = if i < 5 { &comma_dir_s } else { &comma_file_s };
+            let err = validate_comma_list_paths(&args_with_list_value(i, matching_kind))
+                .expect_err("목록 인자 검사를 통과했다");
+            assert!(
+                err.contains(flag),
+                "목록 인자 {i} 오류 메시지에 flag 이름 {flag} 가 없다: {err}"
+            );
+            // 양성 대조(종류 불일치): 디렉터리 인자에 쉼표 든 파일 경로, 파일 인자에 쉼표 든 디렉터리 경로는 통과한다.
+            let other_kind = if i < 5 { &comma_file_s } else { &comma_dir_s };
+            assert!(
+                validate_comma_list_paths(&args_with_list_value(i, other_kind)).is_ok(),
+                "목록 인자 {i}({flag}) 가 종류 불일치 경로를 거절했다"
+            );
         }
         // 양성: 정상 목록 조합은 통과한다.
         let mut ok = Args::default();
@@ -18350,6 +18382,46 @@ mod tests {
         ok.parse_cache = Some(file_list);
         assert!(validate_comma_list_paths(&ok).is_ok());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_865_build_new_rejects_ambiguous_comma_list_paths() {
+        // NB-1: parse_args 호출부는 자식 프로세스 통합 시험(tests/issue865_comma_list_followup.rs)이,
+        // Build::new 호출부는 이 시험이 고정한다 — 호출을 지우면 뮤테이션 M13 이 KILLED 된다.
+        let _env_guard = ENV_CACHE_DIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = mk_temp_dir("865_build_new_comma");
+        let comma_dir = dir.join("a,b");
+        fs::create_dir_all(&comma_dir).unwrap();
+        let comma_dir_s = comma_dir.to_string_lossy().into_owned();
+        let comma_file = dir.join("t,1.json");
+        fs::write(&comma_file, b"{}").unwrap();
+        let comma_file_s = comma_file.to_string_lossy().into_owned();
+        let mk_env = || Env { rust_root: dir.join("root"), bins: HashMap::new(), probe: Value::Null };
+        for (i, flag) in COMMA_LIST_FLAGS.iter().enumerate() {
+            let value = if i < 5 { &comma_dir_s } else { &comma_file_s };
+            let mut a = Args {
+                out: dir.join(format!("out_{i}")).to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            match i {
+                0 => a.raw = value.clone(),
+                1 => a.context = value.clone(),
+                2 => a.detc = value.clone(),
+                3 => a.prec = value.clone(),
+                4 => a.trty = value.clone(),
+                5 => a.ordinance_delegations = value.clone(),
+                6 => a.files_sha = Some(value.clone()),
+                _ => a.parse_cache = Some(value.clone()),
+            }
+            let err = Build::new(a, mk_env())
+                .err()
+                .unwrap_or_else(|| panic!("목록 인자 {i}({flag}) 가 Build::new 를 통과했다"));
+            assert!(
+                err.contains(flag) && err.contains("쉼표"),
+                "목록 인자 {i}({flag}) 가 Build::new 에서 모호성 오류가 아닌 다른 오류로 실패했다: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
