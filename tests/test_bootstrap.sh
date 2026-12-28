@@ -182,10 +182,10 @@ grep -qx "bash tests/test_bootstrap.sh" "$REAL_ROOT/scripts/check.sh" && check "
 
 # README Docker 절은 이미지에서 scripts/check.sh 를 돌리고, check.sh 9단계의
 # tests/test_pr_governance_workflow.sh 는 python3 를 요구한다. apt 목록에서
-# python3 가 빠지면 Docker 빠른 시작이 실패한다.
+# python3 가 빠지면 Docker 빠른 시작이 실패한다. 버전 고정 형태(python3=버전, #921)도 설치로 인정한다.
 docker_apt=$(awk '/^RUN apt-get update/{f=1} f{gsub(/\\$/, " "); printf "%s ", $0} f && /rm -rf \/var\/lib\/apt\/lists/{exit}' "$REAL_ROOT/Dockerfile")
 case " $docker_apt " in
-  *" python3 "*) check "Dockerfile python3 설치" 0 0 ;;
+  *" python3 "*|*" python3="*) check "Dockerfile python3 설치" 0 0 ;;
   *) check "Dockerfile python3 설치" 0 1 ;;
 esac
 
