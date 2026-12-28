@@ -2,14 +2,14 @@
 //!
 //! `THIRD_PARTY_NOTICES.md` 정책은 바이너리·이미지 배포 시 링크한 크레이트의
 //! 라이선스 고지를 배포물에 포함하라고 정하지만, 생성 단계가 없었다.
-//! 이 명령은 추적 중인 `Cargo.lock` 과 같은 그래프를 `cargo metadata
-//! --locked --offline` 으로 읽어, 워크스페이스 멤버에서 dev 의존성을 제외한
+//! 이 명령은 추적 중인 `Cargo.lock` 과 같은 그래프를 `cargo metadata --locked` 으로 읽어, 워크스페이스 멤버에서 dev 의존성을 제외한
 //! 도달 가능 패키지 전부의 이름·버전·라이선스·출처를 결정론적 표로 낸다.
 //! 라이선스가 비어 있거나 그래프가 비면 침묵 통과하지 않고 실패한다(INV-03).
 //!
 //! 사용: `klaw-tools license-notices [--root DIR] [--out FILE]`
-//! `--out` 이 없으면 표준 출력으로 낸다. 오프라인 메타데이터를 쓰므로
-//! 먼저 한 번 빌드해 의존성 캐시를 채운 뒤 실행한다(배포 이미지 빌드가 그렇다).
+//! `--out` 이 없으면 표준 출력으로 낸다. `--locked` 라 잠금 그래프는
+//! 바뀌지 않지만, 플랫폼 전용 패키지 메타데이터는 캐시에 없을 수 있어
+//! 오프라인으로 강제하지 않는다(CI 실측: getrandom 메타데이터 부재로 실패).
 
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -192,7 +192,6 @@ pub fn run(args: &[String]) -> i32 {
         .args([
             "metadata",
             "--locked",
-            "--offline",
             "--format-version",
             "1",
             "--manifest-path",
@@ -208,7 +207,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     if !output.status.success() {
         eprintln!(
-            "license-notices: cargo metadata 실패 (먼저 빌드해 의존성 캐시를 채웠는지 확인): {}",
+            "license-notices: cargo metadata 실패: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
         return 1;
