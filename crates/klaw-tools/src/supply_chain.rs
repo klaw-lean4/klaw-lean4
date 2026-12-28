@@ -3485,7 +3485,31 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                 let Some(run) = code.trim().strip_prefix("RUN ") else {
                     return false;
                 };
-                run.split("&&").map(str::trim).any(|seg| {
+                // 따옴표 밖 `||`/`;` 는 실패 은폐로 보고 배선으로 세지 않고,
+                // `&&` 분할도 따옴표 밖에서만 한다 (echo "x && ..." 위장 차단).
+                let mut segments: Vec<&str> = Vec::new();
+                let (mut in_s, mut in_d, mut start) = (false, false, 0usize);
+                let bytes = run.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\'' if !in_d => in_s = !in_s,
+                        b'"' if !in_s => in_d = !in_d,
+                        b';' if !in_s && !in_d => return false,
+                        b'|' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'|') => {
+                            return false;
+                        }
+                        b'&' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'&') => {
+                            segments.push(&run[start..i]);
+                            i += 1;
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                segments.push(&run[start..]);
+                segments.into_iter().map(str::trim).any(|seg| {
                     let mut toks = seg.split_whitespace();
                     let cmd = toks.next().unwrap_or("");
                     (cmd == "klaw-tools" || cmd.ends_with("/klaw-tools"))
@@ -6077,6 +6101,9 @@ mod tests {
         for fake in [
             "RUN echo klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
             "RUN true # klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
+            "RUN echo \"x && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md; true",
         ] {
             write(
                 &tree.root,
