@@ -3501,7 +3501,7 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
             }
         }
         Err(_) => errs.push(
-            "THIRD_PARTY_NOTICES.md 가 있는데 루트 Dockerfile 이 없어 배포물 고지 생성을 확정할 수 없음 (#921)"
+            "루트 Dockerfile 이 없어 THIRD_PARTY_RUST_LICENSES.md 배포물 고지 생성을 확정할 수 없음 (#921)"
                 .to_string(),
         ),
     }
