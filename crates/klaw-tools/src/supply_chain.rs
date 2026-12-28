@@ -3502,7 +3502,14 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                         // 단일 |/& 도 ||/; 와 같은 실패 은폐라 거부한다
                         // (&& 분할은 아래에서 따로 처리).
                         b'|' if !in_s && !in_d => return false,
-                        b'&' if !in_s && !in_d && bytes.get(i + 1) != Some(&b'&') => {
+                        // 리다이렉션(2>&1, &>)의 & 는 종료 코드를 전파하므로
+                        // 제어 연산자일 때만 거부한다.
+                        b'&' if !in_s
+                            && !in_d
+                            && bytes.get(i + 1) != Some(&b'&')
+                            && bytes.get(i + 1) != Some(&b'>')
+                            && !matches!(i.checked_sub(1).map(|p| bytes[p]), Some(b'>' | b'<')) =>
+                        {
                             return false;
                         }
                         b'&' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'&') => {
@@ -6131,6 +6138,16 @@ mod tests {
             &format!(
                 "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
                  RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Positive: 리다이렉션(2>&1)은 실패 은폐가 아니라 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md 2>&1\n"
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
