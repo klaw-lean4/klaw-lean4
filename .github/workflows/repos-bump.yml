@@ -13,34 +13,12 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: develop
       - name: Check latest tags for pinned repos
         id: check
-        run: |
-          python3 - << "PY"
-          import json, subprocess
-          lock = json.load(open("repos.lock.json", encoding="utf-8"))
-          changed = False
-          for name, info in lock.get("repos", {}).items():
-              out = subprocess.check_output(
-                  ["git", "ls-remote", "--tags", "--refs", info["url"]],
-                  text=True,
-              ).strip().splitlines()
-              if not out:
-                  continue
-              rev, ref = out[-1].split("\t")
-              tag = ref.rsplit("/", 1)[-1]
-              if info.get("tag") != tag or info.get("rev") != rev:
-                  info["tag"] = tag
-                  info["rev"] = rev
-                  changed = True
-          if changed:
-              json.dump(lock, open("repos.lock.json", "w", encoding="utf-8"), indent=2)
-              open("repos.lock.json", "a", encoding="utf-8").write("\n")
-          print(f"changed={str(changed).lower()}")
-          PY
+        run: python3 scripts/repos_bump.py
       - name: Open PR if repos.lock.json changed
         if: ${{ !cancelled() }}
         env:
@@ -57,6 +35,40 @@ jobs:
           git add repos.lock.json
           git commit -m "chore(deps): bump repos.lock.json"
           git push origin "$BRANCH"
+          BODY_FILE="$(mktemp)"
+          cat > "$BODY_FILE" <<'EOF'
+          ## 1. Issue & Mission
+
+          Refs #1192. Mission Track: M0 (supply-chain pin integrity, INV-08).
+
+          Automated weekly check of pinned feature repository tags. `scripts/repos_bump.py` records the peeled commit SHA of the latest formal release tag (`vX.Y.Z`) per pinned repo in `repos.lock.json`.
+
+          ## 2. 30s Human Review Brief
+
+          Focus: `repos.lock.json` tag/rev diff. Risk: a pin moving to an unintended release, or a `rev` that is not the tagged commit SHA, which would break the `scripts/install-deps.sh` rev comparison. Rollback: close this PR, or revert its commit after merge.
+
+          ## 3. Spec Impact
+
+          None. No schema, IR, or contract change. Supply-chain pin update only (INV-08).
+
+          ## 4. Silent-Bug Checklist
+
+          - Only formal release tags (`vX.Y.Z`) are candidates; prerelease, date, leading-zero, uppercase, and hierarchical tags are excluded.
+          - Latest tag is picked by version tuple comparison, not lexicographic order.
+          - Annotated tags record the peeled `^{}` commit SHA; lightweight tags record the tag commit SHA.
+          - A repo with no release-tag candidates keeps its existing pin.
+          - A recorded `rev` that is not a 40-char hex commit SHA fails the bump without changing the lock.
+
+          ## 5. Verification Evidence
+
+          - `python3 tests/test_repos_bump.py` covers peeled/lightweight selection, version ordering, zero-candidate pin retention, and rev validation (run by `scripts/check.sh`).
+          - Review the `repos.lock.json` diff in this PR against each repo's release tags before merging.
+
+          ## 6. Security / Mention Clean
+
+          No secrets, private paths, or internal addresses in this PR. No mentions.
+          EOF
           gh pr create --base develop --head "$BRANCH" \
             --title "chore(deps): bump repos.lock.json" \
-            --body "Automated weekly check of pinned feature repository tags. Review and merge manually."
+            --body-file "$BODY_FILE" \
+            --label mission:M0-spec

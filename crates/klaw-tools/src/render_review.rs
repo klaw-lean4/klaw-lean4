@@ -298,7 +298,7 @@ fn fingerprint(
         h.update((p.len() as u64).to_le_bytes());
         h.update(p.as_bytes());
     }
-    let digest: String = format!("{:x}", h.finalize()).chars().take(12).collect();
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>().chars().take(12).collect();
     let q60: String = parts
         .first()
         .map(|s| s.chars().take(60).collect())

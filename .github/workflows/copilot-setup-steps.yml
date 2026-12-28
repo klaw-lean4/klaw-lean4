@@ -1,6 +1,8 @@
 # Copilot cloud agent 가 작업 전에 돌리는 준비 단계 (#292).
 # 팀 서버의 Copilot 전용 러너(작업마다 새 컨테이너, 메모리·CPU 상한)에서 돈다. 이미지에 Lean 툴체인이 들어 있다.
 name: "Copilot Setup Steps"
+permissions:
+  contents: read
 on:
   workflow_dispatch:
   push:
@@ -16,7 +18,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: python deps (형태소 분석기, 버전 고정)
         run: python3 -m pip install --user --break-system-packages -r requirements.txt
       - name: Lean 툴체인 확인

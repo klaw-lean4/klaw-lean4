@@ -2,7 +2,7 @@
 //! (`.lake/klaw_replay_cache.json`) 및 릴리스 게이트용 `KLAW_STRICT_FRESH_REPLAY=1`
 //! 전체 `--fresh` 커널 리플레이 모드.
 
-use crate::pyjson::indent1;
+use klaw_pack::pyjson::indent1;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

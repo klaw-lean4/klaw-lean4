@@ -1,0 +1,18 @@
+[package]
+name = "klaw-pack"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+autobins = false
+description = "klaw-build·klaw-tools 공통: 256-버킷 AST Pack(parse_pack), 레거시 .pkl 문맥 캐시(pickle), JSON 변환(conv·pyjson)"
+license = "Apache-2.0"
+
+[dependencies]
+klaw-xml.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zstd.workspace = true

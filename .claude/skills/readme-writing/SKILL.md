@@ -47,5 +47,5 @@ README는 저장소를 처음 연 사람이 30초 안에 "무엇을, 얼마나, 
 - [ ] 자동 동기화가 덮어쓰거나 검사하는 표지·절을 손으로 고치거나 지우지 않았다: `AUTO_KPI_START`/`AUTO_KPI_END`(핵심 검증 결과 표, 한국어판·영어판), `AUTO_CORPUS_REPORT_START`/`AUTO_CORPUS_REPORT_END`(코퍼스 보고, 한국어판은 바로 뒤 `> [!WARNING]` 상자 유지), `AUTO_BUILD_DATE`/`/AUTO_BUILD_DATE`(전체 검증 실행일, 닫는 표지가 `/AUTO_BUILD_DATE`), 영어판 `AUTO_BUILD_REPORT_START`/`AUTO_BUILD_REPORT_END` 및 이에 대응하는 한국어판 `### 최근 전체 빌드 결과`~`---` 절, 그리고 코퍼스 동기화가 함께 갱신하는 `Axioms_Audited` 배지 수치·요약 표의 통합/자치법규 행·해소 세부 내역 `<details>` 블록·도입부 교차 언어 요약 수치(한국어판 `### 한계` 절 포함).
 - [ ] 한국어판과 영어판의 절과 숫자가 같다.
 - [ ] 로컬 경로, 서버 주소, 사용자 이름이 없다.
-- [ ] `rust/target/release/klaw-tools guide-check --affected`로 해설서 영향 여부를 확인했다.
+- [ ] 해설서 정본은 klaw-web `docs/guide`이며, 해설서 영향 여부는 klaw-web에서 `python3 scripts/check_guide.py`로 확인했다.
 - [ ] 바뀐 링크가 모두 열린다.

@@ -11,4 +11,3 @@ target
 .env
 .env.*
 !.env.example
-docs/guide/pdf

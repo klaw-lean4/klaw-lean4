@@ -1,0 +1,63 @@
+# 공급망 고정·의존성 감사 (#921, #1100, #1108). CI 잡은 workflow scope 부여 후 별도 PR로 추가한다.
+# advisories ignore의 expiry·allow 필드는 cargo-deny 0.21.0 이상에서 지원한다. CI 배선 시 그 이상으로 고정할 것.
+# 워크플로 잡 배선 전에도 scripts/check.sh 의 `klaw-tools supply-chain-check` 가 이 파일의 거부 수준·만료일·출처 정합을 강제한다.
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db.git"]
+version = 2
+# version = 2 에서도 yanked 생략 시 기본값이 "warn" 이라 철회(yanked) 크레이트가 침묵 통과하므로 deny 로 강제한다 (#1108).
+yanked = "deny"
+# version = 2 에서도 unmaintained·unsound 생략 시 기본값이 "workspace" 라 전이(비-워크스페이스) 의존성의
+# 유지보수 중단·건전성 결함 자문이 침묵 통과하므로 둘 다 "all" 로 강제한다 (#1108).
+unmaintained = "all"
+unsound = "all"
+
+# quick-xml 0.37.5는 klaw-ingest 태그 v0.1.1의 klaw-xml이 고정. 0.41.0 이상으로 올리려면 klaw-ingest 갱신 필요.
+# 만료 2027-03-21(2026-12-21 기준 3개월): klaw-ingest 갱신으로 해소하는 것이 조건이며, 기한이 지나면 ignore가 풀려 다시 실패로 드러난다.
+# 노출 범위: 파싱 입력은 수집 파이프라인이 가져온 법령 XML 스냅샷이다.
+# allow는 직접 의존 허용 목록이다: quick-xml 0.37.5를 직접 끌어오는 klaw-xml 1곳만 연다(2026-12-21 실측). 다른 크레이트가 같은 취약 버전에 의존하면 실패한다.
+# chrono는 2026-05 이후 유지보수 중단 공지. 대체(time) 전환은 별도 슬라이스.
+# 만료 2027-06-21(2026-12-21 기준 6개월): 취약점이 아닌 유지보수 중단 공지라 quick-xml보다 길게 잡되, time 전환 완료가 해소 조건이다.
+# allow는 chrono 0.4.46을 직접 끌어오는 klaw-tools 1곳만 연다(2026-12-21 실측).
+# ignore 항목이 실측 그래프에서 더 이상 쓰이지 않으면 실패하도록 deny로 강제한다.
+unused-ignored-advisory = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0194", expiry = "2027-03-21", allow = ["klaw-xml"], reason = "quick-xml 0.37.5 via klaw-xml (klaw-ingest v0.1.1); bump in klaw-ingest; parses pipeline-fetched statute XML snapshots" },
+  { id = "RUSTSEC-2026-0195", expiry = "2027-03-21", allow = ["klaw-xml"], reason = "quick-xml 0.37.5 via klaw-xml (klaw-ingest v0.1.1); bump in klaw-ingest; parses pipeline-fetched statute XML snapshots" },
+  { id = "RUSTSEC-2026-0543", expiry = "2027-06-21", allow = ["klaw-tools"], reason = "chrono unmaintained; migration to time crate is a separate slice" },
+]
+
+[licenses]
+# allow는 Cargo.lock 실측 라이선스만 열거한다. 미사용 라이선스를 미리 허용하지 않는다.
+# 미사용 allow가 다시 생기면 실패하도록 deny로 강제한다.
+unused-allowed-license = "deny"
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "BSD-2-Clause", "Zlib"]
+confidence-threshold = 0.8
+
+[bans]
+# 중복 버전 크레이트 9종(block-buffer, cpufeatures, crypto-common, digest, foldhash, hashbrown, md-5, sha2, syn)이
+# Cargo.lock에 실재(2026-12-21 실측)해 지금 deny로 올리면 검사가 깨지므로 warn을 유지한다.
+# 승격 조건: 중복이 전부 해소돼 bans 검사가 경고 없이 통과하면 deny로 올린다. 그 전까지 새 중복은 경고로 드러난다.
+multiple-versions = "warn"
+# wildcards 기본값은 "allow" 라 "*" 버전 요구가 침묵 통과하므로 deny 로 강제하되,
+# 비게시 워크스페이스 경로·태그 고정 git 의존성의 버전 문자열 생략은 allow-wildcard-paths 로 허용한다 (#1108).
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# 허용 출처를 Cargo.lock 실측으로 열거하고 그 밖의 출처는 거부한다.
+# allow-git은 저장소 URL의 host+path 정확 일치로 매칭되며, ?tag= 같은 spec과 .git 접미사는 정규화 과정에서 제외된다.
+# required-git-spec = "tag"는 tag와 그보다 구체적인 rev만 허용해 브랜치 추적·spec 없는 git 의존성을 차단한다(현재 git 5패키지 전부 ?tag= 고정, 2026-12-21 실측).
+# 미사용 allow가 다시 생기면 실패하도록 deny로 강제한다.
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "tag"
+unused-allowed-source = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+  "https://github.com/klaw-lean4/klaw-ingest",
+  "https://github.com/klaw-lean4/klaw-parser",
+  "https://github.com/klaw-lean4/klaw-spec",
+  "https://github.com/klaw-lean4/klaw-verify",
+]

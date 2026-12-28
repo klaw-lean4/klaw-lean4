@@ -13,14 +13,15 @@ name = "klaw-build"
 path = "src/main.rs"
 
 [dependencies]
+klaw-pack.workspace = true
 klaw-xml.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
 sha2.workspace = true
-md-5.workspace = true
 rayon.workspace = true
+zstd.workspace = true
 
 [build-dependencies]
 sha2.workspace = true

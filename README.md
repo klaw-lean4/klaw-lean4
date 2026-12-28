@@ -12,9 +12,9 @@
 [![Axioms Audited (law+admrul)](https://img.shields.io/badge/Axioms_Audited_law%2Badmrul-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
-**한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](docs/guide/README.md) · [개발자 가이드](docs/DEVELOPER.md)
+**한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [개발자 가이드](docs/DEVELOPER.md)
 
-[핵심 검증 결과](#핵심-검증-결과) · [네 가지 검증 영역](#네-가지-검증-영역) · [실제 확인 사례](#원문-대조로-확인한-실제-사례) · [검증 원리](#검증-원리와-등급-체계) · [코퍼스 통계](#전체-코퍼스-상세-통계) · [모듈형 생태계](#모듈형-생태계와-안내)
+[핵심 검증 결과](#핵심-검증-결과) · [네 가지 검증 영역](#네-가지-검증-영역) · [실제 확인 사례](#원문-대조로-확인한-실제-사례) · [검증 원리](#검증-원리와-등급-체계) · [코퍼스 통계](#전체-코퍼스-상세-통계) · [빠른 시작](#빠른-시작) · [모듈형 생태계](#모듈형-생태계와-안내)
 
 </div>
 
@@ -65,6 +65,36 @@
 > 입력 스냅샷 기준일: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**  
 > 전체 원문 9개 유형 **494,915건**, 총 **2,837,325,029자(약 28.37억 자)** XML 구조·본문 점검 완료.
 <!-- AUTO_KPI_END -->
+
+<!-- klaw-results:start -->
+## 빌드·분석 결과 (자동 갱신)
+
+입력 스냅샷 기준일: **2026-12-18** · 상태: **코퍼스 빌드 진행 중** · 지표 갱신: 2026-12-25
+
+> 빌드 진행 중이므로 아래 수치는 1차 확정치 기준이며, 빌드 완료 후 최종 수치로 갱신됩니다.
+
+### 문서 종류별 건수
+
+| 종류 | 건수 | coverage | 비고 |
+|---|---:|---:|---|
+| 법령·행정규칙 (law) | 29,546 | 0.9981 | 1차 확정치 |
+| 자치법규 (ordin) | 168,111 | 0.9996 | 1차 확정치 |
+| 판례 메타데이터 | 138,896 | — | 포털 배포 세대 기준 |
+
+### 탐지된 문제 통계
+
+현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.
+
+### 원문 대조로 확인된 대표 사례
+
+| 대상 법령 | 조문 | 확인된 사실 |
+|---|---|---|
+| 주류제조관리사에 관한 규칙 | `제5조` | 「주세법」 제19조 제6항 단서를 인용하지만 제19조는 제5항까지만 존재 |
+| 국제상표등록출원 심사사무취급규정 | `제20조의4 제1항` | 「상표법 시행규칙」 제34조 제3항을 인용하지만 제34조는 제2항까지만 존재 |
+| 과학기술기본법 시행규칙 | `제9조 제1항` | 시행령 제49조 제3호 라목을 인용하지만 제49조 제3호에는 목이 없음 |
+
+> 출처: 법제처 공식 원문 스냅샷(2026-12-18) 집계, 2026-12-25 확인 수치. 코퍼스 빌드 진행 중이라 유형별 문제 통계는 분석 완료 후 자동 반영됩니다.
+<!-- klaw-results:end -->
 
 > **최신 분산 검증 하이라이트 (2026-12-14 스냅샷)**: 현행 법령 `5,643`건과 헌재결정례 `38,760`건 대상 문장층 IR 변환율 **`99.96%`** (`1,141,779 / 1,142,216`, 오류 `0`건), **CPU · NVIDIA CUDA · AMD ROCm 3-Way 바이트 0-Diff 결정성** 확인. 시점별 법령 저장소(`DB-V2`)에 총 **`203,375`개 법령 · `3,263,132`개 조문 · `3,151`개 다중 판본** 적재 완료.
 
@@ -207,6 +237,12 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 > [!NOTE]
 > 아래 수치는 2026-12-12 코퍼스 재분석 기준입니다. 상단 배지의 `350,952`는 법령·행정규칙 몫이고, `1,697,751`은 자치법규 분할 실행 감사분 `1,346,799`를 더한 실행 합계입니다. 법령·행정규칙 분석 완료 수(`29,512`)와 카탈로그 합계(`30,007` = `5,640` + `24,367`)의 495건 차이는 `kind:id` 분리(`#410`) 이전 중복 ID 건너뜀(`duplicate_skipped`) 때문이며, 자치법규는 카탈로그 `162,349`건 중 API에서 본문 XML을 확보한 `162,348`건을 모두 규범 분석했습니다(`--context`로 읽은 상위 법령 `5,640`건은 이중 계수하지 않음).
 
+<details>
+<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2,071건)</b></summary>
+
+다음 코퍼스 재분석 시 `klaw-tools readme-sync corpus` 가 세부 내역으로 채웁니다.
+</details>
+
 </details>
 
 <details>
@@ -220,6 +256,67 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 - Lean 4 `KLawC` 커널 및 `pilot/` 시범판 빌드·공리 감사·`leanchecker --fresh` 통과
 
 </details>
+
+---
+
+## 빠른 시작
+
+처음 온 사람도 클론 후 한 번의 명령으로 코드 빌드와 테스트를 성공시킬 수 있습니다.
+
+> [!IMPORTANT]
+> 코퍼스(법령 원본·스냅샷·빌드 산출물)는 비공개이며 공개 빌드 범위 밖입니다.
+> 이 저장소만으로 동작하는 범위는 코드 빌드, 단위 테스트, 골든 케이스 검증입니다.
+> 위 통계는 집계 결과만 공개한 것입니다.
+
+### 전제 조건
+
+- Git, gcc, jq, curl, Python 3
+- Rust: `rust-toolchain.toml`에 고정된 채널 (rustup이 있으면 자동 설치)
+- Lean 4: 전체 검증(`--full`)을 돌릴 때만 필요 (`lean/lean-toolchain` 고정판, elan 사용)
+
+Linux에서는 `bash scripts/install.sh`가 고정판 해시를 검증한 뒤 Rust·Lean 툴체인을 자동 설치합니다.
+macOS는 Homebrew와 Xcode Command Line Tools로 전제 조건을 갖추세요.
+Windows는 WSL2(Ubuntu) 안에서 실행하세요. 네이티브 Windows 셸은 지원하지 않습니다.
+
+### 빌드와 테스트
+
+```bash
+git clone https://github.com/klaw-lean4/klaw-lean4.git
+cd klaw-lean4
+bash scripts/bootstrap.sh
+```
+
+전제 조건 검사, Rust 워크스페이스 빌드(`cargo build --locked --workspace`),
+빠른 테스트(`cargo test --locked --workspace`)까지 한 번에 실행합니다.
+부족한 도구가 있으면 설치 안내와 함께 멈춥니다.
+
+선택 단계:
+
+```bash
+bash scripts/bootstrap.sh --full   # Lean 커널 빌드 + scripts/check.sh 전체 게이트
+bash scripts/bootstrap.sh --deps   # repos.lock.json 고정 바이너리를 .klaw-bin/bin에 설치
+bash scripts/bootstrap.sh --check-only  # 전제 조건만 검사
+```
+
+모드 플래그(`--full`/`--deps`/`--check-only`)는 하나만 지정할 수 있습니다.
+둘 이상 함께 주면 조용히 덮어쓰지 않고 종료 코드 2로 거부합니다.
+
+Docker가 있으면 툴체인 설치 없이도 됩니다.
+
+```bash
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4 bash scripts/check.sh
+```
+
+### 흔한 실패와 해결
+
+- **`cargo`가 없음**: https://rustup.rs 에서 rustup을 설치한 뒤 다시 실행하세요. Linux에서는 `bash scripts/install.sh`가 대신 설치합니다.
+- **rustc 판이 다름**: `rust-toolchain.toml` 채널과 일치해야 합니다. rustup이 있으면 bootstrap이 자동 설치하고, 없으면 안내대로 설치하세요.
+- **`lake`가 없음 (`--full`)**: elan을 설치하세요. 빠른 시작 기본 모드는 Lean 없이 동작합니다.
+- **Windows에서 셸 스크립트 오류**: WSL2(Ubuntu) 안에서 클론부터 다시 하세요. 줄바꿈이 CRLF로 바뀐 클론은 `git config core.autocrlf false` 후 다시 클론하세요.
+- **메모리 부족으로 빌드 중단**: `CARGO_BUILD_JOBS=2 bash scripts/bootstrap.sh`처럼 병렬도를 낮추세요.
+
+자세한 개발 안내는 [개발자 가이드](docs/DEVELOPER.md)와 [기여 안내](CONTRIBUTING.md)를 보세요.
 
 ---
 
@@ -243,7 +340,7 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 
 ### 문서 안내와 참여
 
-- **비전공자·법률 독자**: [비전공자 해설서](docs/guide/README.md) · [원문 대조 검토 절차](docs/REVIEW.md) · [엄밀성과 신뢰 경계](docs/RIGOR.md)
+- **비전공자·법률 독자**: [비전공자 해설서](https://github.com/klaw-lean4/klaw-web/blob/develop/docs/guide/README.md) · [원문 대조 검토 절차](docs/REVIEW.md) · [엄밀성과 신뢰 경계](docs/RIGOR.md)
 - **개발자·기여자**: [개발자 및 로컬 재현 가이드](docs/DEVELOPER.md) · [기여 안내](CONTRIBUTING.md) · [에이전트 거버넌스](AGENTS.md) · [보안 정책](SECURITY.md)
 
 ### 라이선스

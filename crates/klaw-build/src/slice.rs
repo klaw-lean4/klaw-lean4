@@ -1,8 +1,8 @@
 //! `#388` Part 4 (`klaw-build slice` — `ksem/kbuild.py` `upward_slice` 포팅) 및
 //! 6절 계약 1 (`--store <DIR>` opt-in `laws_manifest.jsonl` 결정적 출력).
 
-use crate::pickle::{self, PV};
-use crate::pyjson::indent1;
+use klaw_pack::pickle::{self, PV};
+use klaw_pack::pyjson::indent1;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -471,10 +471,10 @@ type BaseLoaded = (
     Vec<(String, String)>,
     BTreeMap<String, SliceLawMeta>,
     BTreeSet<String>,
-    (String, String),
+    (String, String, String),
 );
 
-fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
+fn load_one_base(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
     let sp = base.join("state.json");
     if !sp.is_file() {
         return Err(format!(
@@ -549,7 +549,7 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
     if pc.is_file() {
         let pc_s = pc.to_string_lossy().into_owned();
         if let Ok(refs) = pickle::scan(&pc_s) {
-            let _ = pickle::stream_entries(&pc_s, &refs, &|v| v == parse_ver, &mut |k, v| {
+            let _ = pickle::stream_entries(&pc_s, &refs, &|v| v == ctx_ver, &mut |k, v| {
                 if let (PV::Str(sha), PV::Tuple(t)) = (&k, &v) {
                     if t.len() == 3 {
                         let name = match &t[1] {
@@ -616,22 +616,34 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
         );
     }
 
-    let base_args = (sig_str(4), sig_str(6));
+    // 고정 위치 슬롯(0..=9: pipeline_ver, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer)을
+    // 건너뛰어 raw/context/detc 인자가 `prec:` 로 시작할 때의 접두 도메인 충돌을 차단한다 (#1181).
+    let base_prec = st
+        .args_sig
+        .iter()
+        .skip(10)
+        .find_map(|v| v.as_str()?.strip_prefix("prec:"))
+        .unwrap_or("")
+        .to_string();
+    let base_args = (sig_str(4), sig_str(6), base_prec);
     Ok((st.edges, meta, own, base_args))
 }
 
-pub fn load_bases(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
+/// `ctx_ver` 는 `_parse_cache.pkl` 헤더 검증용 문맥 버전이다 (#1053).
+/// `.pkl` 은 문맥 골격 전용이라 raw 버전이 아닌 `parse_ctx_ver` 로 검증하고,
+/// 불일치하면 캐시를 버리고 XML 메타를 다시 파싱한다(fail-closed).
+pub fn load_bases(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
     let mut edges_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut meta: BTreeMap<String, SliceLawMeta> = BTreeMap::new();
     let mut own: BTreeSet<String> = BTreeSet::new();
-    let mut base_args: Option<(String, String)> = None;
+    let mut base_args: Option<(String, String, String)> = None;
 
     for b in shard_bases(base)? {
-        let (e, m, o, g) = load_one_base(&b, parse_ver, jobs)?;
+        let (e, m, o, g) = load_one_base(&b, ctx_ver, jobs)?;
         if let Some(prev) = &base_args {
             if prev != &g {
                 return Err(format!(
-                    "{} 의 기준일·헌재결정례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요",
+                    "{} 의 기준일·헌재결정례·대법원판례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요",
                     b.display()
                 ));
             }
@@ -664,6 +676,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
     let mut store_dir: Option<String> = None;
     let mut gpu_mode = match crate::GpuMode::from_env() {
         Ok(m) => m,
+        Err(msg) => {
+            eprintln!("klaw-build slice: {msg}");
+            return 2;
+        }
+    };
+    let mut gpu_remote_url = match crate::gpu_remote_url_from_env() {
+        Ok(u) => u,
         Err(msg) => {
             eprintln!("klaw-build slice: {msg}");
             return 2;
@@ -713,6 +732,24 @@ pub fn run_slice(argv: &[String]) -> i32 {
                 };
                 gpu_mode = m;
             }
+            "--gpu-remote-url" => {
+                i += 1;
+                let Some(v) = argv.get(i) else {
+                    eprintln!("klaw-build slice: --gpu-remote-url 인자가 필요합니다 (http://<host>[:port])");
+                    return 2;
+                };
+                match crate::parse_gpu_remote_url(v) {
+                    Ok(Some(u)) => gpu_remote_url = Some(u),
+                    Ok(None) => {
+                        eprintln!("klaw-build slice: --gpu-remote-url 빈 값은 허용되지 않습니다");
+                        return 2;
+                    }
+                    Err(msg) => {
+                        eprintln!("klaw-build slice: {msg}");
+                        return 2;
+                    }
+                }
+            }
             "--down" => down = true,
             "--dry-run" => dry_run = true,
             "--lake" => lake = true,
@@ -750,6 +787,10 @@ pub fn run_slice(argv: &[String]) -> i32 {
         );
         return 2;
     };
+    if let Err(msg) = crate::validate_gpu_config(gpu_mode, gpu_remote_url.as_deref()) {
+        eprintln!("klaw-build slice: {msg}");
+        return 2;
+    }
     if !dry_run && out.is_none() {
         eprintln!("klaw-build slice: --dry-run 이 아니면 --out <DIR> 이 필요합니다");
         return 2;
@@ -757,8 +798,8 @@ pub fn run_slice(argv: &[String]) -> i32 {
 
     let jobs_eff = crate::effective_total_jobs(jobs_n).max(1) as usize;
     let base_p = Path::new(&base_s);
-    let (edges, meta, own, (base_date, base_detc)) =
-        match load_bases(base_p, crate::PARSE_CACHE_VER_BASE, jobs_eff) {
+    let (edges, meta, own, (base_date, base_detc, base_prec)) =
+        match load_bases(base_p, crate::PARSE_CTX_VER_BASE, jobs_eff) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("klaw-build slice: {e}");
@@ -889,13 +930,21 @@ pub fn run_slice(argv: &[String]) -> i32 {
     if !base_detc.is_empty() {
         args.extend(["--detc".into(), base_detc.clone()]);
     }
+    if !base_prec.is_empty() {
+        args.extend(["--prec".into(), base_prec.clone()]);
+    }
     if let Some(cd) = &cache_dir {
         args.extend(["--cache-dir".into(), cd.clone()]);
     }
     if let Some(sd) = &store_dir {
         args.extend(["--store".into(), sd.clone()]);
     }
+    let eff_gpu_remote =
+        crate::effective_gpu_remote_url(gpu_mode, gpu_remote_url.as_deref()).map(str::to_string);
     args.extend(["--gpu".into(), gpu_mode.as_str().into()]);
+    if let Some(ref u) = eff_gpu_remote {
+        args.extend(["--gpu-remote-url".into(), u.clone()]);
+    }
     if no_sem {
         args.push("--no-sem".into());
     }
@@ -904,7 +953,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
     }
 
     let t0 = Instant::now();
-    let rc_build = Command::new(&exe)
+    let mut build_cmd = Command::new(&exe);
+    if let Some(ref u) = eff_gpu_remote {
+        build_cmd.env("KLAW_GPU_REMOTE_URL", u);
+    } else {
+        build_cmd.env_remove("KLAW_GPU_REMOTE_URL");
+    }
+    let rc_build = build_cmd
         .args(&args)
         .status()
         .map(|s| s.code().unwrap_or(1))
@@ -923,6 +978,16 @@ pub fn run_slice(argv: &[String]) -> i32 {
         final_rc = rc_lake;
     }
 
+    let child_stages: Option<Value> = fs::read_to_string(build_out.join("build_stages.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let child_gpu_field = |k: &str| -> Value {
+        child_stages
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     let mut status = json!({
         "driver": "rust",
         "mode": "slice",
@@ -936,6 +1001,12 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "context_count": ctx.len(),
         "date": eff_date,
         "detc": base_detc,
+        "prec": base_prec,
+        "gpu_mode": gpu_mode.as_str(),
+        "gpu_remote_url": eff_gpu_remote,
+        "gpu_remote_status": child_gpu_field("gpu_remote_status"),
+        "gpu_remote_error": child_gpu_field("gpu_remote_error"),
+        "gpu_worker_error": child_gpu_field("gpu_worker_error"),
         "steps": steps,
         "result": if final_rc == 0 { "ok" } else { "failed" },
     });

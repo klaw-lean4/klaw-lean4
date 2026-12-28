@@ -2226,7 +2226,7 @@ fn disambiguate_emit_id(raw_id: &str, kind: &str, used: &HashSet<String>) -> Str
             return base;
         }
     } else {
-        let h = format!("{:x}", Sha256::digest(tk.as_bytes()));
+        let h: String = Sha256::digest(tk.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         for len in (8..=64).step_by(4) {
             let cand = format!("{raw_id}_k{}", &h[..len]);
             if !used.contains(&cand) {
