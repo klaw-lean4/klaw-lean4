@@ -117,6 +117,29 @@ def render(metrics):
             lines.append("유형별 통계가 없습니다.")
     lines.append("")
 
+    fs = metrics.get("findings_summary") or {}
+    if fs:
+        lines.append(
+            f"전체 탐지 **{esc(fmt_int(fs.get('total')))}건**, "
+            f"문제 탐지 법령 **{esc(fmt_int(fs.get('laws_with_findings')))}개**, "
+            f"인용 단절 {esc(fmt_int(fs.get('dangling_total')))}건, "
+            f"삭제 조항 인용 {esc(fmt_int(fs.get('deleted_total')))}건.")
+        lines.append("")
+        if fs.get("caveat"):
+            lines.append(f"> {esc(fs['caveat'])}")
+            lines.append("")
+
+    top_laws = metrics.get("top_laws") or []
+    if top_laws:
+        lines.append("### 법령별 문제 건수 상위")
+        lines.append("")
+        lines.append("| 순위 | 법령 | 건수 |")
+        lines.append("|---:|---|---:|")
+        for i, law in enumerate(top_laws, 1):
+            lines.append(
+                f"| {i} | {esc(law['law'])} | {esc(fmt_int(law.get('count')))} |")
+        lines.append("")
+
     cases = metrics.get("confirmed_cases") or []
     lines.append("### 원문 대조로 확인된 대표 사례")
     lines.append("")
