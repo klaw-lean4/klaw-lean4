@@ -1062,7 +1062,7 @@ fn date_in_name(name: &str) -> Option<String> {
         } else {
             raw.to_string()
         };
-        if chrono::NaiveDate::parse_from_str(&norm, "%Y-%m-%d").is_ok() {
+        if crate::datetime::parse_date(&norm).is_some() {
             best = Some(norm);
         }
     }
@@ -1217,7 +1217,7 @@ fn count_resolution_labels(out: &Path) -> Result<Vec<(&'static str, &'static str
 }
 
 fn validate_iso_date(value: &str, what: &str) -> Result<(), String> {
-    if value.len() == 10 && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
+    if value.len() == 10 && crate::datetime::parse_date(value).is_some() {
         Ok(())
     } else {
         Err(format!("{what} 값이 YYYY-MM-DD 달력 날짜가 아님: {value:?}"))
@@ -2191,7 +2191,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn is_iso_date(s: &str) -> bool {
-    s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+    s.len() == 10 && crate::datetime::parse_date(s).is_some()
 }
 
 fn is_emoji(c: char) -> bool {
@@ -5481,10 +5481,7 @@ mod tests {
         );
 
         // 음성: today + 30일(동적 미래) → 미래 오류.
-        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
-            + chrono::Duration::days(30))
-        .format("%Y-%m-%d")
-        .to_string();
+        let today_plus_30 = crate::datetime::format_date(crate::datetime::add_days(crate::datetime::parse_date(&today).unwrap(), 30).unwrap());
         let future = results_fixture_ko("코퍼스 빌드 진행 중", &today_plus_30, 21, 11);
         fs::write(&ko, &future).unwrap();
         let errs = check_repo(&root);
@@ -5558,10 +5555,7 @@ mod tests {
         assert!(planned_today.contains(&today_block));
 
         // 음성(validNB-1): running 미래 스냅샷(9999-12-31·today+30일) → corpus sync 도 쓰기 전 Err + 파일 그대로
-        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
-            + chrono::Duration::days(30))
-        .format("%Y-%m-%d")
-        .to_string();
+        let today_plus_30 = crate::datetime::format_date(crate::datetime::add_days(crate::datetime::parse_date(&today).unwrap(), 30).unwrap());
         for future_date in ["9999-12-31", today_plus_30.as_str()] {
             let future_block = results_block("코퍼스 빌드 진행 중", future_date, 29_546, 168_111);
             let future_text = with_block(&future_block);
@@ -5777,10 +5771,7 @@ mod tests {
 
         // 음성: klaw-results 와 AUTO_KPI 스냅샷이 둘 다 미래(9999-12-31·today+30일)면
         // 동일성만으로 통과하지 않고 미래 오류로 닫힌다(validNB-1).
-        let today_plus_30 = (chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap()
-            + chrono::Duration::days(30))
-        .format("%Y-%m-%d")
-        .to_string();
+        let today_plus_30 = crate::datetime::format_date(crate::datetime::add_days(crate::datetime::parse_date(&today).unwrap(), 30).unwrap());
         for future_date in ["9999-12-31", today_plus_30.as_str()] {
             let future = results_fixture_ko("코퍼스 빌드 완료", future_date, 20, 10)
                 .replace("2026-12-09", future_date);

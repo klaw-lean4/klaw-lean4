@@ -26,8 +26,12 @@
 //!     `cargo`·`github-actions`·`docker` 각 1항목 `directory: "/"`·`target-branch: "develop"`·`weekly`·그룹 고정)를 강제한다 (#1001).
 //! 11. `.github/workflows/*.{yml,yaml}`(및 로컬 액션/재사용 워크플로·루트 `Dockerfile`)의 모든 `uses:` 40자 소문자 SHA 고정과
 //!     `container`·`services.<svc>.image`·`docker://`·`Dockerfile FROM` 의 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다 (#1001).
+//! 12. 워크플로 `runs-on` 은 버전 고정 라벨(`ubuntu-24.04` 등)이나 `self-hosted` 목록만 허용하고
+//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543)는
+//!     `Cargo.lock` 재유입을 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
+//!     `license-notices` 생성 명령과 Dockerfile 배포물 생성 단계를 강제한다 (#921).
 
-use chrono::NaiveDate;
+use time::Date;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1616,7 +1620,7 @@ fn lock_git_source_has_tag_or_rev_spec(
     Ok(norm)
 }
 
-fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
+fn parse_strict_iso_date(s: &str) -> Option<Date> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -1628,7 +1632,7 @@ fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+    crate::datetime::parse_date(s)
 }
 
 /// `deny.toml` 의 공급망·자문·라이선스·출처 거부 수준과 `Cargo.lock` 정합성을 검증한다 (#1108).
@@ -1636,7 +1640,7 @@ fn check_deny_toml(
     root: &Path,
     lock_exists: bool,
     lock_pkgs: &[LockPkg],
-    today: Option<NaiveDate>,
+    today: Option<Date>,
     errs: &mut Vec<String>,
 ) {
     let deny_path = root.join("deny.toml");
@@ -3347,6 +3351,233 @@ fn check_on_trigger_value(rel: &str, line_no: usize, val: &str, errs: &mut Vec<S
     }
 }
 
+/// `runs-on` 라벨 고정 검사 (#921). `ubuntu-latest` 같은 가변 라벨은 같은 커밋이
+/// 다른 날 다른 러너 이미지에서 돌아 공급망 고정을 깬다. 버전 고정 라벨
+/// (`ubuntu-24.04`·`windows-2025`·`macos-15` 등)과 `self-hosted` 목록만 허용하고,
+/// 표현식(`${{ matrix.os }}`)은 값을 확정할 수 없어 거부한다(fail-closed).
+fn validate_runs_on(rel: &str, line_no: usize, val: &str, errs: &mut Vec<String>) {
+    let val = val.trim();
+    if val.is_empty() {
+        errs.push(format!(
+            "{rel}:{line_no}: `runs-on:` 값이 비어 있음 (버전 고정 라벨이나 `[self-hosted, ...]` 목록을 한 줄로 적을 것, #921)"
+        ));
+        return;
+    }
+    if val.contains("${{") {
+        errs.push(format!(
+            "{rel}:{line_no}: `runs-on: {val}` 표현식 라벨은 고정 여부를 확정할 수 없어 허용되지 않음 (#921)"
+        ));
+        return;
+    }
+    if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let labels: Vec<String> = inner
+            .split(',')
+            .map(|s| unquote_yaml_scalar(s.trim()).unwrap_or_else(|_| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if labels.is_empty() || !labels.iter().any(|l| l == "self-hosted") {
+            errs.push(format!(
+                "{rel}:{line_no}: `runs-on: {val}` 목록 라벨은 `self-hosted` 를 포함해야 함 (#921)"
+            ));
+        }
+        for label in &labels {
+            if label.ends_with("-latest") {
+                errs.push(format!(
+                    "{rel}:{line_no}: `runs-on` 가변 라벨 `{label}` 은 허용되지 않음 (버전 고정, #921)"
+                ));
+            }
+        }
+        return;
+    }
+    let label = unquote_yaml_scalar(val).unwrap_or_else(|_| val.to_string());
+    if is_pinned_runner_label(&label) {
+        return;
+    }
+    errs.push(format!(
+        "{rel}:{line_no}: `runs-on: {label}` 은 버전 고정 라벨이 아님 (`ubuntu-24.04` 처럼 고정하거나 `[self-hosted, ...]` 를 쓸 것, #921)"
+    ));
+}
+
+fn is_pinned_runner_label(label: &str) -> bool {
+    // 모양만이 아니라 알려진 호스티드 라벨만 허용한다 (ubuntu-99.99 같은
+    // 존재하지 않는 라벨·오타도 게이트에서 잡는다). 새 라벨을 쓸 때는
+    // 이 목록에 명시적으로 추가한다.
+    matches!(
+        label,
+        "ubuntu-22.04"
+            | "ubuntu-22.04-arm"
+            | "ubuntu-24.04"
+            | "ubuntu-24.04-arm"
+            | "windows-2022"
+            | "windows-2025"
+            | "macos-13"
+            | "macos-13-large"
+            | "macos-13-xlarge"
+            | "macos-14"
+            | "macos-14-large"
+            | "macos-14-xlarge"
+            | "macos-15"
+            | "macos-15-large"
+            | "macos-15-xlarge"
+            | "macos-15-intel"
+            | "macos-26"
+            | "macos-26-large"
+            | "macos-26-xlarge"
+            | "macos-26-intel"
+    )
+}
+
+/// 라이선스 고지 생성 배선 검사 (#921). 정책 문서(`THIRD_PARTY_NOTICES.md`)와
+/// 루트 Dockerfile(배포 이미지)의 생성 단계가 둘 다 있어야 하며, 하나라도
+/// 없으면 fail-closed 로 오류다 (문서 삭제가 검사를 끄는 공허 통과 금지).
+/// HTML 주석·셸 주석·echo 위장은 배선으로 세지 않는다.
+fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
+    let notices_path = root.join("THIRD_PARTY_NOTICES.md");
+    let notices = match fs::read_to_string(&notices_path) {
+        Ok(n) => n,
+        Err(_) => {
+            errs.push(
+                "THIRD_PARTY_NOTICES.md 가 없음 (라이선스 고지 정책 문서 삭제는 배선 검사를 끌 수 없음, #921)"
+                    .to_string(),
+            );
+            String::new()
+        }
+    };
+    // HTML 주석 구간을 제거한 뒤에만 명령 문구를 찾는다.
+    let mut visible = String::with_capacity(notices.len());
+    let mut rest = notices.as_str();
+    loop {
+        match rest.find("<!--") {
+            Some(start) => {
+                visible.push_str(&rest[..start]);
+                match rest[start..].find("-->") {
+                    Some(end) => rest = &rest[start + end + 3..],
+                    None => break,
+                }
+            }
+            None => {
+                visible.push_str(rest);
+                break;
+            }
+        }
+    }
+    let mentions_cmd = visible.contains("klaw-tools license-notices");
+    if !mentions_cmd {
+        errs.push(
+            "THIRD_PARTY_NOTICES.md 에 `license-notices` 생성 명령이 없음 (정책과 생성 자동화 불일치, #921)"
+                .to_string(),
+        );
+    }
+    let dockerfile_path = root.join("Dockerfile");
+    match fs::read_to_string(&dockerfile_path) {
+        Ok(df) => {
+            // 실제 RUN 단계에서 klaw-tools license-notices 를 실행하는 줄만
+            // 배선으로 센다. echo/true 뒤에 문자열만 붙인 위장과 인라인
+            // 주석 뒤 명령은 세지 않는다.
+            // 백슬래시 줄연속을 합쳐 RUN 단계 전체를 한 줄로 본다.
+            let joined = df.replace("\r\n", "\n").replace("\\\n", " ");
+            let wired = joined.lines().any(|l| {
+                let l = l.trim();
+                if l.starts_with('#') {
+                    return false;
+                }
+                let Some(run) = l.strip_prefix("RUN ") else {
+                    return false;
+                };
+                // 따옴표 밖 `||`/`;` 는 실패 은폐로 보고 배선으로 세지 않고,
+                // `&&` 분할도 따옴표 밖에서만 한다 (echo "x && ..." 위장 차단).
+                // `#` 은 단어 시작 위치에서만 인라인 주석이다 (리터럴 '#'·\#·a#b
+                // 뒤의 실패 은폐를 주석으로 버리지 않는다).
+                let mut segments: Vec<&str> = Vec::new();
+                let (mut in_s, mut in_d, mut start) = (false, false, 0usize);
+                let mut prev_unescaped_redir = false;
+                let mut at_word_start = true;
+                let mut end = run.len();
+                let bytes = run.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        // 작은따옴표 밖 백슬래시 이스케이프는 다음 바이트를
+                        // 연산자·따옴표 토글로 세지 않는다 (\>&, \&& 위장 차단).
+                        b'\\' if !in_s => {
+                            prev_unescaped_redir = false;
+                            at_word_start = false;
+                            i += 2;
+                            continue;
+                        }
+                        b'\'' if !in_d => {
+                            in_s = !in_s;
+                            prev_unescaped_redir = false;
+                        }
+                        b'"' if !in_s => {
+                            in_d = !in_d;
+                            prev_unescaped_redir = false;
+                        }
+                        b'#' if !in_s && !in_d && at_word_start => {
+                            end = i;
+                            break;
+                        }
+                        b';' if !in_s && !in_d => return false,
+                        // 단일 |/& 도 ||/; 와 같은 실패 은폐라 거부한다
+                        // (&& 분할은 아래에서 따로 처리).
+                        b'|' if !in_s && !in_d => return false,
+                        // fd 복제(2>&1, >&2, <&0, 2>&-)의 & 만 종료 코드를
+                        // 전파한다. &> 는 dash 에서 백그라운드+리다이렉트로
+                        // 해석돼 실패를 은폐하므로 거부한다. 직전 >/< 가
+                        // 이스케이프된 리터럴이면 복제가 아니다.
+                        b'&' if !in_s
+                            && !in_d
+                            && bytes.get(i + 1) != Some(&b'&')
+                            && !(prev_unescaped_redir
+                                && matches!(
+                                    bytes.get(i + 1),
+                                    Some(b'0'..=b'9' | b'-')
+                                )) =>
+                        {
+                            return false;
+                        }
+                        b'&' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'&') => {
+                            segments.push(&run[start..i]);
+                            i += 1;
+                            start = i + 1;
+                            prev_unescaped_redir = false;
+                        }
+                        b'>' | b'<' if !in_s && !in_d => {
+                            prev_unescaped_redir = true;
+                        }
+                        _ => prev_unescaped_redir = false,
+                    }
+                    // 단어 시작은 이스케이프되지 않은 구분자 뒤에서만 참이다
+                    // (\ # 의 # 은 주석이 아니다). 이스케이프된 바이트는
+                    // 건너뛴 위치라 여기서 다시 보지 않는다.
+                    at_word_start = !in_s
+                        && !in_d
+                        && matches!(bytes[i], b' ' | b'\t' | b'&' | b';' | b'|');
+                    i += 1;
+                }
+                segments.push(&run[start..end]);
+                segments.into_iter().map(str::trim).any(|seg| {
+                    let mut toks = seg.split_whitespace();
+                    let cmd = toks.next().unwrap_or("");
+                    (cmd == "klaw-tools" || cmd.ends_with("/klaw-tools"))
+                        && toks.next() == Some("license-notices")
+                        && seg.contains("THIRD_PARTY_RUST_LICENSES.md")
+                })
+            });
+            if !wired {
+                errs.push(
+                    "Dockerfile 에 `license-notices` 로 THIRD_PARTY_RUST_LICENSES.md 를 생성하는 단계가 없음 (배포 이미지에 크레이트 라이선스 고지 누락, #921)"
+                        .to_string(),
+                );
+            }
+        }
+        Err(_) => errs.push(
+            "루트 Dockerfile 이 없어 THIRD_PARTY_RUST_LICENSES.md 배포물 고지 생성을 확정할 수 없음 (#921)"
+                .to_string(),
+        ),
+    }
+}
+
 fn scan_yaml_file(
     root: &Path,
     path: &Path,
@@ -3646,7 +3877,7 @@ fn scan_yaml_file(
         if is_yaml_block_scalar_header(val) {
             if matches!(
                 key,
-                "uses" | "container" | "services" | "image" | "on" | "permissions"
+                "uses" | "container" | "services" | "image" | "on" | "permissions" | "runs-on"
             ) {
                 errs.push(format!(
                     "{rel}:{line_no}: `{key}: {val}` 블록 스칼라는 허용되지 않음 (#1001)"
@@ -3725,6 +3956,9 @@ fn scan_yaml_file(
             if let Some(ji) = current_job_indent {
                 if key_indent > ji {
                     let jpi = *job_prop_indent.get_or_insert(key_indent);
+                    if key_indent == jpi && key == "runs-on" {
+                        validate_runs_on(&rel, line_no, val, errs);
+                    }
                     if key_indent == jpi && key == "permissions" {
                         check_permissions_write_all(&rel, line_no, "작업(job)", val, errs);
                         if val.is_empty() {
@@ -4613,11 +4847,12 @@ pub fn check_root(root: &Path) -> Vec<String> {
 }
 
 /// 기준일 `today`(`Some(date)` 이면 `deny.toml` `ignore.expiry < date` 만료 경과도 함께 거부)로 저장소 루트를 검사한다.
-pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<String> {
+pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
 
     // 0. 워크플로·Dockerfile·Dependabot·Cargo 설정 allowlist 검사 (#1001).
     check_workflows_and_dockerfiles(root, &mut errs);
+    check_license_notices_wiring(root, &mut errs);
     check_dependabot(root, &mut errs);
     check_cargo_config(root, &mut errs);
 
@@ -4745,6 +4980,15 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             (false, Vec::new())
         }
     };
+
+    // 2b. 유지보수 중단된 chrono 재유입 차단 (#921, RUSTSEC-2026-0543).
+    // time 전환 뒤 deny.toml ignore 를 제거했으므로, lock 에 다시 들어오면 여기서 닫는다.
+    if lock_pkgs.iter().any(|p| p.name == "chrono") {
+        errs.push(
+            "Cargo.lock 에 유지보수 중단된 chrono 가 있음 (time 으로 전환할 것, RUSTSEC-2026-0543, #921)"
+                .to_string(),
+        );
+    }
 
     // 3. rust-toolchain.toml 채널 고정.
     match fs::read_to_string(root.join("rust-toolchain.toml")) {
@@ -5328,7 +5572,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         },
-        Err(_) => chrono::Utc::now().date_naive(),
+        Err(_) => crate::datetime::today_utc(),
     };
     let errs = check_root_with_today(&root, Some(today));
     if errs.is_empty() {
@@ -5446,7 +5690,7 @@ mod tests {
 
     fn valid_ci_yml() -> String {
         format!(
-            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - run: echo ok\n"
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - run: echo ok\n"
         )
     }
 
@@ -5465,6 +5709,19 @@ mod tests {
         write(&root, "rust-toolchain.toml", TOOLCHAIN);
         write(&root, "deny.toml", &deny_toml());
         write(&root, ".github/workflows/ci.yml", &valid_ci_yml());
+        write(
+            &root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n`klaw-tools license-notices` 로 생성한다.\n",
+        );
+        write(
+            &root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+            ),
+        );
         write(&root, ".github/dependabot.yml", valid_dependabot_yml());
         let deps =
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
@@ -5776,9 +6033,206 @@ mod tests {
     }
 
     #[test]
+    fn issue_921_runs_on_must_be_pinned() {
+        let tree = valid_tree("runs_on");
+        // Positive: 버전 고정 라벨과 self-hosted 목록은 통과한다.
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let self_hosted = valid_ci_yml().replace(
+            "runs-on: ubuntu-24.04",
+            "runs-on: [self-hosted, klaw-corpus]",
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &self_hosted);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Negative: 가변 라벨·표현식·빈 값은 거부한다.
+        for bad in [
+            "ubuntu-latest",
+            "windows-latest",
+            "ubuntu-99.99",
+            "${{ matrix.os }}",
+            "[ubuntu-latest]",
+            "ubuntu",
+        ] {
+            let wf = valid_ci_yml().replace("runs-on: ubuntu-24.04", &format!("runs-on: {bad}"));
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["runs-on"]),
+                "runs-on `{bad}` must be rejected: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_921_runs_on_block_scalar_is_rejected() {
+        // 블록 스칼라 본문이 ubuntu-latest 여도 검증 없이 통과하면 안 된다.
+        let tree = valid_tree("runs_on_block");
+        for header in [">-", "|-", ">", "|"] {
+            let wf = valid_ci_yml().replace(
+                "runs-on: ubuntu-24.04",
+                &format!("runs-on: {header}\n      ubuntu-latest"),
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["runs-on"]),
+                "block scalar runs-on `{header}` must be rejected: {errs:?}"
+            );
+        }
+        // 음성 대조: 고정 라벨로 되돌리면 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn issue_921_chrono_reintroduction_is_reported() {
+        let tree = valid_tree("chrono_ban");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let mut lock = lockfile();
+        lock.push_str(
+            "\n[[package]]\nname = \"chrono\"\nversion = \"0.4.46\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        write(&tree.root, "Cargo.lock", &lock);
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["chrono", "RUSTSEC-2026-0543"]), "{errs:?}");
+    }
+
+    #[test]
+    fn issue_921_license_notices_wiring_is_enforced() {
+        let tree = valid_tree("license_wiring");
+        // Positive 대조: 정책 문서와 생성 단계가 배선돼 있으면 통과한다.
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Negative: 정책 문서를 지우면 검사가 꺼지지 않고 오류다 (INV-03).
+        fs::remove_file(tree.root.join("THIRD_PARTY_NOTICES.md")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["THIRD_PARTY_NOTICES.md"]), "{errs:?}");
+        // Negative: HTML 주석 속 명령 문구는 배선이 아니다.
+        write(
+            &tree.root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n정책만 있음 <!-- klaw-tools license-notices -->\n",
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["license-notices"]), "{errs:?}");
+        // Negative: 정책만 있고 생성 명령·Dockerfile 단계가 없으면 거부한다.
+        write(&tree.root, "THIRD_PARTY_NOTICES.md", "# 고지\n정책만 있음\n");
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["license-notices"]), "{errs:?}");
+        // Negative: 명령은 적었으나 Dockerfile 생성 단계가 없으면 거부한다.
+        write(
+            &tree.root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n`klaw-tools license-notices` 로 생성한다.\n",
+        );
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]),
+            "{errs:?}"
+        );
+        // Positive: 생성 단계까지 배선하면 통과한다. 주석 줄만으로는 안 된다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 # license-notices THIRD_PARTY_RUST_LICENSES.md\nRUN echo ok\n"
+            ),
+        );
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile"]));
+        // Negative: echo/인라인 주석 위장은 배선이 아니다.
+        for fake in [
+            "RUN echo klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
+            "RUN true # klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
+            "RUN echo \"x && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md; true",
+            "RUN echo 'x && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md'",
+            "RUN echo \"x\\\" && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md | true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md & true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md &>/dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md &>>/tmp/lic.log",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\>&true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\<&true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\&& true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\>&2>/dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\<&0</dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md '#' || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md--#x || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\ # || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\;# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\&# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\|# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md >\\ &2>/dev/null",
+        ] {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n{fake}\n"),
+            );
+            assert!(
+                has_err(&check_root(&tree.root), &["Dockerfile"]),
+                "fake wiring `{fake}` must be rejected"
+            );
+        }
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Positive: 리다이렉션(2>&1)은 실패 은폐가 아니라 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md 2>&1\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        for redir in [
+            ">&2",
+            "<&0",
+            "2>&-",
+            "# generate notices; see #921 || true",
+            "\\",
+        ] {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &format!(
+                    "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                     RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md {redir}\n"
+                ),
+            );
+            assert_eq!(check_root(&tree.root), Vec::<String>::new(), "{redir}");
+        }
+        // Positive: CRLF 줄연속도 합쳐서 배선으로 인정한다 (패닉 금지).
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\r\n\
+                 RUN target/release/klaw-tools \\\r\n  license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\r\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
     fn issue_921_repository_tree_passes() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let today = crate::datetime::date_from_ymd(2026, 12, 21).unwrap();
         let errs = check_root_with_today(&repo, Some(today));
         assert!(
             errs.is_empty(),
@@ -5908,8 +6362,8 @@ mod tests {
     fn inv10_issue1108_deny_toml_policy_expiry_and_lock_parity_enforced() {
         let tree = valid_tree("deny1108");
         let base_deny = deny_toml();
-        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
-        let expired = NaiveDate::from_ymd_opt(2027, 3, 22).unwrap();
+        let on_time = crate::datetime::date_from_ymd(2027, 3, 21).unwrap();
+        let expired = crate::datetime::date_from_ymd(2027, 3, 22).unwrap();
 
         // 양성 대조: 만료 당일(2027-03-21)까지는 정상 통과한다.
         assert_eq!(
@@ -6066,7 +6520,7 @@ mod tests {
     fn inv10_issue1108_nb1_nb2_deny_toml_unknown_keys_and_allow_registry_symmetry() {
         let tree = valid_tree("deny1108_nb1_nb2");
         let base_deny = deny_toml();
-        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
+        let on_time = crate::datetime::date_from_ymd(2027, 3, 21).unwrap();
 
         // 양성 1(nb-1): 허용된 섹션·키로만 구성된 정상 deny.toml 은 통과한다.
         assert_eq!(
@@ -6507,13 +6961,13 @@ mod tests {
 
         // Positive control: digest-pinned job container, multi-service images, docker:// action, and Dockerfile
         let pinned_ci = format!(
-            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    container:\n      image: ubuntu:26.04@sha256:{DIGEST_64}\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        image: postgres:16@sha256:{DIGEST_64}\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - uses: docker://alpine:3.20@sha256:{DIGEST_64}\n"
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    container:\n      image: ubuntu:26.04@sha256:{DIGEST_64}\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        image: postgres:16@sha256:{DIGEST_64}\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - uses: docker://alpine:3.20@sha256:{DIGEST_64}\n"
         );
         write(&tree.root, ".github/workflows/ci.yml", &pinned_ci);
         write(
             &tree.root,
             "Dockerfile",
-            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\n"),
+            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
@@ -6522,8 +6976,8 @@ mod tests {
             (
                 "scalar container mutable tag",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container: ubuntu:latest\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container: ubuntu:latest\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6532,8 +6986,8 @@ mod tests {
             (
                 "block container without image key",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container:\n      options: --cpus 1\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container:\n      options: --cpus 1\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6542,8 +6996,8 @@ mod tests {
             (
                 "container expression injection",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    &format!("    runs-on: ubuntu-latest\n    container: ${{{{ env.IMG }}}}@sha256:{DIGEST_64}\n"),
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container: ${{{{ env.IMG }}}}@sha256:{DIGEST_64}\n"),
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6552,9 +7006,9 @@ mod tests {
             (
                 "second service missing image (multi-service bypass)",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-24.04\n",
                     &format!(
-                        "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        ports:\n          - 5432:5432\n"
+                        "    runs-on: ubuntu-24.04\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        ports:\n          - 5432:5432\n"
                     ),
                     1,
                 ),
@@ -6564,8 +7018,8 @@ mod tests {
             (
                 "service mutable image tag",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7-alpine\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    services:\n      redis:\n        image: redis:7-alpine\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6601,8 +7055,8 @@ mod tests {
             (
                 "flow-mapping container",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container: { image: ubuntu:latest }\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container: { image: ubuntu:latest }\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6626,7 +7080,8 @@ mod tests {
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
         write(&tree.root, ".github/workflows/ci.yml", &base_ci);
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -6715,7 +7170,7 @@ mod tests {
 
         // 양성 대조: heredoc 본문의 `FROM scratch AS fake` 는 명령이 아니므로 무시된다.
         let ok_df = format!(
-            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\n"
+            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
         );
         write(&tree.root, "Dockerfile", &ok_df);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
@@ -6756,7 +7211,8 @@ mod tests {
         );
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -6769,16 +7225,16 @@ mod tests {
             (
                 "pinned image mount",
                 format!(
-                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\n"
+                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
                 ),
             ),
             (
                 "local stage mount",
-                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\n"),
+                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "numeric stage mount",
-                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\n"),
+                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
         ] {
             write(&tree.root, "Dockerfile", &df_body);
@@ -6813,7 +7269,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -6852,12 +7309,12 @@ mod tests {
             (
                 "https ADD with checksum",
                 format!(
-                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\n"
+                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
                 ),
             ),
             (
                 "local ADD",
-                format!("{pinned}ADD local.tar.gz /x.tar.gz\n"),
+                format!("{pinned}ADD local.tar.gz /x.tar.gz\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
         ] {
             write(&tree.root, "Dockerfile", &df_body);
@@ -6866,7 +7323,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -6932,7 +7390,7 @@ mod tests {
             ),
             ("remote json array with checksum", checked_add.as_str()),
         ] {
-            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"));
             let errs = check_root(&tree.root);
             assert!(
                 errs.is_empty(),
@@ -6961,11 +7419,11 @@ mod tests {
         for (label, df_body) in [
             (
                 "COPY uppercase FROM stage name",
-                format!("{pinned}COPY --FROM=0 /a /b\n"),
+                format!("{pinned}COPY --FROM=0 /a /b\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "COPY uppercase FROM earlier stage",
-                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\n"),
+                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "COPY lowercase FROM unpinned still rejected",
@@ -6985,7 +7443,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -7060,8 +7519,8 @@ mod tests {
             ),
         ] {
             let wf = base_ci.replacen(
-                "    runs-on: ubuntu-latest\n",
-                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                "    runs-on: ubuntu-24.04\n",
+                &format!("    runs-on: ubuntu-24.04\n{job_perms}"),
                 1,
             );
             write(&tree.root, ".github/workflows/ci.yml", &wf);
@@ -7074,8 +7533,8 @@ mod tests {
 
         // 양성 대조: 정준 permissions 블록 매핑은 최상위·job-level 모두 통과한다.
         let ok_job_perm = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n",
             1,
         );
         write(&tree.root, ".github/workflows/ci.yml", &ok_job_perm);
@@ -7183,8 +7642,8 @@ mod tests {
             ),
         ] {
             let wf = base_ci.replacen(
-                "    runs-on: ubuntu-latest\n",
-                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                "    runs-on: ubuntu-24.04\n",
+                &format!("    runs-on: ubuntu-24.04\n{job_perms}"),
                 1,
             );
             write(&tree.root, ".github/workflows/ci.yml", &wf);
@@ -7223,8 +7682,8 @@ mod tests {
             );
         }
         let job_write = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n",
             1,
         );
         write(&tree.root, ".github/workflows/ci.yml", &job_write);
@@ -7342,8 +7801,8 @@ mod tests {
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
         let allowed_job = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      security-events: write\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      security-events: write\n",
             1,
         );
         write(&tree.root, ".github/workflows/codeql.yml", &allowed_job);
@@ -7555,7 +8014,7 @@ mod tests {
             &tree.root,
             ".github/workflows/ci.yml",
             &format!(
-                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
             ),
         );
         let errs = check_root(&tree.root);
@@ -7669,7 +8128,7 @@ mod tests {
             &tree.root,
             ".github/workflows/ci.yml",
             &format!(
-                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
             ),
         );
         let errs = check_root(&tree.root);

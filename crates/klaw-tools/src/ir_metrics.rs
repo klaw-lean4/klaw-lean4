@@ -5,7 +5,6 @@
 //!   klaw-tools ir-metrics fail --commit SHA --to DIR [--snap-date YYYY-MM-DD]
 //!   klaw-tools ir-metrics check metrics.jsonl
 
-use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -15,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use crate::{ir_findings, sensitive_guard};
+use crate::{datetime, ir_findings, sensitive_guard};
 use std::io::{BufRead, BufReader};
 
 pub const SCHEMA: i64 = 1;
@@ -40,10 +39,6 @@ pub const CORPUS_KEYS: &[&str] = &[
     "audit_runs",
 ];
 const NOT_ADDITIVE: &[&str] = &["laws"];
-
-pub fn kst() -> FixedOffset {
-    FixedOffset::east_opt(9 * 3600).unwrap()
-}
 
 pub fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -73,8 +68,8 @@ pub fn iso_date(text: &str) -> Option<String> {
         let Ok(d) = caps[5].parse::<u32>() else {
             continue;
         };
-        if let Some(nd) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
-            return Some(nd.format("%Y-%m-%d").to_string());
+        if let Some(nd) = datetime::date_from_ymd(y, m, d) {
+            return Some(datetime::format_date(nd));
         }
     }
     None
@@ -1334,7 +1329,7 @@ pub fn check_row(r: &Value) -> Vec<String> {
     }
     match obj.get("finished").and_then(Value::as_str) {
         Some(fin) => {
-            if DateTime::parse_from_rfc3339(fin).is_err() {
+            if datetime::parse_rfc3339(fin).is_none() {
                 errs.push("finished 가 시간대 포함 시각이 아님".into());
             }
         }
@@ -1345,7 +1340,7 @@ pub fn check_row(r: &Value) -> Vec<String> {
             match snap.get("date") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(d)) => {
-                    if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
+                    if datetime::parse_date(d).is_none() {
                         errs.push("snapshot.date 가 YYYY-MM-DD 달력 날짜가 아님".into());
                     }
                 }
@@ -1462,7 +1457,7 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
     // epoch 0 으로 침묵 대체하지 않도록 여기서도 명시 오류로 드러낸다(#992).
     for r in &rows {
         let fin = r.get("finished").and_then(Value::as_str).unwrap_or("");
-        if DateTime::parse_from_rfc3339(fin).is_err() {
+        if datetime::parse_rfc3339(fin).is_none() {
             return Err(format!("{}: finished 를 읽지 못함: {fin:?}", path.display()));
         }
     }
@@ -1470,8 +1465,8 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
         let (ts, nanos) = r
             .get("finished")
             .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+            .and_then(datetime::parse_rfc3339)
+            .map(|dt| (dt.unix_timestamp(), dt.nanosecond()))
             .unwrap_or((0, 0));
         let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
         (ts, nanos, commit)
@@ -1614,10 +1609,9 @@ pub fn collect(
     }
 
     let when = match st.get("finished") {
-        Some(Value::String(fin)) => DateTime::parse_from_rfc3339(fin)
-            .or_else(|_| DateTime::parse_from_str(fin, "%Y-%m-%dT%H:%M:%S%z"))
-            .map(|dt| dt.with_timezone(&kst()))
-            .map_err(|_| {
+        Some(Value::String(fin)) => datetime::parse_rfc3339_or_basic_offset(fin)
+            .and_then(datetime::to_kst)
+            .ok_or_else(|| {
                 format!(
                     "build_status.finished 를 오프셋 있는 RFC3339 시각으로 읽지 못함: {fin:?}"
                 )
@@ -1668,9 +1662,7 @@ pub fn collect(
             }
             let secs = i64::try_from(dur.as_secs())
                 .map_err(|_| "결과 파일 시각이 표현 범위를 넘음".to_string())?;
-            kst()
-                .timestamp_opt(secs, dur.subsec_nanos())
-                .single()
+            datetime::from_unix_kst(secs, dur.subsec_nanos())
                 .ok_or_else(|| "결과 파일 시각을 한국 시각으로 바꾸지 못함".to_string())?
         }
     };
@@ -1724,7 +1716,7 @@ pub fn collect(
         });
     let row = json!({
         "schema": SCHEMA,
-        "finished": when.to_rfc3339(),
+        "finished": datetime::format_rfc3339(when),
         "commit": commit,
         "snapshot": {"date": snap_date, "sha256": snapshot_hash(snap)?},
         "corpora": metrics,
@@ -1885,10 +1877,7 @@ pub fn run(args: &[String]) -> i32 {
             "build",
         )
     } else if cmd == "fail" {
-        let when = Utc::now()
-            .with_timezone(&kst())
-            .format("%Y-%m-%dT%H:%M:%S%:z")
-            .to_string();
+        let when = datetime::format_offset_seconds(datetime::now_kst());
         (
             json!({"type": "failure", "at": when, "commit": commit, "snapshot": iso_date(&snap_date)}),
             when,

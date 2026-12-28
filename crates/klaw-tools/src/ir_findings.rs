@@ -5,7 +5,7 @@
 //!   klaw-tools ir-findings verify --snap SNAP [--file PATH]
 //!   klaw-tools ir-findings status OUT [--file PATH]
 
-use chrono::NaiveDate;
+use time::Date;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::ir_metrics;
+use crate::{datetime, ir_metrics};
 
 const GRADES: &[&str] = &["A", "B", "C", "M"];
 const VERDICTS: &[&str] = &["확인", "거짓", "보류"];
@@ -172,12 +172,12 @@ pub fn check(items: &[Value]) -> Vec<String> {
         if !VERDICTS.contains(&verdict) {
             errs.push(format!("{who}: 대조 결과는 {}", VERDICTS.join("/")));
         }
-        let mut parsed_dates: [Option<NaiveDate>; 2] = [None, None];
+        let mut parsed_dates: [Option<Date>; 2] = [None, None];
         for (di, k) in ["checked", "snapshot"].iter().enumerate() {
             let s = f.get(k).and_then(Value::as_str).unwrap_or("");
-            match NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                Ok(d) => parsed_dates[di] = Some(d),
-                Err(_) => errs.push(format!("{who}: {k} 는 YYYY-MM-DD")),
+            match datetime::parse_date(s) {
+                Some(d) => parsed_dates[di] = Some(d),
+                None => errs.push(format!("{who}: {k} 는 YYYY-MM-DD")),
             }
         }
         let (checked_d, snapshot_d) = (parsed_dates[0], parsed_dates[1]);
@@ -188,7 +188,7 @@ pub fn check(items: &[Value]) -> Vec<String> {
             }
         }
         if let Some(c) = checked_d {
-            let today = (chrono::Utc::now() + chrono::Duration::hours(9)).date_naive();
+            let today = datetime::today_kst();
             if c > today {
                 errs.push(format!("{who}: checked({c}) 가 미래 날짜임"));
             }

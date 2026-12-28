@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   governance:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: ${{ github.workflow }}-governance-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
