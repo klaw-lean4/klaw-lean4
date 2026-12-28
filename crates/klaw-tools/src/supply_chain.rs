@@ -6837,7 +6837,7 @@ mod tests {
         write(
             &tree.root,
             "Dockerfile",
-            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\n"),
+            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
@@ -7039,7 +7039,7 @@ mod tests {
 
         // 양성 대조: heredoc 본문의 `FROM scratch AS fake` 는 명령이 아니므로 무시된다.
         let ok_df = format!(
-            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\n"
+            "{pinned}RUN cat <<EOF\nFROM scratch AS fake\nEOF\nRUN --mount=type=bind,from=0,target=/x echo ok\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
         );
         write(&tree.root, "Dockerfile", &ok_df);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
@@ -7080,7 +7080,8 @@ mod tests {
         );
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -7093,16 +7094,16 @@ mod tests {
             (
                 "pinned image mount",
                 format!(
-                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\n"
+                    "{pinned}RUN --mount=type=bind,from=ubuntu:26.04@sha256:{DIGEST_64},target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
                 ),
             ),
             (
                 "local stage mount",
-                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\n"),
+                format!("{pinned}RUN --mount=type=bind,from=base,target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "numeric stage mount",
-                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\n"),
+                format!("{pinned}RUN --mount type=bind,from=0,target=/x true\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
         ] {
             write(&tree.root, "Dockerfile", &df_body);
@@ -7137,7 +7138,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -7176,12 +7178,12 @@ mod tests {
             (
                 "https ADD with checksum",
                 format!(
-                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\n"
+                    "{pinned}ADD --checksum=sha256:{DIGEST_64} https://example.com/x.tar.gz /x.tar.gz\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
                 ),
             ),
             (
                 "local ADD",
-                format!("{pinned}ADD local.tar.gz /x.tar.gz\n"),
+                format!("{pinned}ADD local.tar.gz /x.tar.gz\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
         ] {
             write(&tree.root, "Dockerfile", &df_body);
@@ -7190,7 +7192,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -7256,7 +7259,7 @@ mod tests {
             ),
             ("remote json array with checksum", checked_add.as_str()),
         ] {
-            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}"));
+            write(&tree.root, "Dockerfile", &format!("{pinned}{add_line}RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"));
             let errs = check_root(&tree.root);
             assert!(
                 errs.is_empty(),
@@ -7309,7 +7312,8 @@ mod tests {
         }
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
