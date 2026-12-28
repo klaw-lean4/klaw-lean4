@@ -5198,22 +5198,10 @@ fn drain_sorted<K: Ord, V>(map: &mut HashMap<K, V>) -> Vec<(K, V)> {
 }
 
 /// 시행 전 조에 `future` 표시를 달고, 요약 합산 대상 수(문맥 법령은 0)를 돌려준다 (#865 #845 7절).
+/// 판정 본체는 팩 캐시 히트 경로와 갈리지 않도록 klaw-pack 한 곳에 둔다 (klaw-verify#20):
+/// 자리표시·없는 날짜 제외, 조 시행일 부재·무효 시 법령 시행일 전파, stale 표시 제거.
 fn count_future_articles(law: &mut Value, date: &str, is_ctx: bool) -> i64 {
-    let mut n = 0i64;
-    if !date.is_empty() {
-        if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
-            for art in arts.iter_mut() {
-                let eff = ascii_digits(art.get("effective").and_then(|x| x.as_str()).unwrap_or(""));
-                if eff.len() == 8 && eff.as_str() > date {
-                    if let Some(art_obj) = art.as_object_mut() {
-                        art_obj.insert("future".into(), Value::Bool(true));
-                        n += 1;
-                    }
-                }
-            }
-        }
-    }
-    if is_ctx { 0 } else { n }
+    klaw_pack::parse_pack::mark_future_articles(law, date, is_ctx)
 }
 
 /// Pack 기록 대기열이 코퍼스 전체 AST 를 메모리에 들고 있지 않도록 건수·바이트 상한을 둔다(#1016 2차).
@@ -9854,32 +9842,68 @@ fn edition_rank(law: &Value, file: &str, is_raw: bool, basis_date: &str) -> Edit
     edition_rank_parts_prom(is_raw, eff_raw, &prom8, file, basis_date)
 }
 
+/// 법령 객체에서 키를 순서 보존으로 지운다 (swap_remove 의 키 순서 오염 방지).
+fn remove_law_key_preserve_order(law: &mut Value, target: &str) {
+    if let Some(obj) = law.as_object_mut() {
+        if !obj.contains_key(target) {
+            return;
+        }
+        let old = std::mem::take(obj);
+        let mut rebuilt = Map::with_capacity(old.len());
+        for (k, v) in old {
+            if k != target {
+                rebuilt.insert(k, v);
+            }
+        }
+        *obj = rebuilt;
+    }
+}
+
 /// `expiry.targets` 모양을 검사하고, 기준일(`YYYYMMDD`)이 있으면 기한이 지난 대상을 `expired` 로 표시한다 (#214, #843).
 /// 리스트 모양은 기준일 유무와 상관없이 검증한다: 배열 아님·원소 비객체·`expires` 없음/비배열을 조용히 빈 결과로 접지 않는다.
+/// 좌표(art·para·item)도 생산자 계약대로 항상 있어야 한다: 누락을 0(전체)으로 접으면
+/// 만료 범위가 조·법령 전체로 넓어진다 (klaw-verify#20). 기준일이 있으면 검사 결과를
+/// `expired` 행으로 항상 남겨(지난 기한이 없으면 passed=false 행·빈 배열) 미검사와
+/// 구분하고, 기준일이 없거나 `expiry` 자체가 없으면 옛 `expired` 를 지워 미검사로 되돌린다.
 fn mark_expired(law: &mut Value, date: &str) -> R<()> {
-    let Some(exp) = law.get("expiry") else { return Ok(()) };
+    let basis = if date.is_empty() {
+        None
+    } else if valid_ymd(date) {
+        Some((
+            date[0..4].parse::<i64>().unwrap(),
+            date[4..6].parse::<i64>().unwrap(),
+            date[6..8].parse::<i64>().unwrap(),
+        ))
+    } else {
+        return Err(format!("기준일이 실제 날짜(YYYYMMDD)가 아니다: '{date}'"));
+    };
+    let Some(exp) = law.get("expiry").cloned() else {
+        remove_law_key_preserve_order(law, "expired");
+        return Ok(());
+    };
     if exp.is_null() {
+        remove_law_key_preserve_order(law, "expired");
         return Ok(());
     }
     let eobj = exp.as_object().ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
     let targets = match eobj.get("targets") {
-        Some(Value::Array(a)) => a,
+        Some(Value::Array(a)) => a.clone(),
         None => return Err("expiry.targets 가 없다".into()),
         Some(Value::Null) => return Err("expiry.targets 가 null 이다(목록이어야 한다)".into()),
         Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
     };
-    let basis = if date.len() == 8 {
-        match (date[0..4].parse::<i64>(), date[4..6].parse::<i64>(), date[6..8].parse::<i64>()) {
-            (Ok(y), Ok(m), Ok(d)) => Some((y, m, d)),
-            _ => None,
-        }
-    } else {
-        None
-    };
     let mut rows: Vec<Value> = Vec::new();
-    let mut any_passed = false;
-    for t in targets {
+    for t in &targets {
         let tobj = t.as_object().ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        let coord = |key: &str, min: i64| -> R<i64> {
+            match tobj.get(key).and_then(|x| x.as_i64()) {
+                Some(v) if v >= min => Ok(v),
+                _ => Err(format!("expiry.{key} 좌표가 {min} 이상 정수가 아니다: {t}")),
+            }
+        };
+        let art = coord("art", 1)?;
+        let para = coord("para", 0)?;
+        let item = coord("item", 0)?;
         let ea = tobj.get("expires").and_then(|x| x.as_array()).ok_or("expiry.expires 가 없다")?;
         if ea.len() != 3 {
             return Err("expiry.expires 길이는 3 이어야 한다".into());
@@ -9897,20 +9921,15 @@ fn mark_expired(law: &mut Value, date: &str) -> R<()> {
         }
         if let Some(basis) = basis {
             let passed = (ey, em, ed) < basis;
-            if passed {
-                any_passed = true;
-            }
-            rows.push(json!([
-                t.get("art").cloned().unwrap_or(json!(0)),
-                t.get("para").cloned().unwrap_or(json!(0)),
-                t.get("item").cloned().unwrap_or(json!(0)),
-                [ey, em, ed],
-                passed
-            ]));
+            rows.push(json!([art, para, item, [ey, em, ed], passed]));
         }
     }
-    if any_passed {
-        law.as_object_mut().unwrap().insert("expired".into(), Value::Array(rows));
+    if basis.is_some() {
+        law.as_object_mut()
+            .ok_or("법령이 객체가 아니다")?
+            .insert("expired".into(), Value::Array(rows));
+    } else {
+        remove_law_key_preserve_order(law, "expired");
     }
     Ok(())
 }
@@ -18199,6 +18218,67 @@ mod tests {
     }
 
     #[test]
+    fn future_boundary_placeholder_invalid_and_law_effective_20() {
+        // klaw-verify#20 생산자 경계: 자리표시·없는 날짜 조는 법령 시행일을 전파받고,
+        // 유효한 조 시행일이 있으면 그 값이 우선하며, 기준일이 없으면 옛 표시를 지운다.
+        let mut law = json!({
+            "effective": "20270101",
+            "articles": [
+                {"effective": "99991231", "future": true},
+                {"effective": "20261340"},
+                {},
+                {"effective": "20260101", "future": true},
+                {"effective": "20280229"}
+            ]
+        });
+        assert_eq!(count_future_articles(&mut law, "20260601", false), 4);
+        let fut: Vec<bool> = law["articles"].as_array().unwrap().iter()
+            .map(|a| a.get("future").is_some()).collect();
+        assert_eq!(fut, vec![true, true, true, false, true], "{law}");
+        assert_eq!(count_future_articles(&mut law, "", false), 0);
+        assert!(law["articles"].as_array().unwrap().iter().all(|a| a.get("future").is_none()), "{law}");
+    }
+
+    #[test]
+    fn mark_expired_boundary_coordinates_and_checked_empty_20() {
+        // 좌표 누락을 0(전체)으로 접으면 법령 전체 만료로 넓어진다: 명시 오류여야 한다.
+        for bad in [
+            json!({"expiry": {"targets": [{"para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 1000, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 0, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": -1000, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": "1000", "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 1000, "para": 1.5, "item": 0, "expires": [2020, 1, 1]}]}}),
+        ] {
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "20250101").is_err(), "{bad}");
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "").is_err(), "기준일 없음: {bad}");
+        }
+        // 검사했으나 지난 기한이 없으면 expired 행으로 남겨 미검사와 구분한다.
+        let mut none_passed = json!({
+            "expiry": {"targets": [
+                {"art": 1000, "para": 0, "item": 0, "expires": [2030, 1, 1]}
+            ], "skipped": []}
+        });
+        mark_expired(&mut none_passed, "20250101").unwrap();
+        assert_eq!(none_passed["expired"], json!([[1000, 0, 0, [2030, 1, 1], false]]));
+        let mut empty = json!({"expiry": {"targets": [], "skipped": []}});
+        mark_expired(&mut empty, "20250101").unwrap();
+        assert_eq!(empty["expired"], json!([]));
+        // 기준일이 없으면 옛 expired 를 남기지 않는다(미검사로 되돌린다).
+        let mut stale = json!({
+            "expired": [[1000, 0, 0, [2020, 1, 1], true]],
+            "expiry": {"targets": [{"art": 1000, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}
+        });
+        mark_expired(&mut stale, "").unwrap();
+        assert!(stale.get("expired").is_none(), "{stale}");
+        // 무효 기준일은 침묵 미검사가 아니라 오류다.
+        let mut v = json!({"expiry": {"targets": []}});
+        assert!(mark_expired(&mut v, "20261340").is_err());
+    }
+
+    #[test]
     fn load_files_sha_verifies_size_and_mtime_metadata() {
         let dir = mk_temp_dir("files_sha_meta");
         let xml = dir.join("law.xml");
@@ -19668,6 +19748,7 @@ mod tests {
         let mut exp_2026 = base_law.clone();
         exp_2026["file"] = Value::String("010203.xml".into());
         count_future_articles(&mut exp_2026, "20261219", false);
+        mark_expired(&mut exp_2026, "20261219").unwrap();
         assert_eq!(laws_2026, std_line(&exp_2026));
 
         // 2. 양성(기준일 변경 0-Diff): --date 20280101 로 재실행해도 동일 raw_pack 엔트리를 재사용하여 future 가 사라진 바이트 0-Diff 산출.
@@ -19687,6 +19768,7 @@ mod tests {
         let mut exp_2028 = base_law.clone();
         exp_2028["file"] = Value::String("010203.xml".into());
         count_future_articles(&mut exp_2028, "20280101", false);
+        mark_expired(&mut exp_2028, "20280101").unwrap();
         assert_eq!(laws_2028, std_line(&exp_2028));
 
         // 3. 음성(--doc 격리): --doc prec 빌드는 전체 AST raw_pack 을 절대 재사용하지 않고 klaw-xml(미스 경로)로 떨어져야 한다.
