@@ -2499,7 +2499,8 @@ fn snapshot_future_error(name: &str, snapshot: &str) -> Option<String> {
 }
 
 /// klaw-results 블록과 AUTO_KPI 스냅샷·수치의 정합성을 본다(P0-1).
-/// completed 는 스냅샷 날짜와 법령/자치법규 수가 완전 일치해야 하고, running 은
+/// completed 는 스냅샷 날짜가 AUTO_KPI 보다 오래되면 안 되고 같은 스냅샷이면
+/// 법령/자치법규 수가 완전 일치해야 하며(더 새로운 스냅샷은 각 구간 기준일 명시로 허용), running 은
 /// 기준일이 AUTO_KPI 보다 오래되지 않아야 하며, 두 상태 모두 기준일이 오늘(KST)보다
 /// 미래면 안 된다(running 은 한정어도 있어야 한다).
 fn check_results_consistency(
@@ -2538,21 +2539,23 @@ fn check_results_consistency(
     });
     match res.status {
         ResultsStatus::Completed => {
-            if res.snapshot_date != kpi_snap {
+            if res.snapshot_date < kpi_snap {
                 errs.push(format!(
-                    "{name}: klaw-results 스냅샷({})과 AUTO_KPI 스냅샷({})이 불일치(completed는 완전 일치 필요)",
+                    "{name}: klaw-results 스냅샷({})이 AUTO_KPI 스냅샷({})보다 오래됨(completed는 오래된 스냅샷 불가)",
                     res.snapshot_date, kpi_snap
                 ));
             }
             if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
                 errs.push(e);
             }
-            if let Some((law_k, ord_k)) = kpi_laws {
-                if res.law != law_k || res.ordin != ord_k {
+            if res.snapshot_date == kpi_snap {
+                if let Some((law_k, ord_k)) = kpi_laws {
+                    if res.law != law_k || res.ordin != ord_k {
                     errs.push(format!(
                         "{name}: klaw-results 법령·행정규칙 수({})·자치법규 수({})가 AUTO_KPI({law_k}·{ord_k}, 스냅샷 {kpi_snap})와 불일치(klaw-results 스냅샷 {})",
                         res.law, res.ordin, res.snapshot_date
-                    ));
+                        ));
+                    }
                 }
             }
         }
@@ -2631,16 +2634,16 @@ fn check_results_ready_for_corpus_sync(
     };
     match res.status {
         ResultsStatus::Completed => {
-            if res.snapshot_date != new_snapshot {
+            if res.snapshot_date.as_str() < new_snapshot {
                 return Err(format!(
-                    "{name}: corpus sync 로 AUTO_KPI 스냅샷이 {new_snapshot}가 되는데 klaw-results 스냅샷({})과 다름 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
+                    "{name}: corpus sync 로 AUTO_KPI 스냅샷이 {new_snapshot}가 되는데 klaw-results 스냅샷({})이 더 오래됨 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
                     res.snapshot_date
                 ));
             }
             if let Some(e) = snapshot_future_error(name, &res.snapshot_date) {
                 return Err(format!("{e} — 쓰지 않음"));
             }
-            if res.law != new_law || res.ordin != new_ordin {
+            if res.snapshot_date == new_snapshot && (res.law != new_law || res.ordin != new_ordin) {
                 return Err(format!(
                     "{name}: corpus sync 새 AUTO_KPI 법령 수({new_law}·{new_ordin}, 스냅샷 {new_snapshot})와 klaw-results 수치({}·{}, 스냅샷 {})가 다름 — 동일 스냅샷 metrics로 klaw-results를 함께 재렌더해야 함",
                     res.law, res.ordin, res.snapshot_date
@@ -5170,18 +5173,24 @@ mod tests {
         let errs = check_repo(&root);
         assert!(errs.is_empty(), "positive fixture errors: {errs:?}");
 
-        // 음성: completed 인데 날짜 불일치 → 실패, 두 날짜 모두 에러에 포함
+        // 양성: completed 인데 AUTO_KPI보다 새 스냅샷 → 오류 없음(#1203, 기준일 명시)
+        let newer = results_fixture_ko("코퍼스 빌드 완료", "2026-12-18", 21, 11);
+        fs::write(&ko, &newer).unwrap();
+        let errs = check_repo(&root);
+        assert!(errs.is_empty(), "newer completed errors: {errs:?}");
+
+        // 음성: completed 인데 AUTO_KPI보다 오래된 스냅샷 → 실패, 두 날짜 모두 에러에 포함
         let bad_date = ok.replace(
             "입력 스냅샷 기준일: **2026-12-09** · 상태: **코퍼스 빌드 완료**",
-            "입력 스냅샷 기준일: **2026-12-10** · 상태: **코퍼스 빌드 완료**",
+            "입력 스냅샷 기준일: **2026-12-08** · 상태: **코퍼스 빌드 완료**",
         );
         assert_ne!(bad_date, ok);
         fs::write(&ko, &bad_date).unwrap();
         let errs = check_repo(&root);
         assert!(
-            errs.iter().any(|e| e.contains("klaw-results 스냅샷(2026-12-10)")
+            errs.iter().any(|e| e.contains("klaw-results 스냅샷(2026-12-08)")
                 && e.contains("AUTO_KPI 스냅샷(2026-12-09)")
-                && e.contains("불일치")),
+                && e.contains("보다 오래됨")),
             "{errs:?}"
         );
 
