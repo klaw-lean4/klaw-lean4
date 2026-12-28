@@ -2694,7 +2694,10 @@ fn effective_ymd8(v: Option<&Value>) -> Option<String> {
 /// 둘 다 판정 불가면 표시하지 않는다(모름을 시행 전으로 단정 금지).
 /// 기준일이 비었거나 무효면 옛 표시를 모두 지운다(재투입된 stale 표시 제거).
 pub fn mark_future_articles(law: &mut Value, eff_date: &str, is_ctx: bool) -> i64 {
-    let basis = if valid_ymd8(eff_date) { Some(eff_date) } else { None };
+    // 기준일도 시행일과 같은 정규화(구분자·전각 숫자)를 거친다. 정규화 없이
+    // 판정하면 비정규 기준일이 침묵 all-clear 가 된다 (PR #1218 NB-1).
+    let basis_digits = ascii_decimal_digits(eff_date);
+    let basis = if valid_ymd8(&basis_digits) { Some(basis_digits.as_str()) } else { None };
     let law_eff = effective_ymd8(law.get("effective"));
     let mut n_future = 0i64;
     if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
@@ -2829,6 +2832,16 @@ mod tests {
         let (out2, n2) = inject_file_and_future_flags(law2, "y.xml", "20260601", false);
         assert!(out2["articles"].as_array().unwrap().iter().all(|a| a.get("future").is_none()), "{out2}");
         assert_eq!(n2, 0);
+        // 비정규 기준일(구분자·전각)도 시행일과 같은 정규화로 판정한다 (NB-1).
+        for basis in ["2026-06-01", "２０２６０６０１"] {
+            let law_b = json!({
+                "id": "004", "effective": "20260101",
+                "articles": [{"no": "1", "effective": "20270101"}]
+            });
+            let (out_b, n_b) = inject_file_and_future_flags(law_b, "z.xml", basis, false);
+            assert_eq!(out_b["articles"][0]["future"], true, "basis={basis}");
+            assert_eq!(n_b, 1);
+        }
         // expired 는 기준일 파생 동적 필드라 팩에 남기지 않는다.
         let law3 = json!({"id": "003", "expired": [[1000, 0, 0, [2020, 1, 1], true]], "articles": []});
         assert!(strip_dynamic_fields(&law3).get("expired").is_none());

@@ -77,6 +77,8 @@ target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no
 - `expired`는 `expiry`가 있고 기준일이 있을 때 검사 결과로 항상 남는다(지난 기한이 없으면
   `passed=false` 행 또는 빈 배열). 키 부재는 미검사다. `expiry.targets` 좌표
   (`art`·`para`·`item`)가 없거나 모양이 어긋나면 0으로 접지 않고 오류로 멈춘다.
+  좌표는 소비자(`expired` 행 파서)와 같은 i64 범위 계약이며, 초과 좌표도 침묵 접힘이
+  아니라 명시 오류다.
 
 ## 파싱 캐시 (`_parse_cache.pkl`)
 
