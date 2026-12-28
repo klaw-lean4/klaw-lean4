@@ -1298,6 +1298,37 @@ mod tests {
         assert!(!rels.iter().any(|r| r.contains("p000")), "{rels:?}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("p000"), "{warnings:?}");
+        // 루트 단계 비활성 샤드 잔재(`shards: []`, #1219 NB-2): 루트 바로 아래에서도 수집하지 않고
+        // 별칭 경고도 남기지 않으며, 루트 자신의 산출물만 수집한다.
+        fs::write(root.join("summary.json"), r#"{"shards": []}"#).unwrap();
+        fs::write(root.join("faults.jsonl"), "{}
+").unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&root, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(rels, vec!["faults.jsonl".to_string()], "{rels:?}");
+        assert!(
+            warnings.is_empty(),
+            "root-stage inactive shard leftovers must not emit alias warnings: {warnings:?}"
+        );
+        // 루트 단계 비활성 + 정규 표기 없는 별칭만(`p0` + `p000`)일 때도 경고가 0건이어야 한다.
+        fs::remove_dir_all(root.join("p00")).unwrap();
+        fs::remove_dir_all(root.join("p01")).unwrap();
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(root.join("p0/faults.jsonl"), "{}
+").unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&root, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(rels, vec!["faults.jsonl".to_string()], "{rels:?}");
+        assert!(
+            warnings.is_empty(),
+            "root-stage inactive ambiguous aliases must not emit alias warnings: {warnings:?}"
+        );
         let _ = fs::remove_dir_all(&root);
 
         // 정규 표기 없는 별칭 중복(p0·p000)은 둘 다 제외하고 p01만 남긴다 (#870 NB-2).
