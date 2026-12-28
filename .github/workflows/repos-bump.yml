@@ -53,21 +53,25 @@ jobs:
 
           ## 4. Silent-Bug Checklist
 
-          - Only formal release tags (`vX.Y.Z`) are candidates; prerelease, date, leading-zero, uppercase, and hierarchical tags are excluded.
+          - Only formal release tags (`vX.Y.Z`, ASCII digits only) are candidates; prerelease, date, leading-zero, uppercase, hierarchical, and non-ASCII-digit tags are excluded.
           - Latest tag is picked by version tuple comparison, not lexicographic order.
           - Annotated tags record the peeled `^{}` commit SHA; lightweight tags record the tag commit SHA.
           - A repo with no release-tag candidates keeps its existing pin.
-          - A recorded `rev` that is not a 40-char hex commit SHA fails the bump without changing the lock.
+          - A recorded `rev` that is not a 40-char hex SHA fails the bump without changing the lock.
+          - Each selected tag ref is fetched and peeled to a commit object; a blob/tree tag or a rev that is not the tagged commit fails the bump without changing the lock.
+          - A latest release older than the current pin is a downgrade and fails the bump without changing the lock.
+          - The lock is written via a temporary file, fsync, and atomic rename (INV-07).
 
           ## 5. Verification Evidence
 
-          - `python3 tests/test_repos_bump.py` covers peeled/lightweight selection, version ordering, zero-candidate pin retention, and rev validation (run by `scripts/check.sh`).
+          - `python3 tests/test_repos_bump.py` covers peeled/lightweight selection, version ordering, non-ASCII digit exclusion, commit-object verification against a real git repository, downgrade refusal, zero-candidate pin retention, rev validation, and atomic lock writes (run by `scripts/check.sh`).
           - Review the `repos.lock.json` diff in this PR against each repo's release tags before merging.
 
           ## 6. Security / Mention Clean
 
           No secrets, private paths, or internal addresses in this PR. No mentions.
           EOF
+          printf '\n- Bump commit: %s\n' "$(git rev-parse HEAD)" >> "$BODY_FILE"
           gh pr create --base develop --head "$BRANCH" \
             --title "chore(deps): bump repos.lock.json" \
             --body-file "$BODY_FILE" \
