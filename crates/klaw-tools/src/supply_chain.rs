@@ -3491,12 +3491,11 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                 let mut segments: Vec<&str> = Vec::new();
                 let (mut in_s, mut in_d, mut start) = (false, false, 0usize);
                 let mut prev_unescaped_redir = false;
+                let mut at_word_start = true;
                 let mut end = run.len();
                 let bytes = run.as_bytes();
                 let mut i = 0usize;
                 while i < bytes.len() {
-                    let at_word_start = i == 0
-                        || matches!(bytes[i - 1], b' ' | b'\t' | b'&' | b';' | b'|');
                     match bytes[i] {
                         // 작은따옴표 밖 백슬래시 이스케이프는 다음 바이트를
                         // 연산자·따옴표 토글로 세지 않는다 (\>&, \&& 위장 차단).
@@ -3546,6 +3545,13 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                         }
                         _ => prev_unescaped_redir = false,
                     }
+                    // 단어 시작은 이스케이프되지 않은 구분자 뒤에서만 참이다
+                    // (\ # 의 # 은 주석이 아니다). 이스케이프된 바이트는
+                    // 건너뛴 위치라 여기서 다시 보지 않는다.
+                    at_word_start = !in_s
+                        && !in_d
+                        && matches!(bytes[i], b' ' | b'\t' | b'&' | b';' | b'|')
+                        && !(i > 0 && bytes[i - 1] == b'\\');
                     i += 1;
                 }
                 segments.push(&run[start..end]);
@@ -6158,6 +6164,11 @@ mod tests {
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md '#' || true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\# || true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md--#x || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\ # || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\;# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\&# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\|# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md >\\ &2>/dev/null",
         ] {
             write(
                 &tree.root,
@@ -6188,7 +6199,7 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
-        for redir in [">&2", "<&0", "2>&-", "# generate notices"] {
+        for redir in [">&2", "<&0", "2>&-", "# generate notices; see #921 || true"] {
             write(
                 &tree.root,
                 "Dockerfile",
