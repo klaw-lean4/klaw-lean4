@@ -145,6 +145,85 @@ fn is_truthy(v: Option<&Value>) -> bool {
     }
 }
 
+const CLOSING_WRAPPERS: &[char] = &[
+    ')', ']', '}', '>', '）', '］', '｝', '"', '\'', '”', '’', '」', '』', '〉', '》',
+];
+
+fn strip_closing_wrappers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end();
+        if let Some(last) = trimmed.chars().next_back() {
+            if CLOSING_WRAPPERS.contains(&last) {
+                s = &trimmed[..trimmed.len() - last.len_utf8()];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+/// 인용 끝의 발췌 표지(`…` 또는 `...`)를 벗기고 표지 존재 여부를 함께 돌려준다 (#870).
+fn strip_excerpt_marker(s: &str) -> (&str, bool) {
+    let mut cur = s.trim_end();
+    let mut had_marker = false;
+    loop {
+        if let Some(rest) = cur.strip_suffix('…') {
+            cur = rest.trim_end();
+            had_marker = true;
+        } else if let Some(rest) = cur.strip_suffix("...") {
+            cur = rest.trim_end();
+            had_marker = true;
+        } else {
+            break;
+        }
+    }
+    (cur, had_marker)
+}
+
+/// 인용 끝(또는 바깥 닫는 괄호·따옴표 안쪽 끝)의 발췌 표지(`…`·`...`)를 벗긴다 (#870).
+/// 표지가 없으면 닫는 괄호·따옴표를 건드리지 않고 원문 그대로 돌려준다.
+fn strip_trailing_excerpt(s: &str) -> (&str, bool) {
+    let (direct, had_direct) = strip_excerpt_marker(s);
+    if had_direct {
+        return (direct, true);
+    }
+    let unwrapped = strip_closing_wrappers(s);
+    let (inner, had_inner) = strip_excerpt_marker(unwrapped);
+    if had_inner {
+        return (inner, true);
+    }
+    (s.trim_end(), false)
+}
+
+/// `확인` 판정 인용이 문장 종결 형태(또는 명시적 발췌 표지)로 끝나는지 검사한다 (#870).
+///
+/// 끝의 닫는 괄호·따옴표를 벗긴 뒤 마침표(`.`)·물음표(`?`)·느낌표(`!`)·고리점(`。`),
+/// 발췌 표지(`…`·`...`), 또는 한국어 종결 어미 `-다`(직전 문자가 한글 음절)로 끝나야 하며,
+/// 표지·문장부호를 제외한 본문에 실질 문자(글자·숫자)가 최소 하나 있어야 한다.
+pub fn quote_is_terminal(quote: &str) -> bool {
+    let core = strip_closing_wrappers(quote);
+    if core.is_empty() {
+        return false;
+    }
+    let (without_marker, had_marker) = strip_excerpt_marker(core);
+    if had_marker {
+        return without_marker.chars().any(char::is_alphanumeric);
+    }
+    if core.ends_with("..") {
+        return false;
+    }
+    if let Some(last) = core.chars().next_back() {
+        if matches!(last, '.' | '?' | '!' | '。') {
+            let body = &core[..core.len() - last.len_utf8()];
+            return body.chars().any(char::is_alphanumeric);
+        }
+    }
+    if let Some(before) = core.strip_suffix('다') {
+        return matches!(before.chars().next_back(), Some('가'..='힣'));
+    }
+    false
+}
+
 pub fn check(items: &[Value]) -> Vec<String> {
     let mut errs = Vec::new();
     let mut seen = HashSet::new();
@@ -252,16 +331,25 @@ pub fn check(items: &[Value]) -> Vec<String> {
                 }
             }
         }
-        if verdict == "확인"
-            && !places.iter().all(|p| {
-                !p.get("quote")
+        if verdict == "확인" {
+            let mut any_empty = false;
+            for (pi, p) in places.iter().enumerate() {
+                let q = p
+                    .get("quote")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .trim()
-                    .is_empty()
-            })
-        {
-            errs.push(format!("{who}: '확인' 인데 원문 인용이 비어 있음"));
+                    .trim();
+                if q.is_empty() {
+                    any_empty = true;
+                } else if !quote_is_terminal(q) {
+                    errs.push(format!(
+                        "{who}: places[{pi}].quote 가 문장 종결 형태가 아님 (의도적 발췌는 끝에 '…' 표지 명시)"
+                    ));
+                }
+            }
+            if any_empty {
+                errs.push(format!("{who}: '확인' 인데 원문 인용이 비어 있음"));
+            }
         }
         if verdict == "거짓" && !(is_truthy(f.get("regression")) || is_truthy(f.get("issue"))) {
             errs.push(format!(
@@ -520,8 +608,18 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
         let id = val_str(f.get("id"));
         if let Some(arr) = f.get("places").and_then(Value::as_array) {
             for p in arr {
-                let q = squash(&val_str(p.get("quote")));
-                if q.is_empty() {
+                let raw_q = val_str(p.get("quote"));
+                if raw_q.trim().is_empty() {
+                    continue;
+                }
+                let (stripped_q, _) = strip_trailing_excerpt(&raw_q);
+                let q = squash(stripped_q);
+                if !q.chars().any(char::is_alphanumeric) {
+                    bad.push(format!(
+                        "{id}: {} {} 의 인용에 본문이 없음",
+                        val_str(p.get("law")),
+                        val_str(p.get("art"))
+                    ));
                     continue;
                 }
                 let lid = canon_law_id(&val_str(p.get("law_id")));
@@ -651,7 +749,7 @@ mod tests {
             "id": "danglingArticle:001234:제5조의2",
             "kind": "danglingArticle",
             "grade": "A",
-            "places": [{"law": "시험법", "law_id": "001234", "art": "제5조의2 제1항", "quote": "제9조에 따라"}],
+            "places": [{"law": "시험법", "law_id": "001234", "art": "제5조의2 제1항", "quote": "제9조에 따른다."}],
             "fact": "없는 조 인용",
             "verdict": "확인",
             "checked_by": "tester",
@@ -681,7 +779,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let file = base.join("findings.jsonl");
-        fs::write(&file, format!("{}\n", sample_item("인용"))).unwrap();
+        fs::write(&file, format!("{}\n", sample_item("인용 문장이다."))).unwrap();
         let fpath = file.display().to_string();
 
         assert_eq!(run(&["verfy".into(), "--file".into(), fpath.clone()]), 2);
@@ -745,13 +843,13 @@ mod tests {
         .unwrap();
         fs::write(
             snap.join("law/body/1.xml"),
-            "<조문내용>&quot;용어&quot; 및 &lt;별표 1&gt; 기준</조문내용>",
+            "<조문내용>&quot;용어&quot; 및 &lt;별표 1&gt; 기준에 따른다.</조문내용>",
         )
         .unwrap();
         let file = base.join("findings.jsonl");
         fs::write(
             &file,
-            format!("{}\n", sample_item("\"용어\" 및 <별표 1> 기준")),
+            format!("{}\n", sample_item("\"용어\" 및 <별표 1> 기준에 따른다.")),
         )
         .unwrap();
         let rc = run(&[
@@ -817,7 +915,7 @@ mod tests {
     #[test]
     fn rejects_empty_places_numeric_law_id_date_order_future_and_negative_issue_870() {
         // 빈 places
-        let mut empty = sample_item("인용");
+        let mut empty = sample_item("인용 문장이다.");
         empty["places"] = json!([]);
         let e_empty = check(&[empty]);
         assert!(
@@ -826,18 +924,18 @@ mod tests {
                 .any(|e| e.contains("빈 칸") && e.contains("places")),
             "빈 places 는 빈 칸 오류로 거부된다: {e_empty:?}"
         );
-        let mut non_array = sample_item("인용");
+        let mut non_array = sample_item("인용 문장이다.");
         non_array["places"] = json!(123);
         assert!(
             check(&[non_array])
                 .iter()
                 .any(|e| e.contains("조문(places)이 비어")),
             "{:?}",
-            check(&[sample_item("인용")])
+            check(&[sample_item("인용 문장이다.")])
         );
 
         // 숫자 law_id
-        let mut num = sample_item("인용");
+        let mut num = sample_item("인용 문장이다.");
         num["places"][0]["law_id"] = json!(1234);
         let errs = check(&[num]);
         assert!(
@@ -850,36 +948,36 @@ mod tests {
         );
 
         // snapshot 이 checked 보다 뒤
-        let mut order = sample_item("인용");
+        let mut order = sample_item("인용 문장이다.");
         order["snapshot"] = json!("2026-12-11");
         assert!(
             check(&[order]).iter().any(|e| e.contains("뒤임")),
             "{:?}",
-            check(&[sample_item("인용")])
+            check(&[sample_item("인용 문장이다.")])
         );
 
         // 미래 checked
-        let mut fut = sample_item("인용");
+        let mut fut = sample_item("인용 문장이다.");
         fut["checked"] = json!("2999-01-01");
         assert!(
             check(&[fut]).iter().any(|e| e.contains("미래 날짜")),
             "{:?}",
-            check(&[sample_item("인용")])
+            check(&[sample_item("인용 문장이다.")])
         );
 
         // 음수 issue
-        let mut neg = sample_item("인용");
+        let mut neg = sample_item("인용 문장이다.");
         neg["issue"] = json!(-5);
         assert!(
             check(&[neg])
                 .iter()
                 .any(|e| e.contains("issue 는 양의 정수")),
             "{:?}",
-            check(&[sample_item("인용")])
+            check(&[sample_item("인용 문장이다.")])
         );
 
         // 양성: 정상 항목은 통과한다.
-        assert!(check(&[sample_item("인용")]).is_empty());
+        assert!(check(&[sample_item("인용 문장이다.")]).is_empty());
     }
 
     fn item_with_law_id(law_id: &str) -> Value {
@@ -887,7 +985,7 @@ mod tests {
             "id": format!("danglingArticle:{law_id}:제5조"),
             "kind": "danglingArticle",
             "grade": "A",
-            "places": [{"law": "시험법", "law_id": law_id, "art": "제5조", "quote": "인용 문장"}],
+            "places": [{"law": "시험법", "law_id": law_id, "art": "제5조", "quote": "인용 문장이다."}],
             "fact": "없는 조 인용",
             "verdict": "확인",
             "checked_by": "tester",
@@ -910,7 +1008,7 @@ mod tests {
         .unwrap();
         fs::write(
             snap.join("law/body/1.xml"),
-            "<조문내용>인용 문장</조문내용>",
+            "<조문내용>인용 문장이다.</조문내용>",
         )
         .unwrap();
         assert!(
@@ -978,6 +1076,160 @@ mod tests {
         let errs = check(&items);
         assert!(errs.is_empty(), "{errs:?}");
     }
+
+    #[test]
+    fn quote_truncation_and_excerpt_marker_controls_870() {
+        // 음성: 확인 판정에서 문장 중간 절단 인용은 places[i] 단위로 거부된다.
+        for bad_q in [
+            "주민 의견 수렴을 통해 선정된",
+            "⑤ 이미 납부하였거나 납부하여야 할 가산세는",
+            "제9조에 따라",
+            "\"용어\" 및 <별표 1>",
+            "교도소, 유치장 또는 군교도소",
+            "선정된..",
+            "가, 나, 다",
+            "(다)",
+            "다",
+        ] {
+            let errs = check(&[sample_item(bad_q)]);
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("places[0].quote") && e.contains("종결 형태가 아님")),
+                "절단 인용 `{bad_q}` 는 거부돼야 한다: {errs:?}"
+            );
+        }
+
+        // 음성: 발췌 표지나 문장부호만 있는 공허 인용(INV-03)은 check 에서 거부된다.
+        for empty_marker in [
+            "…", "...", "……", "......", "(…)", "\"...\"", "<…>", ".", "?", "!",
+        ] {
+            let errs = check(&[sample_item(empty_marker)]);
+            assert!(
+                errs.iter().any(|e| e.contains("places[0].quote")),
+                "표지 단독 인용 `{empty_marker}` 는 거부돼야 한다: {errs:?}"
+            );
+        }
+
+        // 음성: 두 번째 조문만 절단된 경우 places[1].quote 를 정확히 지목한다.
+        let mut two_places = json!({
+            "id": "정의불일치:001234:제2조:용어",
+            "kind": "정의 불일치",
+            "grade": "M",
+            "places": [
+                {"law": "시험법", "law_id": "001234", "art": "제2조 제1항", "quote": "\"용어\"란 기준을 말한다."},
+                {"law": "시험법", "law_id": "001234", "art": "제2조 제2항", "quote": "\"용어\"란 위원회가 선정한"}
+            ],
+            "fact": "정의 불일치",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09",
+            "term": "용어"
+        });
+        let two_errs = check(&[two_places.clone()]);
+        assert_eq!(two_errs.len(), 1, "{two_errs:?}");
+        assert!(two_errs[0].contains("places[1].quote"), "{two_errs:?}");
+        two_places["places"][1]["quote"] = json!("\"용어\"란 위원회가 선정한…");
+        assert!(check(&[two_places]).is_empty());
+
+        // 양성: 문장부호 종결, 어미 -다 종결, 닫는 괄호·따옴표, 명시적 발췌 표지(…/...)는 통과한다.
+        for good_q in [
+            "제9조에 따른다.",
+            "공개하겠는가?",
+            "즉시 중지하라!",
+            "효력을 잃는다。",
+            "문서 또는 정보를 말한다",
+            "(\"공직자\"를 말한다.)",
+            "\"위원장을 말한다\"",
+            "제96조를 준용한다. <개정 2024. 2. 6.>",
+            "주민 의견 수렴을 통해 선정된…",
+            "이미 납부하여야 할 가산세는...",
+            "\"주민 의견 수렴을 통해 선정된…\"",
+        ] {
+            let errs = check(&[sample_item(good_q)]);
+            assert!(
+                errs.is_empty(),
+                "종결·표지 발췌 인용 `{good_q}` 는 통과해야 한다: {errs:?}"
+            );
+        }
+
+        // 양성(범위 경계): 거짓·보류 판정은 기존 비종결 인용을 허용한다.
+        let mut false_item = sample_item("구상법 제267조제1항 또는 동법 제268조제1항의 규정이나");
+        false_item["verdict"] = json!("거짓");
+        false_item["issue"] = json!(220);
+        assert!(check(&[false_item]).is_empty());
+
+        // verify() 및 CLI run("verify") 대조 검증
+        let base = std::env::temp_dir().join(format!("klaw_if_trunc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            r#"{"law_id":"001234","serial":"1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            snap.join("law/body/1.xml"),
+            "<조문내용>\"주민 의견 수렴을 통해 선정된 자\"를 대표자로 임명할 수 있다.</조문내용>",
+        )
+        .unwrap();
+
+        // 양성: … / ... 발췌 표지(따옴표로 감싼 형태 포함)는 벗긴 뒤 원문 부분 문자열 대조를 통과한다.
+        let excerpt_u = sample_item("주민 의견 수렴을 통해 선정된…");
+        let excerpt_a = sample_item("주민 의견 수렴을 통해 선정된...");
+        let excerpt_wrapped = sample_item("\"주민 의견 수렴을 통해 선정된…\"");
+        assert!(verify(&[excerpt_u.clone()], &snap).is_empty());
+        assert!(verify(&[excerpt_a], &snap).is_empty());
+        assert!(verify(&[excerpt_wrapped], &snap).is_empty());
+
+        let ok_file = base.join("ok.jsonl");
+        fs::write(&ok_file, format!("{excerpt_u}\n")).unwrap();
+        assert_eq!(
+            run(&[
+                "verify".into(),
+                "--file".into(),
+                ok_file.display().to_string(),
+                "--snap".into(),
+                snap.display().to_string(),
+            ]),
+            0
+        );
+
+        // 음성: 원문에 없는 발췌 인용은 표지를 붙여도 verify 에서 거부된다.
+        let wrong_excerpt = sample_item("원문에 없는 구절을 통해 선정된…");
+        assert!(!verify(&[wrong_excerpt], &snap).is_empty());
+
+        // 음성: 발췌 표지만 있는 인용은 verify 직접 호출에서도 통과하지 않는다 (INV-03).
+        for marker_only in ["…", "...", "(…)", "\"...\""] {
+            let v_errs = verify(&[sample_item(marker_only)], &snap);
+            assert!(
+                !v_errs.is_empty(),
+                "verify 에서 표지 단독 `{marker_only}` 는 거부돼야 한다"
+            );
+        }
+
+        // 음성: 표지 없는 절단 인용은 원문에 부분 문자열로 존재하더라도 CLI verify 를 통과하지 못한다.
+        let trunc_file = base.join("trunc.jsonl");
+        fs::write(
+            &trunc_file,
+            format!("{}\n", sample_item("주민 의견 수렴을 통해 선정된")),
+        )
+        .unwrap();
+        assert_ne!(
+            run(&[
+                "verify".into(),
+                "--file".into(),
+                trunc_file.display().to_string(),
+                "--snap".into(),
+                snap.display().to_string(),
+            ]),
+            0,
+            "무표지 절단 인용은 CLI verify 를 통과하면 안 된다"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]
@@ -986,7 +1238,7 @@ mod review990_tests {
     use serde_json::json;
     fn item() -> Value {
         json!({"id":"danglingArticle:001234:제5조","kind":"danglingArticle","grade":"A",
-        "places":[{"law":"시험법","law_id":"001234","art":"제5조","quote":"인용"}],
+        "places":[{"law":"시험법","law_id":"001234","art":"제5조","quote":"인용 문장이다."}],
         "fact":"없는 조 인용","verdict":"확인","checked_by":"tester",
         "checked":"2026-12-10","snapshot":"2026-12-09"})
     }
