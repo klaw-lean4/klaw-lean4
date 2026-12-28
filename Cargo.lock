@@ -358,7 +358,7 @@ version = "0.1.0"
 dependencies = [
  "klaw-norm",
  "klaw-xml",
- "md-5 0.11.0",
+ "md-5",
  "rayon",
  "regex",
  "sha2 0.11.3",
@@ -367,10 +367,10 @@ dependencies = [
 [[package]]
 name = "klaw-norm"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-verify?tag=v0.1.3#60a434d33b8c0e200b733f36f38eb2e534e3bfdd"
+source = "git+https://github.com/klaw-lean4/klaw-verify?tag=v0.1.4#f8fb7c6a48e40676f8d0e87fb49cf43138aabe1f"
 dependencies = [
  "klaw-xml",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-integer",
  "num-rational",
  "num-traits",
@@ -378,7 +378,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -423,18 +423,18 @@ dependencies = [
 [[package]]
 name = "klaw-xml"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1#a7d80a264507d6d41f9cc3a501ed2f58f3a134d3"
+source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.2#56ebb41eae952d42adcde595e48136a0c34a7a93"
 dependencies = [
  "encoding_rs",
  "klaw-spec",
- "md-5 0.10.6",
+ "md-5",
  "quick-xml",
  "rayon",
  "regex",
  "roxmltree",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -451,7 +451,7 @@ dependencies = [
  "hashbrown 0.15.5",
  "klaw-spec",
  "ksem-earley",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-rational",
  "num-traits",
  "rayon",
@@ -465,16 +465,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest 0.10.7",
-]
 
 [[package]]
 name = "md-5"
@@ -519,6 +509,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,7 +539,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
 ]
@@ -576,9 +576,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.37.5"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
 ]
@@ -649,9 +649,12 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "roxmltree"
-version = "0.20.0"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rustc-hash"
