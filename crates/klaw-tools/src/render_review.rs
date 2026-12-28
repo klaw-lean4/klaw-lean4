@@ -90,9 +90,48 @@ fn md_inline(s: &str) -> String {
 }
 
 fn is_shard_dir(dir: &Path) -> bool {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let b = name.as_bytes();
-    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::ir_metrics::shard_index)
+        .is_some()
+}
+
+/// 같은 부모 아래 같은 번호의 샤드 별칭(`p00`·`p000`) 중 수집에서 뺄 폴더.
+/// 함께 수집하면 같은 발견이 카드로 두 번 나온다 (#870, INV-02).
+fn shard_alias_drops(dirs: &[PathBuf], warnings: &mut Vec<String>) -> HashSet<PathBuf> {
+    let mut by_index: std::collections::BTreeMap<u64, Vec<PathBuf>> = Default::default();
+    for d in dirs {
+        if let Some(idx) = d
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::ir_metrics::shard_index)
+        {
+            by_index.entry(idx).or_default().push(d.clone());
+        }
+    }
+    let mut drops = HashSet::new();
+    for (idx, mut group) in by_index {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort();
+        let canon = crate::ir_metrics::canonical_shard_name(idx);
+        let kept = group
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(canon.as_str()))
+            .cloned();
+        for p in &group {
+            if Some(p) != kept.as_ref() {
+                warnings.push(format!(
+                    "{}번 샤드 별칭 폴더를 수집에서 뺌: {}",
+                    idx,
+                    p.display()
+                ));
+                drops.insert(p.clone());
+            }
+        }
+    }
+    drops
 }
 
 /// 부모 폴더의 `summary.json` 이 샤드 빌드라고 말할 때만 `p00..` 샤드를 수집한다.
@@ -167,8 +206,16 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
     let mut queue: Vec<(PathBuf, usize)> = Vec::new();
     match fs::read_dir(root) {
         Ok(rd) => {
-            for ent in rd.flatten() {
-                let p = ent.path();
+            let top_dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            let drops = shard_alias_drops(&top_dirs, warnings);
+            for p in top_dirs {
+                if drops.contains(&p) {
+                    continue;
+                }
                 if p.is_dir() {
                     // 최상위에도 하위와 같은 제외 규칙을 적용한다 (#870).
                     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -211,7 +258,14 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
         };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
+        let drops = shard_alias_drops(
+            &entries.iter().filter(|p| p.is_dir()).cloned().collect::<Vec<_>>(),
+            warnings,
+        );
         for p in entries {
+            if drops.contains(&p) {
+                continue;
+            }
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -1189,6 +1243,27 @@ mod tests {
             "{:?}",
             rels(&dir)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn alias_shard_dirs_are_not_collected_twice_870() {
+        let dir = tmp("alias870");
+        let ordin = dir.join("ordin");
+        for shard in ["p00", "p000", "p01"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("faults.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(
+            ordin.join("summary.json"),
+            "{\"shards\": [\"p00\", \"p01\"]}",
+        )
+        .unwrap();
+        let rels: Vec<String> = candidate_files(&dir).into_iter().map(|(r, _)| r).collect();
+        assert!(rels.iter().any(|r| r.contains("p00")), "{rels:?}");
+        assert!(rels.iter().any(|r| r.contains("p01")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("p000")), "{rels:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

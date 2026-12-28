@@ -386,7 +386,16 @@ pub fn find_targets(spec: &str, meta: &BTreeMap<String, SliceLawMeta>) -> Result
 }
 
 fn is_shard_dir_name(s: &str) -> bool {
-    s.len() >= 3 && s.starts_with('p') && s[1..].chars().all(|c| c.is_ascii_digit())
+    shard_index(s).is_some()
+}
+
+/// 샤드 폴더 이름의 번호. `p00`·`p000` 은 같은 0번 샤드의 별칭이다 (#870).
+fn shard_index(s: &str) -> Option<u64> {
+    let rest = s.strip_prefix('p')?;
+    if rest.len() < 2 || rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 /// 자치법규 샤드 빌드(`OUT/ordin` 또는 `OUT/ordin/pNN`)이면 모든 샤드 폴더로 넓힌다 (`#261`).
@@ -417,6 +426,20 @@ pub fn shard_bases(base: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     have.sort();
+    // 같은 번호의 별칭 폴더(p00·p000)를 둘 다 기준으로 쓰면 문서가 이중 집계된다 (#870, INV-02).
+    let mut seen_index: BTreeMap<u64, &str> = BTreeMap::new();
+    for name in &have {
+        if let Some(idx) = shard_index(name) {
+            if let Some(prev) = seen_index.insert(idx, name) {
+                return Err(format!(
+                    "{} 에 같은 샤드 번호의 별칭 폴더가 둘 이상입니다: {}, {} — 하나를 지우거나 이름을 바꾸세요",
+                    top.display(),
+                    prev,
+                    name
+                ));
+            }
+        }
+    }
     if have.is_empty() {
         return Ok(vec![abs]);
     }
@@ -1014,4 +1037,27 @@ pub fn run_slice(argv: &[String]) -> i32 {
     crate::insert_finished(&mut status, std::time::SystemTime::now());
     let _ = crate::write_bytes(&out_p.join("build_status.json"), &indent1(&status));
     final_rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_bases_rejects_alias_shard_dirs_870() {
+        let root = std::env::temp_dir().join(format!("klaw_slice_alias_870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+        for shard in ["p00", "p01"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("state.json"), "{}").unwrap();
+        }
+        assert_eq!(shard_bases(&ordin).unwrap().len(), 2);
+        // p000 은 p00 의 별칭이라 함께 기준으로 쓰면 이중 집계다.
+        fs::create_dir_all(ordin.join("p000")).unwrap();
+        fs::write(ordin.join("p000/state.json"), "{}").unwrap();
+        let err = shard_bases(&ordin).unwrap_err();
+        assert!(err.contains("p000"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -120,6 +120,20 @@ pub fn records(path: &Path) -> Option<Vec<Value>> {
     records_checked(path).ok().flatten()
 }
 
+/// 샤드 폴더 이름의 번호. `p00`·`p000`·`p0` 은 같은 0번 샤드의 별칭이다 (#870).
+pub(crate) fn shard_index(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix('p')?;
+    if rest.is_empty() || rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// 빌더가 쓰는 정규 샤드 표기 (`p00`..`p99`, 그 이상은 자리수 그대로).
+pub(crate) fn canonical_shard_name(idx: u64) -> String {
+    format!("p{idx:02}")
+}
+
 pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
     let mut found = BTreeMap::new();
     let Ok(rd) = fs::read_dir(out) else {
@@ -139,21 +153,53 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
             continue;
         }
         // 병합된 최상위 summary.json 이 있더라도 p00.. 샤드가 있으면 샤드별 conflicts.jsonl·lake.log 를 수집한다.
-        let mut shards = Vec::new();
+        let mut by_index: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
         if let Ok(sub) = fs::read_dir(&d) {
             for e in sub.flatten() {
                 let p = e.path();
                 if p.is_dir() {
-                    if let Some(sn) = p.file_name().and_then(|s| s.to_str()) {
-                        let b = sn.as_bytes();
-                        if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
-                            shards.push(p);
-                        }
+                    if let Some(idx) = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(shard_index)
+                    {
+                        by_index.entry(idx).or_default().push(p);
                     }
                 }
             }
         }
-        shards.sort();
+        // p00·p000·p0 은 같은 샤드의 별칭이라 함께 세면 이중 집계다 (#870, INV-02).
+        // 정규 표기(pNN)가 있으면 그것만 쓰고, 정규 표기가 없는 별칭 중복은
+        // 어느 쪽이 진짜인지 알 수 없어 둘 다 빼고 경고한다.
+        let mut shards = Vec::new();
+        for (idx, mut group) in by_index {
+            if group.len() == 1 {
+                shards.push(group.pop().unwrap());
+                continue;
+            }
+            group.sort();
+            let canon = canonical_shard_name(idx);
+            let kept = group
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(canon.as_str()))
+                .cloned();
+            eprintln!(
+                "[ir-metrics] 경고: {}번 샤드 별칭 폴더가 둘 이상임 ({}) — {}",
+                idx,
+                group
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                match &kept {
+                    Some(k) => format!("정규 표기 {}만 집계합니다", k.display()),
+                    None => "정규 표기가 없어 이 샤드를 집계에서 뺍니다".to_string(),
+                }
+            );
+            if let Some(k) = kept {
+                shards.push(k);
+            }
+        }
         if !shards.is_empty() {
             let top_summary = d.join("summary.json");
             let is_active_sharded = if top_summary.is_file() {
@@ -2281,6 +2327,44 @@ mod tests {
             "최상위 summary.json 손상 시 유효한 하위 샤드로 폴백해야 함"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn parts_alias_shards_are_not_double_counted_870() {
+        let root = std::env::temp_dir().join(format!("klaw_ir_alias_870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+        for shard in ["p00", "p000", "p01"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(
+                ordin.join(shard).join("summary.json"),
+                r#"{"laws":1,"refs":3}"#,
+            )
+            .unwrap();
+        }
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"laws":2,"refs":6,"shards":["p00","p01"]}"#,
+        )
+        .unwrap();
+        // p000 은 p00 의 별칭이라 따로 세지 않는다.
+        assert_eq!(
+            parts(&root).get("ordin"),
+            Some(&vec![ordin.join("p00"), ordin.join("p01")])
+        );
+        // 정규 표기 없는 별칭 중복(p0·p000)은 어느 쪽도 집계하지 않는다.
+        fs::remove_dir_all(ordin.join("p00")).unwrap();
+        fs::create_dir_all(ordin.join("p0")).unwrap();
+        fs::write(ordin.join("p0/summary.json"), r#"{"laws":1,"refs":3}"#).unwrap();
+        assert_eq!(parts(&root).get("ordin"), Some(&vec![ordin.join("p01")]));
+        // 별칭 하나만 있으면 그 샤드 자체이므로 집계한다.
+        fs::remove_dir_all(ordin.join("p0")).unwrap();
+        assert_eq!(
+            parts(&root).get("ordin"),
+            Some(&vec![ordin.join("p000"), ordin.join("p01")])
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
