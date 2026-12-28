@@ -3475,7 +3475,7 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
             // 배선으로 센다. echo/true 뒤에 문자열만 붙인 위장과 인라인
             // 주석 뒤 명령은 세지 않는다.
             // 백슬래시 줄연속을 합쳐 RUN 단계 전체를 한 줄로 본다.
-            let joined = df.replace("\\\n", " ");
+            let joined = df.replace("\r\n", "\n").replace("\\\n", " ");
             let wired = joined.lines().any(|l| {
                 let l = l.trim();
                 if l.starts_with('#') {
@@ -3501,7 +3501,9 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                         // 연산자·따옴표 토글로 세지 않는다 (\>&, \&& 위장 차단).
                         b'\\' if !in_s => {
                             prev_unescaped_redir = false;
-                            i += 1;
+                            at_word_start = false;
+                            i += 2;
+                            continue;
                         }
                         b'\'' if !in_d => {
                             in_s = !in_s;
@@ -3550,8 +3552,7 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                     // 건너뛴 위치라 여기서 다시 보지 않는다.
                     at_word_start = !in_s
                         && !in_d
-                        && matches!(bytes[i], b' ' | b'\t' | b'&' | b';' | b'|')
-                        && !(i > 0 && bytes[i - 1] == b'\\');
+                        && matches!(bytes[i], b' ' | b'\t' | b'&' | b';' | b'|');
                     i += 1;
                 }
                 segments.push(&run[start..end]);
@@ -6199,7 +6200,13 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
-        for redir in [">&2", "<&0", "2>&-", "# generate notices; see #921 || true"] {
+        for redir in [
+            ">&2",
+            "<&0",
+            "2>&-",
+            "# generate notices; see #921 || true",
+            "\\",
+        ] {
             write(
                 &tree.root,
                 "Dockerfile",
@@ -6210,6 +6217,16 @@ mod tests {
             );
             assert_eq!(check_root(&tree.root), Vec::<String>::new(), "{redir}");
         }
+        // Positive: CRLF 줄연속도 합쳐서 배선으로 인정한다 (패닉 금지).
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\r\n\
+                 RUN target/release/klaw-tools \\\r\n  license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\r\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 
     #[test]
