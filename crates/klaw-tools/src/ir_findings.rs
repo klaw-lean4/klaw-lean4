@@ -225,6 +225,8 @@ pub fn check(items: &[Value]) -> Vec<String> {
         let bad_place = places.iter().any(|p| {
             !(is_truthy(p.get("law"))
                 && matches!(p.get("law_id"), Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace))
+                // 숫자 art 는 make_id 가 읽지 못해 ID·중복 검사를 우회하므로 거부한다.
+                && matches!(p.get("art"), Some(Value::String(_)))
                 && p.get("art").and_then(art_code).is_some())
         });
         if bad_place {
@@ -950,6 +952,23 @@ mod tests {
         assert!(check(&[item_with_law_id("54332"), item_with_law_id("54333")]).is_empty());
         // 양성: 7자리 ID 는 6자리로 줄이지 않는다.
         assert!(check(&[item_with_law_id("2000984")]).is_empty());
+        // 정규폭 6자리와 7자리 비합침을 직접 고정한다 (폭 7·절단·값 기준 정규화 뮤턴트 사살).
+        assert_eq!(canon_law_id("54332"), "054332");
+        assert_eq!(canon_law_id("054332"), "054332");
+        assert_ne!(canon_law_id("054332"), canon_law_id("0054332"));
+        assert_ne!(canon_law_id("0123456"), canon_law_id("123456"));
+        assert_ne!(canon_law_id("2000984"), canon_law_id("000984"));
+        assert!(check(&[item_with_law_id("2000984"), item_with_law_id("000984")]).is_empty());
+        assert!(check(&[item_with_law_id("0123456"), item_with_law_id("123456")]).is_empty());
+        // 숫자 art 는 ID·중복 검사를 우회하므로 거부한다.
+        let mut numeric_art = item_with_law_id("54332");
+        numeric_art["places"][0]["art"] = json!(5000);
+        assert!(
+            check(&[numeric_art])
+                .iter()
+                .any(|e| e.contains("law, law_id(문자열), art(제N조…)")),
+            "숫자 art 는 거부돼야 한다"
+        );
     }
 
     #[test]
