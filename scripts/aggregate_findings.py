@@ -18,9 +18,26 @@ Usage:
 """
 import argparse
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+
+SENSITIVE = [
+    re.compile(r"\b(?:10(?:\.\d+){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2}"
+               r"|192\.168(?:\.\d+){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])"
+               r"(?:\.\d+){2})\b"),
+    re.compile(r"\.ts\.net\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"/(?:home|data|opt|srv|var)/[A-Za-z0-9_.-]+/"),
+    re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
+]
+
+
+def scan_sensitive(text):
+    return [m.group(0) for pat in SENSITIVE for m in pat.finditer(text)]
+
 
 CAVEAT = (
     "탐지 단위 기준 집계다. 범위 인용은 단위별로 펼쳐져 건수가 부풀 수 있고, "
@@ -30,7 +47,8 @@ CAVEAT = (
 
 
 def format_article(art, para, item):
-    """art is x1000-encoded (25000 -> 제25조, 19300 -> 제19조의3)."""
+    """art/item are x1000-encoded (25000 -> 제25조, 19003 -> 제19조의3,
+    item 1002 -> 제1호의2)."""
     if not art:
         return ""
     main, sub = divmod(int(art), 1000)
@@ -40,7 +58,10 @@ def format_article(art, para, item):
     if para:
         text += f"제{para}항"
     if item:
-        text += f"제{item}호"
+        i_main, i_sub = divmod(int(item), 1000)
+        text += f"제{i_main}호"
+        if i_sub:
+            text += f"의{i_sub}"
     return text
 
 
@@ -137,10 +158,18 @@ def render_md(summary, snapshot_date=None):
 
 def load_jsonl(path):
     rows = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for lineno, line in enumerate(
+            Path(path).read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
-        if line:
-            rows.append(json.loads(line))
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{lineno}: row is not a JSON object")
+        rows.append(row)
     return rows
 
 
@@ -155,22 +184,30 @@ def main():
     ap.add_argument("--out-md")
     args = ap.parse_args()
 
-    rows = load_jsonl(args.findings)
     try:
+        rows = load_jsonl(args.findings)
         summary = aggregate(rows, args.top_laws, args.examples_per_kind)
+        if args.citation_edges:
+            edges = load_jsonl(args.citation_edges)
+            if not edges:
+                raise ValueError(
+                    "no citation-edge rows: refusing vacuous count")
+            summary["citation_edges"] = len(edges)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     if args.snapshot_date:
         summary = {"snapshot_date": args.snapshot_date, **summary}
-    if args.citation_edges:
-        summary["citation_edges"] = len(load_jsonl(args.citation_edges))
-    Path(args.out_json).write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    out_json = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+    out_md = render_md(summary, args.snapshot_date) if args.out_md else ""
+    hits = scan_sensitive(out_json + out_md)
+    if hits:
+        print(f"sensitive patterns in aggregate output: {hits}",
+              file=sys.stderr)
+        return 1
+    Path(args.out_json).write_text(out_json, encoding="utf-8")
     if args.out_md:
-        Path(args.out_md).write_text(
-            render_md(summary, args.snapshot_date), encoding="utf-8")
+        Path(args.out_md).write_text(out_md, encoding="utf-8")
     print(f"wrote {args.out_json}: total={summary['total']} "
           f"laws={summary['laws_with_findings']} "
           f"kinds={len(summary['by_kind'])}")

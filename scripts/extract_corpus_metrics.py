@@ -43,7 +43,8 @@ PROBLEM_KEYS = ("label", "count")
 SENSITIVE = [
     re.compile(
         r"\b(?:10(?:\.\d+){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2}"
-        r"|192\.168(?:\.\d+){2})\b"
+        r"|192\.168(?:\.\d+){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])"
+        r"(?:\.\d+){2})\b"
     ),
     re.compile(r"\.ts\.net\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
@@ -99,9 +100,13 @@ def main():
         metrics["problems_by_type"] = project(
             summary.get("problems_by_type", []), PROBLEM_KEYS
         )
+    if args.citation_edges and not args.structural_findings:
+        print("--citation-edges requires --structural-findings",
+              file=sys.stderr)
+        return 1
     if args.structural_findings:
-        rows = aggregate_findings.load_jsonl(args.structural_findings)
         try:
+            rows = aggregate_findings.load_jsonl(args.structural_findings)
             summary = aggregate_findings.aggregate(rows)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
@@ -119,8 +124,16 @@ def main():
             "caveat": summary["caveat"],
         }
         if args.citation_edges:
-            metrics["findings_summary"]["citation_edges"] = len(
-                aggregate_findings.load_jsonl(args.citation_edges))
+            try:
+                edges = aggregate_findings.load_jsonl(args.citation_edges)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            if not edges:
+                print("no citation-edge rows: refusing vacuous count",
+                      file=sys.stderr)
+                return 1
+            metrics["findings_summary"]["citation_edges"] = len(edges)
         metrics["top_laws"] = summary["top_laws"]
         metrics["example_cases"] = summary["examples"]
     if args.findings:

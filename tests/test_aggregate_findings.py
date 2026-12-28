@@ -16,7 +16,7 @@ import aggregate_findings as agg  # noqa: E402
 
 ROWS = [
     {"grade": "A", "kind": "danglingArticle", "law": "000001",
-     "law_name": "갑법", "art": 2000, "para": 1, "item": 2,
+     "law_name": "갑법", "art": 2000, "para": 1, "item": 2000,
      "msg": "없는 조 인용"},
     {"grade": "A", "kind": "danglingArticle", "law": "000001",
      "law_name": "갑법", "art": 3000, "para": 0, "item": 0,
@@ -54,6 +54,13 @@ def main():
     check("example sub-article", ex["itemJump"]["article"] == "제19조의3제2항")
     check("deterministic", agg.aggregate(ROWS) == s)
     check("format zero", agg.format_article(0, 0, 0) == "")
+    check("item sub decode", agg.format_article(2000, 1, 1002) == "제2조제1항제1호의2")
+    uneven = agg.aggregate(ROWS + [dict(ROWS[0])])
+    check("top laws order by count",
+          [(x["law"], x["count"]) for x in uneven["top_laws"]] ==
+          [("갑법", 3), ("을법", 2)])
+    check("sensitive cgnat", bool(agg.scan_sensitive("host 100.106.44.95")))
+    check("sensitive clean", agg.scan_sensitive("제주특별법 465건") == [])
 
     # 음성: 빈 입력은 공허 통과 금지 (INV-03)
     try:
@@ -90,6 +97,25 @@ def main():
             capture_output=True, text=True)
         check("cli empty rc1", r.returncode == 1)
         check("cli empty no output", not (td / "x.json").exists())
+
+        broken = td / "broken.jsonl"
+        broken.write_text("{not json}\n", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/aggregate_findings.py"),
+             "--findings", str(broken), "--out-json", str(td / "y.json")],
+            capture_output=True, text=True)
+        check("cli broken rc1", r.returncode == 1)
+        check("cli broken line no", ":1:" in r.stderr)
+        check("cli broken no traceback", "Traceback" not in r.stderr)
+
+        edges = td / "edges.jsonl"
+        edges.write_text("", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/aggregate_findings.py"),
+             "--findings", str(src), "--citation-edges", str(edges),
+             "--out-json", str(td / "z.json")],
+            capture_output=True, text=True)
+        check("cli empty edges rc1", r.returncode == 1)
     print("all aggregate_findings tests passed")
 
 
