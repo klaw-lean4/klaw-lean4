@@ -21,17 +21,39 @@ jobs:
         run: |
           python3 - << "PY"
           import json, subprocess
+          def semver_key(tag):
+              parts = []
+              for piece in tag.lstrip("v").split("."):
+                  digits = ""
+                  for ch in piece:
+                      if not ch.isdigit():
+                          break
+                      digits += ch
+                  parts.append(int(digits) if digits else 0)
+              return parts
           lock = json.load(open("repos.lock.json", encoding="utf-8"))
           changed = False
           for name, info in lock.get("repos", {}).items():
               out = subprocess.check_output(
-                  ["git", "ls-remote", "--tags", "--refs", info["url"]],
+                  ["git", "ls-remote", "--tags", info["url"]],
                   text=True,
               ).strip().splitlines()
               if not out:
                   continue
-              rev, ref = out[-1].split("\t")
-              tag = ref.rsplit("/", 1)[-1]
+              # rev must be the peeled commit SHA: install-deps.sh compares
+              # it against `git rev-parse HEAD`. For annotated tags the
+              # plain ref line carries the tag object SHA, and the peeled
+              # `^{}` line carries the commit SHA, so prefer peeled lines.
+              revs = {}
+              for line in out:
+                  rev, ref = line.split("\t")
+                  tag = ref.rsplit("/", 1)[-1]
+                  if tag.endswith("^{}"):
+                      revs[tag[:-3]] = rev
+                  else:
+                      revs.setdefault(tag, rev)
+              tag = max(revs, key=semver_key)
+              rev = revs[tag]
               if info.get("tag") != tag or info.get("rev") != rev:
                   info["tag"] = tag
                   info["rev"] = rev
