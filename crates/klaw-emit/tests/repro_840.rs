@@ -282,3 +282,223 @@ fn records_differing_only_by_future_are_not_silently_deduped() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(!stderr(&o).contains("내용이 다르다"), "{}", stderr(&o));
 }
+
+// 같은 코드에 현행 사본과 시행 전 사본이 함께 있는 혼합 사본(#840 nb-1).
+const MIX_LIVE: &str = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[]}]}"#;
+const MIX_FUT: &str = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]},{"no":2,"deleted":false,"items":[]}]}"#;
+
+#[test]
+fn mixed_copies_live_satisfied_ref_is_kept_and_future_only_para_ref_is_excluded() {
+    // 양성 대조: 혼합 사본이라도 현행 사본이 만족하는 인용은 그대로 증명한다.
+    // 음성 대조: 현행 사본은 못 만족하고 시행 전 사본에만 있는 제2항을 가리키는 인용은 뺀다.
+    let tmp = TmpDir::new("mixed-ref");
+    let src = law_with("000001", "원본법", "false", CUR);
+    let dst = law_with("000002", "대상법", "false", &format!("{MIX_LIVE},{MIX_FUT}"));
+    let laws = format!("{src}\n{dst}\n");
+    let refs = concat!(
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":0}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":2,"dst_item":0}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, refs, "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert!(
+        refs_out.contains("인용 1개"),
+        "현행 사본이 만족하는 제1항 인용만 남아야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("(cR5 (nat_lit 1000) (nat_lit 1000) (nat_lit 1) (nat_lit 0) (nat_lit 0) nilR5)"),
+        "제1항 인용이 증명 그룹에 있어야 한다: {refs_out}"
+    );
+    assert!(
+        !refs_out.contains("(nat_lit 2) (nat_lit 0) (nat_lit 0) nilR5"),
+        "시행 전 사본에만 있는 제2항 인용은 빠져야 한다: {refs_out}"
+    );
+    assert!(
+        stderr(&o).contains("인용 1건"),
+        "제외는 경고로 드러나야 한다: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn mixed_copies_future_only_para_fault_is_excluded_and_live_deleted_para_fault_is_kept() {
+    // 혼합 사본에서 시행 전 사본에만 있는 제2항을 가리키는 deletedPara 는 제외(음성),
+    // 현행 사본에 삭제로 있는 제1항을 가리키는 deletedPara 는 참 명제라 그대로 낸다(양성).
+    let tmp = TmpDir::new("mixed-fault");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":true,"items":[]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]},{"no":2,"deleted":false,"items":[]}]}"#;
+    let law = law_with("000002", "대상법", "false", &format!("{live},{fut}"));
+    let laws = format!("{law}\n");
+    let fault = |p: u32| {
+        format!(
+            r#"{{"grade":"A","kind":"deletedPara","law":"000002","law_name":"대상법","art":1000,"para":0,"item":0,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":{p},"dst_item":0,"quote":"제1조제{p}항","msg":"삭제되었다"}}"#
+        )
+    };
+    let faults = format!("{}\n{}\n", fault(1), fault(2));
+    let o = run_emit(tmp.path(), &laws, "", &faults);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("_fault_").count(),
+        1,
+        "현행 사본 제1항 결함 정리만 남아야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("hasPara 1000 1 = true"),
+        "남은 정리는 현행 제1항 결함이어야 한다: {refs_out}"
+    );
+    assert!(
+        stderr(&o).contains("결함 정리 1건"),
+        "제외는 경고로 드러나야 한다: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn mixed_copies_dangling_and_item_faults_to_future_only_units_are_excluded() {
+    // 현행 사본(항1·호1)과 시행 전 사본(항1·호1·호2)이 섞인 코드에서
+    // 시행 전 사본에만 있는 제2호를 가리키는 항·호 결함을 제외하고,
+    // 현행 사본이 만족하는 인용과 시행 전 사본의 호를 가리키는 인용을 가른다.
+    let tmp = TmpDir::new("mixed-item");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
+    let dst = law_with("000002", "대상법", "false", &format!("{live},{fut}"));
+    let src = law_with("000001", "원본법", "false", CUR);
+    let laws = format!("{src}\n{dst}\n");
+    let faults = concat!(
+        r#"{"grade":"A","kind":"danglingItem","law":"000002","law_name":"대상법","art":1000,"para":0,"item":0,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":2,"quote":"제1조제1항제2호","msg":"없다"}"#,
+        "\n",
+        r#"{"grade":"A","kind":"deletedMok","law":"000002","law_name":"대상법","art":1000,"para":0,"item":0,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":2,"quote":"제1조제1항제1호나목","msg":"삭제되었다"}"#,
+        "\n",
+        r#"{"grade":"A","kind":"deletedMok","law":"000002","law_name":"대상법","art":1000,"para":0,"item":0,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":1,"quote":"제1조제1항제1호가목","msg":"삭제되었다"}"#,
+        "\n"
+    );
+    let refs = concat!(
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":1}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":2}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":2}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, refs, faults);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("_fault_").count(),
+        0,
+        "시행 전 사본에만 있는 호·목 결함과 현행 호가 가진 목을 가리키는 거짓 결함은 정리로 나오면 안 된다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("인용 1개")
+            && refs_out
+                .contains("(cR5 (nat_lit 1000) (nat_lit 1000) (nat_lit 1) (nat_lit 1) (nat_lit 1) nilR5)"),
+        "현행 사본이 만족하는 제1항 제1호 가목 인용만 남아야 한다: {refs_out}"
+    );
+    assert!(
+        !refs_out.contains("(nat_lit 1) (nat_lit 1) (nat_lit 2) nilR5"),
+        "시행 전 사본의 나목 인용은 빠져야 한다: {refs_out}"
+    );
+    assert!(
+        !refs_out.contains("(nat_lit 1) (nat_lit 2) (nat_lit 0) nilR5"),
+        "시행 전 사본의 제2호 인용은 빠져야 한다: {refs_out}"
+    );
+    assert!(
+        stderr(&o).contains("결함 정리 3건") && stderr(&o).contains("인용 2건"),
+        "제외는 경고로 드러나야 한다: {}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn live_only_dangling_para_fault_stays_in_proof_scope() {
+    // 양성 대조: 시행 전 사본이 없는 보통 코드는 대상 항이 없어도 참 명제(가리키는 항이 없다)를 그대로 낸다.
+    let tmp = TmpDir::new("live-dangling");
+    let law = law_with("000001", "시험법", "false", CUR);
+    let laws = format!("{law}\n");
+    let faults = r#"{"grade":"A","kind":"danglingPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":2,"dst_item":0,"quote":"제1조제2항","msg":"없는 항"}"#;
+    let o = run_emit(tmp.path(), &laws, "", &format!("{faults}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("_fault_").count(),
+        1,
+        "보통 코드의 참 결함 정리는 남아야 한다: {refs_out}"
+    );
+    assert!(refs_out.contains("hasPara 1000 2 = false"), "{refs_out}");
+    assert!(!stderr(&o).contains("제외했다"), "{}", stderr(&o));
+}
+
+#[test]
+fn mixed_copies_live_deleted_para_ref_is_excluded() {
+    // 혼합 사본의 현행 사본이 제1항을 삭제한 상태면 현행 사본은 그 항을 만족하지 못한다:
+    // 시행 전 사본이 제1·2항을 살려 가지고 있어 인용은 증명 범위에서 빠져야 한다.
+    let tmp = TmpDir::new("mixed-delpara-ref");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":true,"items":[]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]},{"no":2,"deleted":false,"items":[]}]}"#;
+    let src = law_with("000001", "원본법", "false", CUR);
+    let dst = law_with("000002", "대상법", "false", &format!("{live},{fut}"));
+    let laws = format!("{src}\n{dst}\n");
+    let refs = concat!(
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":0}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, refs, "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert!(
+        refs_out.contains("인용 1개"),
+        "현행 사본이 만족하는 조 단위(항 0) 인용만 남아야 한다: {refs_out}"
+    );
+    assert!(
+        !refs_out.contains("(nat_lit 1) (nat_lit 0) (nat_lit 0) nilR5"),
+        "현행 사본이 삭제한 제1항 인용은 빠져야 한다: {refs_out}"
+    );
+    assert!(refs_out.contains("인용 1건") || stderr(&o).contains("인용 1건"), "{}", stderr(&o));
+}
+
+#[test]
+fn dedup_warning_summary_shows_future_difference() {
+    // nb-2: future 만 다른 중복 레코드 경고에서 양쪽 요약이 시행 전 조 수·코드로 갈려야 한다.
+    let tmp = TmpDir::new("sig-future");
+    let a = law_with("000001", "시험법", "false", CUR);
+    let b = law_with(
+        "000001",
+        "시험법",
+        "false",
+        r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]}]}"#,
+    );
+    let laws = format!("{a}\n{b}\n");
+    let o = run_emit(tmp.path(), &laws, "", "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("내용이 다르다"), "{err}");
+    assert!(
+        err.contains("시행전=1(1000)") && err.contains("시행전=0"),
+        "요약이 시행 전 조 차이를 드러내야 한다: {err}"
+    );
+    // 시행 전 조가 8개를 넘으면 앞 8개만 적고 말줄임을 붙인다.
+    let tmp = TmpDir::new("sig-many");
+    let futs: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                r#"{{"code":{},"deleted":false,"future":true,"paras":[]}}"#,
+                2000 + i
+            )
+        })
+        .collect();
+    let many = law_with("000001", "시험법", "false", &futs.join(","));
+    let laws = format!("{a}\n{many}\n");
+    let o = run_emit(tmp.path(), &laws, "", "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("시행전=10(2000,2001,2002,2003,2004,2005,2006,2007…)"),
+        "시행 전 조 목록은 앞 8개만 적는다: {err}"
+    );
+}
