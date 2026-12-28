@@ -3200,10 +3200,12 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
             }
         } else if instr.eq_ignore_ascii_case("env") || instr.eq_ignore_ascii_case("arg") {
             // APT_CONFIG 는 -o/-c 와 같은 소스·설정 변경 경로라 환경변수로도 막는다 (#921).
-            if tokens[1..]
-                .iter()
-                .any(|t| *t == "APT_CONFIG" || t.starts_with("APT_CONFIG="))
-            {
+            // BuildKit 은 ENV 키의 따옴표를 확장 단계에서 벗기므로, 따옴표를 제거한 뒤 비교한다.
+            if tokens[1..].iter().any(|t| {
+                let normalized: String =
+                    t.chars().filter(|c| *c != '"' && *c != '\'').collect();
+                normalized == "APT_CONFIG" || normalized.starts_with("APT_CONFIG=")
+            }) {
                 errs.push(format!(
                     "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
                 ));
@@ -6677,6 +6679,9 @@ mod tests {
             "RUN <<EOF\nX=`apt-get install -y curl`\nEOF",
             "RUN APT_CONFIG=/tmp/evil.conf apt-get install -y curl=8.18.0-1ubuntu2.9",
             "ENV APT_CONFIG=/tmp/evil.conf",
+            "ENV \"APT_CONFIG\"=\"/tmp/evil.conf\"",
+            "ENV 'APT_CONFIG' '/tmp/evil.conf'",
+            "ARG \"APT_CONFIG\"=/tmp/evil.conf",
             "RUN apt-get install -y --allow-unauthenticated curl=8.18.0-1ubuntu2.9",
         ];
         for (n, run) in cases.iter().enumerate() {
@@ -6698,6 +6703,14 @@ mod tests {
             &tree.root,
             "Dockerfile",
             &dockerfile_with_run("RUN echo `apt-get install -y curl=8.18.0-1ubuntu2.9`"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run(
+                "ENV FOO=\"bar\"\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9",
+            ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
