@@ -3399,40 +3399,69 @@ fn validate_runs_on(rel: &str, line_no: usize, val: &str, errs: &mut Vec<String>
 }
 
 fn is_pinned_runner_label(label: &str) -> bool {
-    fn digits(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-    }
-    if let Some(rest) = label.strip_prefix("ubuntu-") {
-        let rest = rest.strip_suffix("-arm").unwrap_or(rest);
-        let mut it = rest.split('.');
-        return matches!((it.next(), it.next(), it.next()),
-            (Some(y), Some(m), None) if y.len() == 2 && m.len() == 2 && digits(y) && digits(m));
-    }
-    if let Some(rest) = label.strip_prefix("windows-") {
-        return rest.len() == 4 && digits(rest);
-    }
-    if let Some(rest) = label.strip_prefix("macos-") {
-        let rest = ["-large", "-xlarge", "-intel"]
-            .iter()
-            .find_map(|sfx| rest.strip_suffix(sfx))
-            .unwrap_or(rest);
-        return (1..=2).contains(&rest.len()) && digits(rest);
-    }
-    false
+    // 모양만이 아니라 알려진 호스티드 라벨만 허용한다 (ubuntu-99.99 같은
+    // 존재하지 않는 라벨·오타도 게이트에서 잡는다). 새 라벨을 쓸 때는
+    // 이 목록에 명시적으로 추가한다.
+    matches!(
+        label,
+        "ubuntu-22.04"
+            | "ubuntu-22.04-arm"
+            | "ubuntu-24.04"
+            | "ubuntu-24.04-arm"
+            | "windows-2022"
+            | "windows-2025"
+            | "macos-13"
+            | "macos-13-large"
+            | "macos-13-xlarge"
+            | "macos-14"
+            | "macos-14-large"
+            | "macos-14-xlarge"
+            | "macos-15"
+            | "macos-15-large"
+            | "macos-15-xlarge"
+            | "macos-15-intel"
+            | "macos-26"
+            | "macos-26-large"
+            | "macos-26-xlarge"
+            | "macos-26-intel"
+    )
 }
 
-/// 라이선스 고지 생성 배선 검사 (#921). 정책 문서(`THIRD_PARTY_NOTICES.md`)가
-/// 있으면 생성 명령을 명시해야 하고, 루트 Dockerfile(배포 이미지)은 생성 단계를
-/// 포함해 고지가 배포물에 들어가야 한다. 주석 줄만으로는 배선으로 세지 않는다.
+/// 라이선스 고지 생성 배선 검사 (#921). 정책 문서(`THIRD_PARTY_NOTICES.md`)와
+/// 루트 Dockerfile(배포 이미지)의 생성 단계가 둘 다 있어야 하며, 하나라도
+/// 없으면 fail-closed 로 오류다 (문서 삭제가 검사를 끄는 공허 통과 금지).
+/// HTML 주석·셸 주석·echo 위장은 배선으로 세지 않는다.
 fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
     let notices_path = root.join("THIRD_PARTY_NOTICES.md");
-    let Ok(notices) = fs::read_to_string(&notices_path) else {
-        return;
+    let notices = match fs::read_to_string(&notices_path) {
+        Ok(n) => n,
+        Err(_) => {
+            errs.push(
+                "THIRD_PARTY_NOTICES.md 가 없음 (라이선스 고지 정책 문서 삭제는 배선 검사를 끌 수 없음, #921)"
+                    .to_string(),
+            );
+            String::new()
+        }
     };
-    let mentions_cmd = notices.lines().any(|l| {
-        let l = l.trim();
-        !l.starts_with("<!--") && l.contains("license-notices")
-    });
+    // HTML 주석 구간을 제거한 뒤에만 명령 문구를 찾는다.
+    let mut visible = String::with_capacity(notices.len());
+    let mut rest = notices.as_str();
+    loop {
+        match rest.find("<!--") {
+            Some(start) => {
+                visible.push_str(&rest[..start]);
+                match rest[start..].find("-->") {
+                    Some(end) => rest = &rest[start + end + 3..],
+                    None => break,
+                }
+            }
+            None => {
+                visible.push_str(rest);
+                break;
+            }
+        }
+    }
+    let mentions_cmd = visible.contains("klaw-tools license-notices");
     if !mentions_cmd {
         errs.push(
             "THIRD_PARTY_NOTICES.md 에 `license-notices` 생성 명령이 없음 (정책과 생성 자동화 불일치, #921)"
@@ -3442,11 +3471,27 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
     let dockerfile_path = root.join("Dockerfile");
     match fs::read_to_string(&dockerfile_path) {
         Ok(df) => {
-            let wired = df.lines().any(|l| {
+            // 실제 RUN 단계에서 klaw-tools license-notices 를 실행하는 줄만
+            // 배선으로 센다. echo/true 뒤에 문자열만 붙인 위장과 인라인
+            // 주석 뒤 명령은 세지 않는다.
+            // 백슬래시 줄연속을 합쳐 RUN 단계 전체를 한 줄로 본다.
+            let joined = df.replace("\\\n", " ");
+            let wired = joined.lines().any(|l| {
                 let l = l.trim();
-                !l.starts_with('#')
-                    && l.contains("license-notices")
-                    && l.contains("THIRD_PARTY_RUST_LICENSES.md")
+                if l.starts_with('#') {
+                    return false;
+                }
+                let code = l.split('#').next().unwrap_or("");
+                let Some(run) = code.trim().strip_prefix("RUN ") else {
+                    return false;
+                };
+                run.split("&&").map(str::trim).any(|seg| {
+                    let mut toks = seg.split_whitespace();
+                    let cmd = toks.next().unwrap_or("");
+                    (cmd == "klaw-tools" || cmd.ends_with("/klaw-tools"))
+                        && toks.next() == Some("license-notices")
+                        && seg.contains("THIRD_PARTY_RUST_LICENSES.md")
+                })
             });
             if !wired {
                 errs.push(
@@ -3761,7 +3806,7 @@ fn scan_yaml_file(
         if is_yaml_block_scalar_header(val) {
             if matches!(
                 key,
-                "uses" | "container" | "services" | "image" | "on" | "permissions"
+                "uses" | "container" | "services" | "image" | "on" | "permissions" | "runs-on"
             ) {
                 errs.push(format!(
                     "{rel}:{line_no}: `{key}: {val}` 블록 스칼라는 허용되지 않음 (#1001)"
@@ -5593,6 +5638,19 @@ mod tests {
         write(&root, "rust-toolchain.toml", TOOLCHAIN);
         write(&root, "deny.toml", &deny_toml());
         write(&root, ".github/workflows/ci.yml", &valid_ci_yml());
+        write(
+            &root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n`klaw-tools license-notices` 로 생성한다.\n",
+        );
+        write(
+            &root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+            ),
+        );
         write(&root, ".github/dependabot.yml", valid_dependabot_yml());
         let deps =
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
@@ -5918,6 +5976,7 @@ mod tests {
         for bad in [
             "ubuntu-latest",
             "windows-latest",
+            "ubuntu-99.99",
             "${{ matrix.os }}",
             "[ubuntu-latest]",
             "ubuntu",
@@ -5930,6 +5989,27 @@ mod tests {
                 "runs-on `{bad}` must be rejected: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_921_runs_on_block_scalar_is_rejected() {
+        // 블록 스칼라 본문이 ubuntu-latest 여도 검증 없이 통과하면 안 된다.
+        let tree = valid_tree("runs_on_block");
+        for header in [">-", "|-", ">", "|"] {
+            let wf = valid_ci_yml().replace(
+                "runs-on: ubuntu-24.04",
+                &format!("runs-on: {header}\n      ubuntu-latest"),
+            );
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["runs-on"]),
+                "block scalar runs-on `{header}` must be rejected: {errs:?}"
+            );
+        }
+        // 음성 대조: 고정 라벨로 되돌리면 통과한다.
+        write(&tree.root, ".github/workflows/ci.yml", &valid_ci_yml());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 
     #[test]
@@ -5949,8 +6029,20 @@ mod tests {
     #[test]
     fn issue_921_license_notices_wiring_is_enforced() {
         let tree = valid_tree("license_wiring");
-        // Positive 대조: 정책 문서가 없으면 이 검사는 걸리지 않는다.
+        // Positive 대조: 정책 문서와 생성 단계가 배선돼 있으면 통과한다.
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Negative: 정책 문서를 지우면 검사가 꺼지지 않고 오류다 (INV-03).
+        fs::remove_file(tree.root.join("THIRD_PARTY_NOTICES.md")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["THIRD_PARTY_NOTICES.md"]), "{errs:?}");
+        // Negative: HTML 주석 속 명령 문구는 배선이 아니다.
+        write(
+            &tree.root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n정책만 있음 <!-- klaw-tools license-notices -->\n",
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["license-notices"]), "{errs:?}");
         // Negative: 정책만 있고 생성 명령·Dockerfile 단계가 없으면 거부한다.
         write(&tree.root, "THIRD_PARTY_NOTICES.md", "# 고지\n정책만 있음\n");
         let errs = check_root(&tree.root);
@@ -5981,6 +6073,21 @@ mod tests {
             ),
         );
         assert!(has_err(&check_root(&tree.root), &["Dockerfile"]));
+        // Negative: echo/인라인 주석 위장은 배선이 아니다.
+        for fake in [
+            "RUN echo klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
+            "RUN true # klaw-tools license-notices THIRD_PARTY_RUST_LICENSES.md",
+        ] {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n{fake}\n"),
+            );
+            assert!(
+                has_err(&check_root(&tree.root), &["Dockerfile"]),
+                "fake wiring `{fake}` must be rejected"
+            );
+        }
         write(
             &tree.root,
             "Dockerfile",

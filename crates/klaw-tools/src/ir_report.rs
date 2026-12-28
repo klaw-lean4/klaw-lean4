@@ -1166,16 +1166,16 @@ fn parse_dt(s: Option<&str>) -> Option<OffsetDateTime> {
 /// RFC3339 시각을 한국 시각 날짜(YYYY-MM-DD)로 바꾼다. 문자열 앞 10자만 자르면
 /// `2026-12-14T20:00:00Z`(KST 12-15 05:00)가 12-14 로 찍혀 기간 경계와 어긋난다(#929).
 fn kst_date_label(s: &str) -> String {
-    match datetime::parse_rfc3339(s) {
-        Some(dt) => datetime::format_date(dt.to_offset(M::kst()).date()),
+    match datetime::parse_rfc3339(s).and_then(datetime::to_kst) {
+        Some(dt) => datetime::format_date(dt.date()),
         None => char_slice(s, 0, 10),
     }
 }
 
 /// RFC3339 시각을 한국 시각 월-일(MM-DD)로 바꾼다(차트 눈금).
 fn kst_month_day_label(s: &str) -> String {
-    match datetime::parse_rfc3339(s) {
-        Some(dt) => datetime::format_month_day(dt.to_offset(M::kst()).date()),
+    match datetime::parse_rfc3339(s).and_then(datetime::to_kst) {
+        Some(dt) => datetime::format_month_day(dt.date()),
         None => {
             if s.chars().count() >= 10 {
                 char_slice(s, 5, 10)
@@ -1188,8 +1188,8 @@ fn kst_month_day_label(s: &str) -> String {
 
 /// RFC3339 시각을 한국 시각 일시(YYYY-MM-DD HH:MM)로 바꾼다(실패 기록·GitHub 읽은 때).
 fn kst_datetime_label(s: &str) -> String {
-    match datetime::parse_rfc3339(s) {
-        Some(dt) => datetime::format_datetime_min(dt.to_offset(M::kst())),
+    match datetime::parse_rfc3339(s).and_then(datetime::to_kst) {
+        Some(dt) => datetime::format_datetime_min(dt),
         None => char_slice(s, 0, 16).replace('T', " "),
     }
 }

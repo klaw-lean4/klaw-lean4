@@ -5,7 +5,6 @@
 //!   klaw-tools ir-metrics fail --commit SHA --to DIR [--snap-date YYYY-MM-DD]
 //!   klaw-tools ir-metrics check metrics.jsonl
 
-use time::UtcOffset;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -40,10 +39,6 @@ pub const CORPUS_KEYS: &[&str] = &[
     "audit_runs",
 ];
 const NOT_ADDITIVE: &[&str] = &["laws"];
-
-pub fn kst() -> UtcOffset {
-    datetime::kst_offset()
-}
 
 pub fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1615,7 +1610,7 @@ pub fn collect(
 
     let when = match st.get("finished") {
         Some(Value::String(fin)) => datetime::parse_rfc3339_or_basic_offset(fin)
-            .map(|dt| dt.to_offset(kst()))
+            .and_then(datetime::to_kst)
             .ok_or_else(|| {
                 format!(
                     "build_status.finished 를 오프셋 있는 RFC3339 시각으로 읽지 못함: {fin:?}"

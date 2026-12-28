@@ -5,11 +5,15 @@
 //!   유지한다: 선행 공백, 부호 있는 연도, 1~2자리 월·일을 받고, 달력에 없는
 //!   날짜와 뒤에 붙은 쓰레기는 거부한다. 연도는 1~4자리만 받는다
 //!   (chrono 도 `02026-02-05` 를 거부했다).
-//! - RFC3339 파싱은 time 의 `Rfc3339` 를 쓴다. chrono 와 달리 윤초
-//!   (`23:59:60`)를 거부한다. 자체 산출물 시각은 윤초를 만들지 않으므로
-//!   무효 시각을 침묵 통과시키지 않는 쪽이 맞다.
-//! - 날짜 표현 범위는 time 의 ±9999년이다. chrono 의 더 넓은 범위 날짜는
-//!   거부되며, 호출부는 이미 그 경우를 오류로 닫고 있다.
+//! - RFC3339 파싱은 time 의 `Rfc3339` 를 쓴다. 월말 윤초(`23:59:60`)는
+//!   `:59.999999999` 로 접어 받고, 월말이 아닌 윤초는 거부한다(chrono 는
+//!   나노초 1_000_000_000 으로 받았다). 자체 산출물 시각은 윤초를 만들지
+//!   않는다.
+//! - `parse_rfc3339_or_basic_offset` 은 chrono `%z` 보다 넓게 받는다:
+//!   `+09` 2자리 오프셋, 소문자 `t`/공백 구분자, 소수 초 뒤 기본 오프셋.
+//! - 날짜 표현 범위는 time 의 ±9999년이다. 오프셋 변환이 범위를 넘으면
+//!   `checked_to_offset` 로 `None` 을 돌려 호출부가 오류·폴백으로 닫는다
+//!   (`to_offset` 는 이 구간에서 패닉하므로 쓰지 않는다).
 
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
@@ -55,7 +59,15 @@ pub fn parse_date(s: &str) -> Option<Date> {
 }
 
 pub fn format_date(d: Date) -> String {
-    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
+    // chrono `%Y` 와 같이 부호를 제외하고 4자리로 채운다 (음수 연도 포함).
+    let y = d.year();
+    let sign = if y < 0 { "-" } else { "" };
+    format!(
+        "{sign}{:04}-{:02}-{:02}",
+        y.unsigned_abs(),
+        u8::from(d.month()),
+        d.day()
+    )
 }
 
 pub fn format_month_day(d: Date) -> String {
@@ -104,7 +116,6 @@ pub fn parse_rfc3339_or_basic_offset(s: &str) -> Option<OffsetDateTime> {
     if let Some(dt) = parse_rfc3339(s) {
         return Some(dt);
     }
-    let bytes = s.as_bytes();
     // 꼬리 오프셋 부호 위치: 날짜 부분의 '-' 와 구분하려고 'T' 뒤에서 찾는다.
     let t_pos = s.find(['T', 't', ' '])?;
     let tail = &s[t_pos..];
@@ -118,7 +129,6 @@ pub fn parse_rfc3339_or_basic_offset(s: &str) -> Option<OffsetDateTime> {
         4 => format!("{}:{}", &s[..sign_pos + 3], &s[sign_pos + 3..sign_pos + 5]),
         _ => return None,
     };
-    let _ = bytes;
     parse_rfc3339(&normalized)
 }
 
@@ -127,7 +137,13 @@ pub fn today_utc() -> Date {
 }
 
 pub fn now_kst() -> OffsetDateTime {
-    OffsetDateTime::now_utc().to_offset(kst_offset())
+    // 현재 시각은 표현 범위 안이라 변환이 실패할 수 없다.
+    to_kst(OffsetDateTime::now_utc()).expect("now is within representable range")
+}
+
+/// 오프셋을 KST 로 옮긴다. 로컬 날짜가 ±9999년을 넘으면 패닉 대신 None.
+pub fn to_kst(dt: OffsetDateTime) -> Option<OffsetDateTime> {
+    dt.checked_to_offset(kst_offset())
 }
 
 pub fn today_kst() -> Date {
@@ -148,7 +164,7 @@ pub fn from_unix_kst(secs: i64, nanos: u32) -> Option<OffsetDateTime> {
     let total_nanos = (secs as i128) * 1_000_000_000 + nanos as i128;
     OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
         .ok()
-        .map(|dt| dt.to_offset(kst_offset()))
+        .and_then(to_kst)
 }
 
 /// 날짜 자정(KST) 시각.
@@ -227,6 +243,26 @@ mod tests {
         assert_eq!(basic.unix_timestamp(), 1_797_260_400);
         assert!(parse_rfc3339_or_basic_offset("2026-12-15T00:00:00+09").is_some());
         assert_eq!(parse_rfc3339_or_basic_offset("2026-12-15T00:00:00"), None);
+    }
+
+    #[test]
+    fn issue_921_kst_conversion_boundary_does_not_panic() {
+        // UTC 9999-12-31 마지막 9시간은 KST 로 옮기면 10000년이 된다.
+        // to_offset 은 여기서 패닉했으므로 checked 변환으로 None 이어야 한다.
+        assert_eq!(from_unix_kst(253_402_268_400, 0), None);
+        assert_eq!(from_unix_kst(253_402_300_799, 0), None);
+        let ok = from_unix_kst(253_402_268_399, 0).unwrap();
+        assert_eq!(format_offset_seconds(ok), "9999-12-31T23:59:59+09:00");
+        let dt = parse_rfc3339("9999-12-31T23:59:59Z").unwrap();
+        assert_eq!(to_kst(dt), None);
+        // 음성 대조: 범위 안 변환은 그대로 된다.
+        let dt = parse_rfc3339("2026-12-15T00:00:00Z").unwrap();
+        assert_eq!(format_offset_seconds(to_kst(dt).unwrap()), "2026-12-15T09:00:00+09:00");
+        // 월말 윤초는 접어 받고, 월말 아닌 윤초는 거부한다.
+        assert!(parse_rfc3339("2026-12-31T23:59:60Z").is_some());
+        assert!(parse_rfc3339("2026-12-15T23:59:60Z").is_none());
+        // 음수 연도 포맷은 부호 제외 4자리.
+        assert_eq!(format_date(date_from_ymd(-1, 1, 2).unwrap()), "-0001-01-02");
     }
 
     #[test]
