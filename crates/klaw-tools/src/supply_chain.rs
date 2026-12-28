@@ -3493,22 +3493,28 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                 let mut i = 0usize;
                 while i < bytes.len() {
                     match bytes[i] {
-                        // 큰따옴표 안 백슬래시 이스케이프는 다음 바이트를
-                        // 따옴표 토글로 세지 않는다.
-                        b'\\' if in_d => i += 1,
+                        // 작은따옴표 밖 백슬래시 이스케이프는 다음 바이트를
+                        // 연산자·따옴표 토글로 세지 않는다 (\>&, \&& 위장 차단).
+                        b'\\' if !in_s => i += 1,
                         b'\'' if !in_d => in_s = !in_s,
                         b'"' if !in_s => in_d = !in_d,
                         b';' if !in_s && !in_d => return false,
                         // 단일 |/& 도 ||/; 와 같은 실패 은폐라 거부한다
                         // (&& 분할은 아래에서 따로 처리).
                         b'|' if !in_s && !in_d => return false,
-                        // 리다이렉션(2>&1, &>)의 & 는 종료 코드를 전파하므로
-                        // 제어 연산자일 때만 거부한다.
+                        // fd 복제(2>&1, >&2, <&0, 2>&-)의 & 만 종료 코드를
+                        // 전파한다. &> 는 dash 에서 백그라운드+리다이렉트로
+                        // 해석돼 실패를 은폐하므로 거부한다.
                         b'&' if !in_s
                             && !in_d
                             && bytes.get(i + 1) != Some(&b'&')
-                            && bytes.get(i + 1) != Some(&b'>')
-                            && !matches!(i.checked_sub(1).map(|p| bytes[p]), Some(b'>' | b'<')) =>
+                            && !(matches!(
+                                i.checked_sub(1).map(|p| bytes[p]),
+                                Some(b'>' | b'<')
+                            ) && matches!(
+                                bytes.get(i + 1),
+                                Some(b'0'..=b'9' | b'-')
+                            )) =>
                         {
                             return false;
                         }
@@ -6121,6 +6127,11 @@ mod tests {
             "RUN echo \"x\\\" && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md | true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md & true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md &>/dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md &>>/tmp/lic.log",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\>&true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\<&true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\&& true",
         ] {
             write(
                 &tree.root,
@@ -6151,6 +6162,17 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        for redir in [">&2", "<&0", "2>&-"] {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &format!(
+                    "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                     RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md {redir}\n"
+                ),
+            );
+            assert_eq!(check_root(&tree.root), Vec::<String>::new(), "{redir}");
+        }
     }
 
     #[test]
