@@ -2719,7 +2719,7 @@ fn shell_tokens(cmd: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            ';' | '(' | ')' => {
+            ';' | '(' | ')' | '`' => {
                 if has_cur {
                     out.push(std::mem::take(&mut cur));
                     has_cur = false;
@@ -2771,7 +2771,7 @@ fn shell_tokens(cmd: &str) -> Vec<String> {
 }
 
 fn is_shell_separator(tok: &str) -> bool {
-    matches!(tok, "&&" | "||" | ";" | "|" | "&" | "(" | ")")
+    matches!(tok, "&&" | "||" | ";" | "|" | "&" | "(" | ")" | "`")
 }
 
 fn is_redirection(tok: &str) -> bool {
@@ -2854,10 +2854,6 @@ fn is_apt_flag_option(tok: &str) -> bool {
             | "--mark-manual"
             | "--print-uris"
             | "--trivial-only"
-            | "--allow-unauthenticated"
-            | "--allow-insecure-repositories"
-            | "--allow-weak-repositories"
-            | "--allow-releaseinfo-change"
             | "-h"
             | "--help"
             | "-v"
@@ -2984,10 +2980,20 @@ fn check_apt_shell(rel: &str, cmd: &str, depth: usize, errs: &mut Vec<String>) {
     check_apt_tokens(rel, &toks, depth, errs);
 }
 
+/// 한계: 명령어 이름을 변수·IFS 로 가린 호출(`a=apt-get; $a install ...`)은 추적하지
+/// 않는다. 반대로 명령 위치가 아닌 `apt` 토큰(예: `echo apt-get`)도 호출로 간주해
+/// 거부할 수 있다. 둘 다 의도적 난독화·설명 문자열 영역이라 fail-closed 쪽으로 둔다.
 fn check_apt_tokens(rel: &str, toks: &[String], depth: usize, errs: &mut Vec<String>) {
     let mut i = 0usize;
     while i < toks.len() {
         let tok = &toks[i];
+        if tok.starts_with("APT_CONFIG=") {
+            errs.push(format!(
+                "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
+            ));
+            i += 1;
+            continue;
+        }
         if tok.contains(char::is_whitespace) {
             check_apt_shell(rel, tok, depth + 1, errs);
             i += 1;
@@ -3191,6 +3197,16 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                 }
             } else if !remainder.is_empty() {
                 check_apt_shell(rel, remainder, 0, errs);
+            }
+        } else if instr.eq_ignore_ascii_case("env") || instr.eq_ignore_ascii_case("arg") {
+            // APT_CONFIG 는 -o/-c 와 같은 소스·설정 변경 경로라 환경변수로도 막는다 (#921).
+            if tokens[1..]
+                .iter()
+                .any(|t| *t == "APT_CONFIG" || t.starts_with("APT_CONFIG="))
+            {
+                errs.push(format!(
+                    "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
+                ));
             }
         } else if instr.eq_ignore_ascii_case("add") {
             // 원격 ADD(`http(s)://...`)는 `--checksum=` 고정이 있을 때만 허용한다.
@@ -6655,6 +6671,13 @@ mod tests {
             "RUN apt-get install -y --frobnicate curl=8.18.0-1ubuntu2.9",
             "RUN apt-get install curl -y",
             "RUN <<EOF\napt-get install -y curl\nEOF",
+            "RUN echo `apt-get install -y curl`",
+            "RUN X=`apt-get install -y curl`",
+            "RUN sh -c \"x=`apt-get install -y curl`\"",
+            "RUN <<EOF\nX=`apt-get install -y curl`\nEOF",
+            "RUN APT_CONFIG=/tmp/evil.conf apt-get install -y curl=8.18.0-1ubuntu2.9",
+            "ENV APT_CONFIG=/tmp/evil.conf",
+            "RUN apt-get install -y --allow-unauthenticated curl=8.18.0-1ubuntu2.9",
         ];
         for (n, run) in cases.iter().enumerate() {
             write(&tree.root, "Dockerfile", &dockerfile_with_run(run));
@@ -6669,6 +6692,12 @@ mod tests {
             &tree.root,
             "Dockerfile",
             &dockerfile_with_run("RUN apt-get update && apt-get install -y curl=8.18.0-1ubuntu2.9 && apt-get clean"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run("RUN echo `apt-get install -y curl=8.18.0-1ubuntu2.9`"),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
