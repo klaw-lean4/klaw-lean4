@@ -2563,6 +2563,61 @@ fn dockerfile_skip_ws_tokens(s: &str, n: usize) -> &str {
     rest.trim_start()
 }
 
+/// Dockerfile 명령 인자를 BuildKit(`parseWords`)과 같은 규칙으로 단어 분해한다.
+/// 따옴표 밖 공백에서만 단어를 나누고, 따옴표 문자는 단어에서 제거하며, 작은따옴표
+/// 밖의 백슬래시는 다음 문자를 그대로 잇는다. 따옴표 안의 공백·`=`·`$` 는 같은
+/// 단어의 일부로 남으므로 값 안의 `$VAR`·`APT_CONFIG=` 조각을 키로 오인하지 않는다.
+/// 입력 끝에서 따옴표가 닫히지 않았으면 BuildKit 도 구문 오류로 빌드를 거부하므로
+/// 그 따옴표 문자를 `Err` 로 돌려주어 호출부가 fail-closed 로 거부하게 한다 (`NB-1`).
+fn dockerfile_parse_words(s: &str) -> Result<Vec<String>, char> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q != '\'' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else {
+                    word.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_word = true;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                    in_word = true;
+                } else if ch.is_whitespace() {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                } else {
+                    word.push(ch);
+                    in_word = true;
+                }
+            }
+        }
+    }
+    if let Some(q) = quote {
+        return Err(q);
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
 /// Dockerfile JSON 배열 형식(`["src", "dest"]`)의 문자열 원소를 해석한다.
 /// `\/`·`\uXXXX` 등 JSON 이스케이프도 복원하며, 형식 오류는 fail-closed로 돌려준다.
 fn parse_dockerfile_json_array(s: &str) -> Result<Vec<String>, String> {
@@ -3201,17 +3256,59 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
         } else if instr.eq_ignore_ascii_case("env") || instr.eq_ignore_ascii_case("arg") {
             // APT_CONFIG 는 -o/-c 와 같은 소스·설정 변경 경로라 환경변수로도 막는다 (#921).
             // BuildKit 은 ENV 키의 따옴표·백슬래시 이스케이프를 확장 단계에서 벗기고
-            // 변수 확장까지 하므로, 따옴표·백슬래시를 제거한 뒤 비교하고 키에 변수
-            // 확장이 있으면 확정할 수 없어 fail-closed 로 거부한다.
-            if tokens[1..].iter().any(|t| {
-                let normalized: String = t
+            // 변수 확장까지 하므로, 인용을 인식한 단어 단위로 키만 따옴표·백슬래시를
+            // 제거해 비교하고 키에 변수 확장이 있으면 확정할 수 없어 fail-closed 로
+            // 거부한다. 값 안의 `$VAR`(`ENV FOO="hello $USER"`)는 키가 아니므로 통과한다.
+            let is_arg = instr.eq_ignore_ascii_case("arg");
+            let args = match dockerfile_parse_words(dockerfile_skip_ws_tokens(
+                line,
+                if onbuild { 2 } else { 1 },
+            )) {
+                Ok(args) => args,
+                Err(q) => {
+                    // BuildKit 도 닫히지 않은 따옴표를 구문 오류로 거부하므로 fail-closed (`NB-1`).
+                    errs.push(format!(
+                        "{rel}: Dockerfile `{}` 인용부호 `{q}` 가 닫히지 않음 (fail-closed, #921)",
+                        if is_arg { "ARG" } else { "ENV" }
+                    ));
+                    continue;
+                }
+            };
+            // `ARG` 는 `ENV KEY value` 레거시 형식이 없고 BuildKit(Dockerfile 1.4+)은 공백 구분
+            // 모든 단어를 독립된 빌드 인자 선언으로 해석하므로, `=` 유무와 무관하게 모든
+            // 단어에서 `=` 앞부분(없으면 단어 전체)을 키로 검사한다 (`BLK-1`).
+            // `ARG FOO APT_CONFIG=/tmp/evil.conf`, `ARG FOO=1 APT_CONFIG`, `ARG FOO $V` 의
+            // 2번째 이후 키도 우회 없이 잡힌다.
+            // `ENV` 는 첫 단어에 `=` 가 없을 때만 레거시 형식(`ENV KEY value`)이라 첫 단어만
+            // 키이고 나머지 단어는 전부 값이다. 비레거시 `ENV` 에 `=` 없는 단어가 남으면
+            // BuildKit 이 구문 오류로 빌드를 거부하므로 여기서도 fail-closed 로 거부한다 (`NB-1`).
+            let env_legacy = !is_arg && args.first().is_some_and(|w| !w.contains('='));
+            if !is_arg && !env_legacy {
+                if let Some(word) = args.iter().find(|w| !w.contains('=')) {
+                    errs.push(format!(
+                        "{rel}: Dockerfile `ENV` 비레거시 형식의 단어 `{word}` 에 `=` 가 없음 (fail-closed, #921)"
+                    ));
+                    continue;
+                }
+            }
+            let keys: Vec<&str> = if env_legacy {
+                // 레거시 형식(`ENV KEY value`)은 첫 단어만 키이고 나머지는 전부 값이다.
+                args.first().map(String::as_str).into_iter().collect()
+            } else {
+                // `ARG` 의 `=` 없는 단어(`ARG FOO APT_CONFIG`)도 단어 전체가 키다.
+                args.iter()
+                    .map(|w| w.split_once('=').map_or(w.as_str(), |(k, _)| k))
+                    .collect()
+            };
+            // `dockerfile_parse_words` 가 따옴표·백슬래시를 이미 벗기지만, 작은따옴표 안의
+            // 백슬래시처럼 단어에 그대로 남는 경우(`ENV 'APT\_CONFIG'=...`,
+            // `ENV APT\\_CONFIG=...`)까지 닫기 위한 방어적 정규화다.
+            if keys.iter().any(|k| {
+                let normalized: String = k
                     .chars()
                     .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
                     .collect();
-                let key = normalized.split('=').next().unwrap_or(&normalized);
-                normalized == "APT_CONFIG"
-                    || normalized.starts_with("APT_CONFIG=")
-                    || key.contains('$')
+                normalized == "APT_CONFIG" || normalized.contains('$')
             }) {
                 errs.push(format!(
                     "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
@@ -6733,6 +6830,147 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue921_env_dollar_value_is_not_a_key() {
+        // Round 4 validNB-1 회귀: 값 안의 `$VAR` 는 키가 아니므로 거부하지 않는다.
+        let tree = valid_tree("envfp");
+        let positives: &[&str] = &[
+            "ENV FOO=\"hello $USER\"",
+            "ENV CMD=\"sh -c $FOO\"",
+            "ENV \"FOO\" \"$BAR\"",
+            "ENV FOO $BAR",
+            "ENV FOO=\"a $BAR=1 b\"",
+            "ENV MSG=\"say APT_CONFIG=1\"",
+            "ARG FOO=$BAR",
+            "ENV FOO=\"x\" BAR=\"$Y\"",
+            // 다중 ARG: 2번째 이후 단어도 독립된 키다 — 값 쪽 변수는 통과한다 (`BLK-1`).
+            "ARG FOO BAR=\"$USER\"",
+            "ARG FOO=1 BAR",
+            "ARG FOO=1 BAR=2",
+            "ARG FOO=\"a $USER\" BAR=\"b $Y\"",
+            "ARG FOO='hello $USER'",
+            // 작은따옴표 값·이중따옴표 이스케이프·이중백슬래시는 값이므로 통과한다 (`NB-1`).
+            "ENV FOO='hello $USER'",
+            "ENV FOO=\"he said \\\"hi\\\" $USER\"",
+            "ENV FOO='a\\\\b $USER'",
+            "ENV FOO=\"a\\\\b $USER\"",
+        ];
+        for (n, line) in positives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "값 쪽 `$VAR` 양성 사례 {n} `{line}` 는 통과해야 한다"
+            );
+        }
+        // 키 위치의 `APT_CONFIG`·변수 확장은 계속 fail-closed 로 거부한다.
+        let negatives: &[&str] = &[
+            "ENV $V=/tmp/evil.conf",
+            "ENV \"$V\"=/tmp/evil.conf",
+            "ENV APT_CONFIG$UNDEF=/tmp/evil.conf",
+            "ENV \"APT_CONFIG$UNDEF\"=/tmp/evil.conf",
+            "ENV FOO=\"x\" $BAR=1",
+            "ENV FOO=1 APT_CONFIG=/tmp/evil.conf",
+            "ENV APT_CONFIG /tmp/evil.conf",
+            "ENV \"APT_CONFIG\" \"/tmp/evil.conf\"",
+            "ENV APT\\_CONFIG=/tmp/evil.conf",
+            "ENV \\APT_CONFIG=/tmp/evil.conf",
+            "ARG APT_CONFIG",
+            "ARG $V=/tmp/evil.conf",
+            "ENV $V /tmp/evil.conf",
+            // 다중 ARG: 2번째 이후 단어의 APT_CONFIG·$ 키를 우회 없이 잡는다 (`BLK-1`).
+            "ARG FOO APT_CONFIG=/tmp/evil.conf",
+            "ARG FOO APT_CONFIG",
+            "ARG FOO=1 APT_CONFIG",
+            "ARG FOO $V=/tmp/evil.conf",
+            "ARG FOO=1 $V",
+            "ARG FOO=\"hello $USER\" APT_CONFIG",
+            "ARG FOO BAR APT_CONFIG",
+            "ARG \"APT_CONFIG\"=/tmp/evil.conf",
+            // 백슬래시 정규화 경계: 작은따옴표 안의 백슬래시와 이중백슬래시 키 (`NB-1`).
+            "ENV 'APT\\_CONFIG'=/tmp/evil.conf",
+            "ENV APT\\\\_CONFIG=/tmp/evil.conf",
+        ];
+        for (n, line) in negatives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.iter().any(|e| e.contains("apt") && e.contains("#921")),
+                "키 위치 우회 사례 {n} `{line}` 을 잡아야 한다: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inv10_issue921_malformed_env_arg_fail_closed() {
+        // 코멘트 8164692362 합당 NB-1: BuildKit 이 구문 오류로 빌드를 거부하는 미닫힘 따옴표와
+        // 비레거시 `ENV` 의 `=` 없는 단어를 정적 공급망 게이트에서도 fail-closed 로 거부한다.
+        let tree = valid_tree("envmalformed");
+        let negatives: &[&str] = &[
+            "ENV FOO=\"hello $USER",
+            "ENV FOO=\"hello APT_CONFIG=/tmp/evil.conf",
+            "ENV FOO='hello $USER",
+            "ARG FOO=\"hello $USER",
+            "ARG FOO='hello $USER",
+            "ARG FOO=\"bar APT_CONFIG=/tmp/evil.conf",
+            "ENV FOO=1 $PAIR",
+            "ENV FOO=1 APT_CONFIG",
+            "ENV FOO=\"hello $USER\" APT_CONFIG",
+            "ENV FOO=1 BAR",
+            "ENV \"FOO\"=1 BAR",
+        ];
+        for (n, line) in negatives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.iter().any(|e| {
+                    e.contains("#921") && (e.contains("닫히지 않음") || e.contains("비레거시"))
+                }),
+                "손상된 ENV/ARG 사례 {n} `{line}` 을 fail-closed 로 잡아야 한다: {errs:?}"
+            );
+        }
+        // 양성 대조: 따옴표를 닫고 비레거시 `ENV` 를 모두 `KEY=VALUE` 로 쓰면 통과한다.
+        let positives: &[&str] = &[
+            "ENV FOO=\"hello $USER\"",
+            "ENV FOO='hello $USER'",
+            "ENV FOO=1 BAR=2",
+            "ARG FOO BAR",
+            "ARG FOO=\"hello $USER\"",
+        ];
+        for (n, line) in positives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "정상 ENV/ARG 양성 사례 {n} `{line}` 는 통과해야 한다"
+            );
+        }
     }
 
     #[test]
