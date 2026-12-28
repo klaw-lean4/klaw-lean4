@@ -67,7 +67,10 @@ def applyConst (c : Const) : Amendment → Const
 
 def setsTerm? (a : Amendment) : Bool := a.any fun | .setTerm _ => true | _ => false
 
-def hasZeroTerm? (a : Amendment) : Bool := a.any fun | .setTerm 0 => true | _ => false
+/-- 개정안의 최종 임기가 0년인가. 한 개정안 안의 중간 값(`[.setTerm 0, .setTerm 5]`)은
+최종 문언이 아니므로 보지 않는다(`bundled_net_reduction` 과 같은 순효과 기준). -/
+def finalZeroTerm? (s : State) (a : Amendment) : Bool :=
+  setsTerm? a && (applyConst s.const a).term == 0
 
 def extends? (s : State) (a : Amendment) : Bool :=
   let c' := applyConst s.const a
@@ -75,20 +78,26 @@ def extends? (s : State) (a : Amendment) : Bool :=
 
 def repeals? (a : Amendment) : Bool := a.contains .repeal128_2
 
+/-- 개정안의 순효과로 제128조 제2항이 사라지는가. 한 개정안 안에서 삭제와 복원을 함께 하면
+(`[.repeal128_2, .restore128_2]`) 최종 문언은 그대로이므로 삭제가 아니다. 목록 순서가 아니라
+최종 문언으로 판단한다. -/
+def netRepeals? (s : State) (a : Amendment) : Bool :=
+  s.const.has128_2 && !(applyConst s.const a).has128_2
+
 /-- "임기연장을 위한" 개정인가. -/
 def forExtension (rd : Reading) (s : State) (a : Amendment) : Bool :=
-  extends? s a || (rd == .purposive && repeals? a)
+  extends? s a || (rd == .purposive && netRepeals? s a)
 
 /-- 개정 하나. 위법하면 `none`. 판단은 모두 **개정 전** 상태(`s`)로 한다.
 임기 0년 개정(`setTerm 0`)은 허용하지 않는다. -/
 def amend (rd : Reading) (s : State) (a : Amendment) : Option State :=
-  if hasZeroTerm? a then none else
-  if rd == .selfProtecting && s.const.has128_2 && repeals? a then none else
+  if finalZeroTerm? s a then none else
+  if rd == .selfProtecting && netRepeals? s a then none else
   let c' := applyConst s.const a
   let extInc := setsTerm? a && decide (s.incumbentTerm < c'.term)
   let isShielded := (s.const.shielded.lookup s.incumbent).isSome
   let blocked := (s.const.has128_2 && forExtension rd s a) || (isShielded && extInc)
-  let c'' := if rd == .purposive && s.const.has128_2 && repeals? a then
+  let c'' := if rd == .purposive && netRepeals? s a then
                match c'.shielded.lookup s.incumbent with
                | some _ => c'
                | none => { c' with shielded := (s.incumbent, s.incumbentTerm) :: c'.shielded }
@@ -195,5 +204,35 @@ theorem restore_then_repeal_literal :
 /-- 임기 0년 개정은 거부된다. -/
 theorem zero_term_rejected : ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
     amend rd now [.setTerm 0] = none := by decide
+
+/-- 한 개정안 안에서 제128조 제2항을 지웠다 되살리면 최종 문언이 그대로라, 목적론 해석에서도
+보호 목록에 현직이 오르지 않는다. -/
+theorem bundled_repeal_restore_no_shield :
+    (amend .purposive now [.repeal128_2, .restore128_2]).map
+      (fun s => (s.const.has128_2, s.const.shielded, s.incumbentTerm)) = some (true, [], 5) := by
+  decide
+
+/-- 같은 묶음은 자기보호 해석에서도 위법이 아니다(순효과로 삭제가 없다).
+대조: 삭제만 하면 자기보호 해석에서 위법이다(`two_step_selfProtecting`). -/
+theorem bundled_repeal_restore_selfProtecting_ok :
+    (amend .selfProtecting now [.repeal128_2, .restore128_2]).map (·.const.has128_2) = some true := by
+  decide
+
+/-- 반대로 복원 뒤 삭제로 끝나면 순효과 삭제라 목적론 보호가 선다(순서 대조). -/
+theorem bundled_restore_repeal_shielded :
+    (amendAll .purposive now [[.restore128_2, .repeal128_2], extend8]).map (·.incumbentTerm)
+      = some 5 := by decide
+
+/-- 삭제·복원을 연장과 묶어도 개정 전 헌법이 판단하므로 현직에게는 효력이 없다. -/
+theorem bundled_repeal_restore_extend_blocked :
+    ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
+      (amend rd now [.repeal128_2, .restore128_2, .setTerm 8]).map (·.incumbentTerm) = some 5 := by
+  decide
+
+/-- 중간 값 0년은 최종 문언이 아니다: `[.setTerm 0, .setTerm 5]` 는 허용되고,
+최종값이 0년인 `[.setTerm 5, .setTerm 0]` 은 거부된다. -/
+theorem zero_then_five_ok :
+    (amend .literal now [.setTerm 0, .setTerm 5]).map (·.const.term) = some 5 ∧
+    amend .literal now [.setTerm 5, .setTerm 0] = none := by decide
 
 end KLaw.Amend
