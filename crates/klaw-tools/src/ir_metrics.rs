@@ -116,6 +116,8 @@ pub fn records(path: &Path) -> Option<Vec<Value>> {
 }
 
 /// 샤드 폴더 이름의 번호. `p00`·`p000`·`p0` 은 같은 0번 샤드의 별칭이다 (#870).
+/// `p` + 1~6자리 ASCII 숫자만 샤드로 본다. 이 경계는 `klaw-build` `slice::shard_index`
+/// (`crates/klaw-build/src/slice.rs`)와 같은 규칙이어야 한다 (#870 NB-3).
 pub(crate) fn shard_index(name: &str) -> Option<u64> {
     let rest = name.strip_prefix('p')?;
     if rest.is_empty() || rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
@@ -167,6 +169,9 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         // 정규 표기(pNN)가 있으면 그것만 쓰고, 정규 표기가 없는 별칭 중복은
         // 어느 쪽이 진짜인지 알 수 없어 둘 다 빼고 경고한다.
         let mut shards = Vec::new();
+        let mut alias_warnings: Vec<String> = Vec::new();
+        // 정규 표기(pNN)가 없는 별칭 중복이라 묶음만 빼고 샤드를 하나도 남기지 못했는지 (#870 NB-4).
+        let mut dropped_ambiguous = false;
         for (idx, mut group) in by_index {
             if group.len() == 1 {
                 shards.push(group.pop().unwrap());
@@ -178,8 +183,8 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
                 .iter()
                 .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(canon.as_str()))
                 .cloned();
-            eprintln!(
-                "[ir-metrics] 경고: {}번 샤드 별칭 폴더가 둘 이상임 ({}) — {}",
+            alias_warnings.push(format!(
+                "{}번 샤드 별칭 폴더가 둘 이상임 ({}) — {}",
                 idx,
                 group
                     .iter()
@@ -190,9 +195,11 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
                     Some(k) => format!("정규 표기 {}만 집계합니다", k.display()),
                     None => "정규 표기가 없어 이 샤드를 집계에서 뺍니다".to_string(),
                 }
-            );
+            ));
             if let Some(k) = kept {
                 shards.push(k);
+            } else {
+                dropped_ambiguous = true;
             }
         }
         if !shards.is_empty() {
@@ -227,10 +234,30 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
             };
             if is_active_sharded {
                 found.insert(name, shards);
+                for w in &alias_warnings {
+                    eprintln!("[ir-metrics] 경고: {w}");
+                }
                 continue;
             }
+            // 비활성 샤드 잔재(상위 summary가 비샤드 빌드라고 말함)는 어차피 집계하지 않으므로
+            // 별칭 경고를 남기지 않고 상위 summary 폴백만 쓴다 (#870).
+            if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
+                found.insert(name, vec![d]);
+            }
+            continue;
         }
+        // 샤드가 하나도 남지 않음: 정규 표기 없는 별칭 중복만 있던 경우(#870 NB-4)에도
+        // 코퍼스를 `corpora` 에서 통째로 빠뜨리지 않는다. 상위 summary 가 있으면 예전처럼
+        // 병합본으로, 없으면 `one()` 이 모든 키 null 인 fail-closed 코퍼스로 남긴다.
         if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
+            for w in &alias_warnings {
+                eprintln!("[ir-metrics] 경고: {w}");
+            }
+            found.insert(name, vec![d]);
+        } else if dropped_ambiguous {
+            for w in &alias_warnings {
+                eprintln!("[ir-metrics] 경고: {w}");
+            }
             found.insert(name, vec![d]);
         }
     }
@@ -2354,6 +2381,54 @@ mod tests {
             parts(&root).get("ordin"),
             Some(&vec![ordin.join("p000"), ordin.join("p01")])
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parts_unaligned_alias_only_corpus_fails_closed_870() {
+        // 정규 표기 없는 별칭 중복(p0·p000)뿐이고 상위 summary.json 이 없으면 코퍼스가
+        // corpora 에서 통째로 사라지지 않고 전부 null 인 fail-closed 코퍼스로 남는다 (#870 NB-4).
+        let root =
+            std::env::temp_dir().join(format!("klaw_ir_alias_nb4_870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+        for shard in ["p0", "p000"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(
+                ordin.join(shard).join("summary.json"),
+                r#"{"laws":1,"refs":100}"#,
+            )
+            .unwrap();
+        }
+        assert!(!ordin.join("summary.json").exists());
+        // parts 는 ordin 을 디렉터리 그대로 남긴다 (사라지지 않음).
+        assert_eq!(parts(&root).get("ordin"), Some(&vec![ordin.clone()]));
+        // collect 는 ordin 코퍼스를 모든 키 null 로 유지한다.
+        fs::write(
+            root.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":"2026-12-28T12:00:00Z"}"#,
+        )
+        .unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row, _) = collect(&root, commit, None, None).unwrap();
+        let corpus = row["corpora"]["ordin"]
+            .as_object()
+            .expect("ordin fail-closed corpus");
+        for k in CORPUS_KEYS {
+            assert!(
+                corpus.get(*k).is_some_and(Value::is_null),
+                "{k}: {:?}",
+                corpus.get(*k)
+            );
+        }
+        // 양성 대조: 상위 summary.json 이 있으면 예전처럼 병합본으로 폴백한다.
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"laws":2,"refs":30,"shards":["p0","p000"]}"#,
+        )
+        .unwrap();
+        let (row2, _) = collect(&root, commit, None, None).unwrap();
+        assert_eq!(row2["corpora"]["ordin"]["refs"], 30);
         let _ = fs::remove_dir_all(&root);
     }
 
