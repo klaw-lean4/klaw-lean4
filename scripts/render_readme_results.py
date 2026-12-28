@@ -226,7 +226,9 @@ def check_consistency_with_readme(readme_text, metrics):
     """klaw-results 렌더 전에 README AUTO_KPI 와의 스냅샷·수치 정합성을 본다(P0-1/P0-3).
 
     AUTO_KPI 블록이 없는 README(단위 픽스처 등)에서는 대조할 대상이 없어 빈 목록을 돌려준다.
-    AUTO_KPI 가 있으면 completed 는 스냅샷 날짜와 law/ordin 수가 완전 같아야 하고,
+    AUTO_KPI 가 있으면 completed 는 스냅샷 날짜가 AUTO_KPI 보다 오래되면 거부하고,
+    같은 스냅샷이면 law/ordin 수가 완전 같아야 하며, 더 새로운 스냅샷은 각 구간이
+    기준일을 명시하므로 허용한다(AUTO_KPI 의 다른 수치는 그 스냅샷 기준 그대로 둔다).
     running 은 스냅샷 날짜가 AUTO_KPI 보다 오래되지 않아야 하며, 두 상태 모두 오늘(KST)보다
     미래인 스냅샷 날짜는 거부한다.
     문서 행은 정확 라벨(법령·행정규칙 (law)·자치법규 (ordin))이 정확히 하나씩 있어야 하고,
@@ -268,14 +270,14 @@ def check_consistency_with_readme(readme_text, metrics):
             f"{status} 인데 klaw-results 스냅샷({snap})이 오늘({today_kst}, KST)보다 미래임"
         )
     if status == "completed":
-        if snap != kpi_snap:
+        if snap < kpi_snap:
             errors.append(
-                f"completed 인데 klaw-results 스냅샷({snap})과 AUTO_KPI 스냅샷({kpi_snap})이 불일치"
+                f"completed 인데 klaw-results 스냅샷({snap})이 AUTO_KPI 스냅샷({kpi_snap})보다 오래됨"
             )
-        law_m = KPI_LAWS.search(kpi)
-        if not law_m:
+        law_m = KPI_LAWS.search(kpi) if snap == kpi_snap else None
+        if snap == kpi_snap and not law_m:
             errors.append("AUTO_KPI 에서 규범 분석 법령 수(법령·행정규칙·자치법규)를 읽지 못함")
-        elif LAW_DOC_LABEL in counts and ORDIN_DOC_LABEL in counts:
+        elif law_m and LAW_DOC_LABEL in counts and ORDIN_DOC_LABEL in counts:
             kpi_law = int(law_m.group(1).replace(",", ""))
             kpi_ordin = int(law_m.group(2).replace(",", ""))
             law = counts[LAW_DOC_LABEL]

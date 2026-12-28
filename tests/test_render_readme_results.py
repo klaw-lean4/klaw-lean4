@@ -819,17 +819,34 @@ def test_consistency_snapshot_pairs():
             and "old" not in text,
         )
 
-    # (2) completed: 날짜 불일치 → 실패, 두 날짜 병기, README 그대로(음성)
+    # (2) completed: AUTO_KPI보다 새 스냅샷 → 통과(양성, #1203).
+    # 각 구간이 기준일을 명시하므로 수치 차이는 스냅샷 차이로 설명된다.
     with tempfile.TemporaryDirectory() as td:
-        bad = {**DONE_MATCH, "snapshot_date": "2026-12-10"}
+        newer = {
+            **DONE_MATCH,
+            "snapshot_date": "2026-12-18",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), newer)
+        check(
+            "consistency-completed-newer-snapshot-accepted",
+            r.returncode == 0
+            and "2026-12-18" in text
+            and "| 법령·행정규칙 (law) | 21 |" in text
+            and "old" not in text,
+        )
+
+    # (2b) completed: AUTO_KPI보다 오래된 스냅샷 → 실패, 두 날짜 병기, README 그대로(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {**DONE_MATCH, "snapshot_date": "2026-12-08"}
         r, text = _run_render_with_kpi(Path(td), bad)
         check(
-            "consistency-completed-date-mismatch-rejected",
+            "consistency-completed-stale-snapshot-rejected",
             r.returncode != 0
-            and "2026-12-10" in r.stderr
+            and "2026-12-08" in r.stderr
             and "2026-12-09" in r.stderr,
         )
-        check("consistency-completed-date-mismatch-untouched", "old" in text)
+        check("consistency-completed-stale-snapshot-untouched", "old" in text)
 
     # (3) completed: law 수치 불일치 → 실패(음성)
     with tempfile.TemporaryDirectory() as td:
