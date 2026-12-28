@@ -3493,10 +3493,16 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                 let mut i = 0usize;
                 while i < bytes.len() {
                     match bytes[i] {
+                        // 큰따옴표 안 백슬래시 이스케이프는 다음 바이트를
+                        // 따옴표 토글로 세지 않는다.
+                        b'\\' if in_d => i += 1,
                         b'\'' if !in_d => in_s = !in_s,
                         b'"' if !in_s => in_d = !in_d,
                         b';' if !in_s && !in_d => return false,
-                        b'|' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'|') => {
+                        // 단일 |/& 도 ||/; 와 같은 실패 은폐라 거부한다
+                        // (&& 분할은 아래에서 따로 처리).
+                        b'|' if !in_s && !in_d => return false,
+                        b'&' if !in_s && !in_d && bytes.get(i + 1) != Some(&b'&') => {
                             return false;
                         }
                         b'&' if !in_s && !in_d && bytes.get(i + 1) == Some(&b'&') => {
@@ -6104,6 +6110,10 @@ mod tests {
             "RUN echo \"x && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md || true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md; true",
+            "RUN echo 'x && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md'",
+            "RUN echo \"x\\\" && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\"",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md | true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md & true",
         ] {
             write(
                 &tree.root,
