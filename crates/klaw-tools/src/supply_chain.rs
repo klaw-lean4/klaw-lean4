@@ -2669,6 +2669,345 @@ fn parse_dockerfile_json_array(s: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// 셸 명령을 따옴표를 존중해 토큰으로 나눈다. 연산자(`&&`·`||`·`;`·`|`·`&`·괄호·리다이렉션)는
+/// 별도 토큰으로 남기고, 따옴표는 벗긴다. `#` 주석은 토큰 시작 위치에서만 인정한다.
+fn shell_tokens(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_cur = false;
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' && i + 1 < chars.len() {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                has_cur = true;
+                i += 1;
+            }
+            '\\' if i + 1 < chars.len() => {
+                cur.push(chars[i + 1]);
+                has_cur = true;
+                i += 2;
+            }
+            '#' if !has_cur => break,
+            '&' | '|' => {
+                if has_cur {
+                    out.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+                if i + 1 < chars.len() && chars[i + 1] == ch {
+                    out.push(format!("{ch}{ch}"));
+                    i += 2;
+                } else {
+                    out.push(ch.to_string());
+                    i += 1;
+                }
+            }
+            ';' | '(' | ')' | '`' => {
+                if has_cur {
+                    out.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+                out.push(ch.to_string());
+                i += 1;
+            }
+            '>' | '<' => {
+                // `2>` 처럼 fd 숫자가 붙은 리다이렉션은 숫자까지 연산자로 본다.
+                if has_cur && !cur.chars().all(|c| c.is_ascii_digit()) {
+                    out.push(std::mem::take(&mut cur));
+                }
+                let mut op = std::mem::take(&mut cur);
+                has_cur = false;
+                op.push(ch);
+                i += 1;
+                if i < chars.len() && chars[i] == ch {
+                    op.push(ch);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '&' {
+                    op.push('&');
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '-') {
+                        op.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                out.push(op);
+            }
+            c if c.is_whitespace() => {
+                if has_cur {
+                    out.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+                i += 1;
+            }
+            c => {
+                cur.push(c);
+                has_cur = true;
+                i += 1;
+            }
+        }
+    }
+    if has_cur {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_shell_separator(tok: &str) -> bool {
+    matches!(tok, "&&" | "||" | ";" | "|" | "&" | "(" | ")" | "`")
+}
+
+fn is_redirection(tok: &str) -> bool {
+    let t = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    t.starts_with('>') || t.starts_with('<')
+}
+
+/// apt 패키지 인자가 `이름[:아키텍처]=버전` 으로 정확히 고정됐는지 본다 (#921).
+/// 변수·글로브·로컬 .deb·버전 없는 이름은 그날 아카이브 상태에 따라 달라지므로 거부한다.
+fn is_pinned_apt_package(tok: &str) -> bool {
+    let Some((name, version)) = tok.split_once('=') else {
+        return false;
+    };
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '~' | ':'))
+        || !version.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let (pkg, arch) = match name.split_once(':') {
+        Some((p, a)) => (p, Some(a)),
+        None => (name, None),
+    };
+    if let Some(a) = arch {
+        if a.is_empty()
+            || !a.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return false;
+        }
+    }
+    !pkg.is_empty()
+        && pkg.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && pkg
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '.' | '-'))
+}
+
+/// 값을 받지 않는 apt 플래그. 여기 없는 옵션은 해석을 확정할 수 없어 fail-closed 로 거부한다.
+fn is_apt_flag_option(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-y" | "--yes"
+            | "--assume-yes"
+            | "--assume-no"
+            | "-q"
+            | "--quiet"
+            | "-qq"
+            | "-s"
+            | "--simulate"
+            | "--dry-run"
+            | "--no-act"
+            | "-d"
+            | "--download-only"
+            | "-f"
+            | "--fix-broken"
+            | "-m"
+            | "--ignore-missing"
+            | "--fix-missing"
+            | "--no-install-recommends"
+            | "--install-recommends"
+            | "--no-install-suggests"
+            | "--install-suggests"
+            | "--allow-downgrades"
+            | "--allow-remove-essential"
+            | "--allow-change-held-packages"
+            | "-V"
+            | "--verbose-versions"
+            | "--show-progress"
+            | "-u"
+            | "--show-upgraded"
+            | "--only-upgrade"
+            | "--no-upgrade"
+            | "--reinstall"
+            | "--purge"
+            | "--auto-remove"
+            | "--mark-auto"
+            | "--mark-manual"
+            | "--print-uris"
+            | "--trivial-only"
+            | "-h"
+            | "--help"
+            | "-v"
+            | "--version"
+    ) || (tok.len() > 2
+        && tok.starts_with('-')
+        && !tok.starts_with("--")
+        && tok[1..].chars().all(|c| matches!(c, 'y' | 'q' | 's' | 'd' | 'f' | 'm' | 'u' | 'V')))
+}
+
+/// apt/apt-get 호출 하나(토큰열에서 명령 위치부터)를 검사하고 소비한 토큰 수를 돌려준다 (#921).
+/// `install` 은 모든 패키지가 버전 고정돼야 하고, `upgrade` 계열·`build-dep`·`source` 는
+/// 고정할 방법이 없어 거부한다. `-o`/`-c`/`-t` 처럼 소스·설정을 바꾸는 옵션도 거부한다.
+fn check_apt_invocation(rel: &str, toks: &[String], errs: &mut Vec<String>) -> usize {
+    let mut i = 1usize; // toks[0] 은 apt/apt-get
+    let mut subcommand: Option<String> = None;
+    let mut packages: Vec<String> = Vec::new();
+    let mut only_packages = false;
+    while i < toks.len() {
+        let tok = &toks[i];
+        if is_shell_separator(tok) {
+            break;
+        }
+        if is_redirection(tok) {
+            // `>&2` 처럼 대상이 붙은 형태는 다음 토큰을 먹지 않는다.
+            if !tok.contains('&') {
+                i += 1; // 리다이렉션 대상 건너뜀
+            }
+            i += 1;
+            continue;
+        }
+        if !only_packages && tok == "--" {
+            only_packages = true;
+            i += 1;
+            continue;
+        }
+        if !only_packages && tok.starts_with('-') && tok.len() > 1 {
+            let (name, inline_val) = match tok.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (tok.as_str(), None),
+            };
+            if matches!(
+                name,
+                "-o" | "--option" | "-c" | "--config-file" | "-t" | "--target-release"
+                    | "--default-release" | "-a" | "--host-architecture"
+            ) {
+                errs.push(format!(
+                    "{rel}: Dockerfile apt 옵션 `{name}` 은 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
+                ));
+                i += if inline_val.is_none() { 2 } else { 1 };
+                continue;
+            }
+            if is_apt_flag_option(name) && inline_val.is_none() {
+                i += 1;
+                continue;
+            }
+            errs.push(format!(
+                "{rel}: Dockerfile apt 옵션 `{tok}` 을 해석할 수 없어 거부함 (fail-closed, #921)"
+            ));
+            i += 1;
+            continue;
+        }
+        if subcommand.is_none() {
+            subcommand = Some(tok.clone());
+        } else {
+            packages.push(tok.clone());
+        }
+        i += 1;
+    }
+    match subcommand.as_deref() {
+        None => errs.push(format!(
+            "{rel}: Dockerfile apt 호출에 하위 명령이 없어 거부함 (fail-closed, #921)"
+        )),
+        Some("install") => {
+            if packages.is_empty() {
+                errs.push(format!(
+                    "{rel}: Dockerfile `apt install` 에 패키지 인자가 없음 (표준입력·파일 경유 설치는 고정할 수 없어 거부, #921)"
+                ));
+            }
+            for pkg in &packages {
+                if !is_pinned_apt_package(pkg) {
+                    errs.push(format!(
+                        "{rel}: Dockerfile apt 패키지 `{pkg}` 에 버전 고정이 없음 (`이름=버전` 으로 고정한다, #921)"
+                    ));
+                }
+            }
+        }
+        Some(cmd @ ("upgrade" | "dist-upgrade" | "full-upgrade" | "build-dep" | "source")) => {
+            errs.push(format!(
+                "{rel}: Dockerfile `apt {cmd}` 은 그날 아카이브의 최신판을 끌어오므로 허용되지 않음 (#921)"
+            ));
+        }
+        Some(
+            "update" | "clean" | "autoclean" | "remove" | "purge" | "autoremove" | "check"
+            | "policy" | "show" | "search" | "depends" | "rdepends" | "list" | "download",
+        ) => {
+            if subcommand.as_deref() == Some("download") {
+                for pkg in &packages {
+                    if !is_pinned_apt_package(pkg) {
+                        errs.push(format!(
+                            "{rel}: Dockerfile apt 패키지 `{pkg}` 에 버전 고정이 없음 (`이름=버전` 으로 고정한다, #921)"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(other) => errs.push(format!(
+            "{rel}: Dockerfile apt 하위 명령 `{other}` 을 해석할 수 없어 거부함 (fail-closed, #921)"
+        )),
+    }
+    i
+}
+
+/// 셸 명령 문자열 안의 모든 apt/apt-get 호출을 검사한다. `sh -c "..."` 처럼 공백을 품은
+/// 토큰은 안쪽 명령으로 재귀 검사한다.
+fn check_apt_shell(rel: &str, cmd: &str, depth: usize, errs: &mut Vec<String>) {
+    if depth > 3 {
+        errs.push(format!(
+            "{rel}: Dockerfile 셸 명령 중첩이 너무 깊어 apt 고정을 확인할 수 없음 (fail-closed, #921)"
+        ));
+        return;
+    }
+    let toks = shell_tokens(cmd);
+    check_apt_tokens(rel, &toks, depth, errs);
+}
+
+/// 한계: 명령어 이름을 변수·IFS 로 가린 호출(`a=apt-get; $a install ...`)은 추적하지
+/// 않는다. 반대로 명령 위치가 아닌 `apt` 토큰(예: `echo apt-get`)도 호출로 간주해
+/// 거부할 수 있다. 둘 다 의도적 난독화·설명 문자열 영역이라 fail-closed 쪽으로 둔다.
+fn check_apt_tokens(rel: &str, toks: &[String], depth: usize, errs: &mut Vec<String>) {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = &toks[i];
+        if tok.starts_with("APT_CONFIG=") {
+            errs.push(format!(
+                "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
+            ));
+            i += 1;
+            continue;
+        }
+        if tok.contains(char::is_whitespace) {
+            check_apt_shell(rel, tok, depth + 1, errs);
+            i += 1;
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if base == "apt-get" || base == "apt" {
+            i += check_apt_invocation(rel, &toks[i..], errs).max(1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
 fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>) {
     let text = match fs::read_to_string(dockerfile_path) {
         Ok(t) => t,
@@ -2681,6 +3020,7 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
     let mut stages: BTreeSet<String> = BTreeSet::new();
     let mut saw_from = false;
     let mut lines: Vec<String> = Vec::new();
+    let mut run_heredoc_bodies: Vec<String> = Vec::new();
     let mut logical = String::new();
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut idx = 0usize;
@@ -2704,12 +3044,14 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
         // heredoc 본문은 명령이 아니므로 다음 명령으로 파싱하지 않고 통째로 건너뛴다.
         let mut pending = dockerfile_heredoc_markers(&complete);
         let mut missing_delim: Option<String> = None;
+        let mut heredoc_body: Vec<String> = Vec::new();
         while !pending.is_empty() {
             let (delim, strip_tabs) = pending.remove(0);
             let mut found = false;
             while idx < raw_lines.len() {
                 let body_line = raw_lines[idx].trim_end_matches('\r');
                 idx += 1;
+                heredoc_body.push(body_line.to_string());
                 let candidate = if strip_tabs {
                     body_line.trim_start_matches('\t')
                 } else {
@@ -2730,6 +3072,16 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                 "{rel}: Dockerfile heredoc 종료자 `{delim}` 이(가) 누락됨 (fail-closed, #1001)"
             ));
             return;
+        }
+        {
+            // RUN heredoc 본문은 셸 명령이므로 apt 고정 검사에서 빠지면 우회로가 된다 (#921).
+            let head: Vec<&str> = complete.split_whitespace().take(2).collect();
+            let is_run = head.first().is_some_and(|t| t.eq_ignore_ascii_case("run"))
+                || (head.first().is_some_and(|t| t.eq_ignore_ascii_case("onbuild"))
+                    && head.get(1).is_some_and(|t| t.eq_ignore_ascii_case("run")));
+            if is_run {
+                run_heredoc_bodies.extend(heredoc_body);
+            }
         }
         lines.push(complete);
     }
@@ -2807,7 +3159,7 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
             }
         } else if instr.eq_ignore_ascii_case("run") {
             // BuildKit `RUN --mount=...,from=<image>` 의 외부 이미지 참조도 다이제스트 고정 대상이다.
-            let (opts, _) = dockerfile_leading_options(&tokens);
+            let (opts, next_idx) = dockerfile_leading_options(&tokens);
             for (name, val) in opts {
                 if name != "--mount" {
                     continue;
@@ -2831,6 +3183,39 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                         );
                     }
                 }
+            }
+            // apt 패키지 버전 고정 (#921): 베이스 다이제스트를 고정해도 apt 가 그날의
+            // 최신 패키지를 끌어오면 같은 커밋이 다른 이미지가 된다.
+            let skip = next_idx + if onbuild { 1 } else { 0 };
+            let remainder = dockerfile_skip_ws_tokens(line, skip);
+            if remainder.starts_with('[') {
+                match parse_dockerfile_json_array(remainder) {
+                    Ok(items) => check_apt_tokens(rel, &items, 0, errs),
+                    Err(e) => errs.push(format!(
+                        "{rel}: Dockerfile JSON 배열 `RUN` 파싱 실패: {e} (#921)"
+                    )),
+                }
+            } else if !remainder.is_empty() {
+                check_apt_shell(rel, remainder, 0, errs);
+            }
+        } else if instr.eq_ignore_ascii_case("env") || instr.eq_ignore_ascii_case("arg") {
+            // APT_CONFIG 는 -o/-c 와 같은 소스·설정 변경 경로라 환경변수로도 막는다 (#921).
+            // BuildKit 은 ENV 키의 따옴표·백슬래시 이스케이프를 확장 단계에서 벗기고
+            // 변수 확장까지 하므로, 따옴표·백슬래시를 제거한 뒤 비교하고 키에 변수
+            // 확장이 있으면 확정할 수 없어 fail-closed 로 거부한다.
+            if tokens[1..].iter().any(|t| {
+                let normalized: String = t
+                    .chars()
+                    .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
+                    .collect();
+                let key = normalized.split('=').next().unwrap_or(&normalized);
+                normalized == "APT_CONFIG"
+                    || normalized.starts_with("APT_CONFIG=")
+                    || key.contains('$')
+            }) {
+                errs.push(format!(
+                    "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
+                ));
             }
         } else if instr.eq_ignore_ascii_case("add") {
             // 원격 ADD(`http(s)://...`)는 `--checksum=` 고정이 있을 때만 허용한다.
@@ -2876,6 +3261,9 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
                 }
             }
         }
+    }
+    for body_line in &run_heredoc_bodies {
+        check_apt_shell(rel, body_line, 0, errs);
     }
     if !saw_from {
         errs.push(format!("{rel}: Dockerfile 에 `FROM` 명령이 없음"));
@@ -6224,6 +6612,124 @@ mod tests {
             &format!(
                 "FROM ubuntu:26.04@sha256:{DIGEST_64}\r\n\
                  RUN target/release/klaw-tools \\\r\n  license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\r\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    fn dockerfile_with_run(run: &str) -> String {
+        format!(
+            "FROM ubuntu:26.04@sha256:{DIGEST_64}\n{run}\n\
+             RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+        )
+    }
+
+    #[test]
+    fn issue_921_apt_packages_must_be_version_pinned() {
+        let tree = valid_tree("aptpin");
+        // 양성: 버전 고정(에포크·아키텍처 접미사·따옴표·옵션 혼합 포함)은 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run(
+                "RUN apt-get update && apt-get install -y --no-install-recommends \
+                 ca-certificates=20261130ubuntu0.26.04.1 \"curl=8.18.0-1ubuntu2.9\" \
+                 git=1:2.53.0-1ubuntu1.2 jq:amd64=1.8.1-4ubuntu2.2 -q \
+                 && rm -rf /var/lib/apt/lists/*",
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // 음성: 미고정 패키지는 거부하고, 고정하면 같은 검사를 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run("RUN apt-get update && apt-get install -y curl git=1:2.53.0-1ubuntu1.2"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["apt 패키지 `curl`", "버전 고정"]),
+            "미고정 curl 을 잡아야 한다: {errs:?}"
+        );
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run("RUN apt-get update && apt-get install -y curl=8.18.0-1ubuntu2.9 git=1:2.53.0-1ubuntu1.2"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn issue_921_apt_pin_bypasses_are_reported() {
+        let tree = valid_tree("aptbypass");
+        let cases: &[&str] = &[
+            "RUN apt install -y curl",
+            "RUN /usr/bin/apt-get install -y curl",
+            "RUN sudo apt-get install -y curl",
+            "RUN DEBIAN_FRONTEND=noninteractive apt-get install -y curl",
+            "RUN sh -c \"apt-get install -y curl\"",
+            "RUN [\"apt-get\", \"install\", \"-y\", \"curl\"]",
+            "RUN apt-get install -y $PKGS",
+            "RUN apt-get install -y curl=*",
+            "RUN apt-get install -y curl=",
+            "RUN apt-get install -y ./curl.deb",
+            "RUN apt-get upgrade -y",
+            "RUN apt-get dist-upgrade -y",
+            "RUN apt-get build-dep -y curl",
+            "RUN apt-get -o Dir::Etc::sourcelist=/tmp/x.list install -y curl=8.18.0-1ubuntu2.9",
+            "RUN echo curl | xargs apt-get install -y",
+            "RUN apt-get install -y --frobnicate curl=8.18.0-1ubuntu2.9",
+            "RUN apt-get install curl -y",
+            "RUN <<EOF\napt-get install -y curl\nEOF",
+            "RUN echo `apt-get install -y curl`",
+            "RUN X=`apt-get install -y curl`",
+            "RUN sh -c \"x=`apt-get install -y curl`\"",
+            "RUN <<EOF\nX=`apt-get install -y curl`\nEOF",
+            "RUN APT_CONFIG=/tmp/evil.conf apt-get install -y curl=8.18.0-1ubuntu2.9",
+            "ENV APT_CONFIG=/tmp/evil.conf",
+            "ENV \"APT_CONFIG\"=\"/tmp/evil.conf\"",
+            "ENV 'APT_CONFIG' '/tmp/evil.conf'",
+            "ARG \"APT_CONFIG\"=/tmp/evil.conf",
+            "ENV APT\\_CONFIG=/tmp/evil.conf",
+            "ENV \\APT_CONFIG=/tmp/evil.conf",
+            "ENV APT_CONFIG\\=/tmp/evil.conf",
+            "ENV $V=/tmp/evil.conf",
+            "RUN apt-get install -y --allow-unauthenticated curl=8.18.0-1ubuntu2.9",
+        ];
+        for (n, run) in cases.iter().enumerate() {
+            write(&tree.root, "Dockerfile", &dockerfile_with_run(run));
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.iter().any(|e| e.contains("apt") && e.contains("#921")),
+                "우회 사례 {n} `{run}` 을 잡아야 한다: {errs:?}"
+            );
+        }
+        // 음성 대조: 고정된 형태로 바꾸면 전부 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run("RUN apt-get update && apt-get install -y curl=8.18.0-1ubuntu2.9 && apt-get clean"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run("RUN echo `apt-get install -y curl=8.18.0-1ubuntu2.9`"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run(
+                "ENV FOO=\"bar\"\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9",
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // 값 쪽 변수 확장은 키가 아니므로 통과한다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &dockerfile_with_run(
+                "ENV PATH=$PATH:/opt/bin\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9",
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
