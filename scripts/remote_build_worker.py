@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -127,15 +128,46 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_int(value) -> bool:
+    """bool 은 int 의 서브클래스라 True == 1 로 검사를 우회하므로 제외한다."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_positive_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
+        and value not in (float("inf"), float("-inf"))
+        and value == value  # NaN 거부
+    )
+
+
+# 디렉터리 fsync 를 지원하지 않는 파일시스템이 돌려주는 errno 만 용인한다.
+# EIO/ENOSPC 같은 실제 내구성 오류는 삼키지 않고 전파한다 (INV-07).
+_FSYNC_DIR_UNSUPPORTED = frozenset(
+    e
+    for e in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if e is not None
+)
+
+
 def _fsync_dir(path: Path) -> None:
     try:
         fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as e:
+        if e.errno in _FSYNC_DIR_UNSUPPORTED:
+            return
+        raise
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as e:
+        if e.errno not in _FSYNC_DIR_UNSUPPORTED:
+            raise
     finally:
         os.close(fd)
 
@@ -243,8 +275,9 @@ def normalize_job_spec(raw) -> dict:
     unknown = set(raw) - _SPEC_KEYS
     if unknown:
         raise ValidationError(f"작업 명세에 모르는 필드가 있습니다: {sorted(unknown)}")
-    if raw.get("schema", SCHEMA) != SCHEMA:
-        raise ValidationError(f"지원하지 않는 명세 schema: {raw.get('schema')!r}")
+    schema = raw.get("schema", SCHEMA)
+    if not _is_int(schema) or schema != SCHEMA:
+        raise ValidationError(f"지원하지 않는 명세 schema: {schema!r}")
 
     stage = raw.get("stage")
     if not isinstance(stage, str) or not _TOKEN_RE.match(stage):
@@ -456,7 +489,7 @@ def verify_output_dir(spec: dict, root: Path, manifest_files=None) -> dict:
             entry = manifest_files[rel]
             if not isinstance(entry, dict):
                 raise RejectError(f"결과 매니페스트 항목 형식이 잘못됐습니다: {rel}")
-            if entry.get("size") != size:
+            if not _is_int(entry.get("size")) or entry.get("size") != size:
                 raise RejectError(f"산출물 크기가 매니페스트와 다릅니다: {rel}")
             if entry.get("sha256") != digest:
                 raise RejectError(f"산출물 해시가 매니페스트와 다릅니다: {rel}")
@@ -597,35 +630,50 @@ class Coordinator:
 
     def assign(self, job_id, worker, ttl_seconds=900, max_jobs_per_worker=None, now=None):
         validate_worker_name(worker)
-        if ttl_seconds <= 0:
+        if not _is_positive_number(ttl_seconds):
             raise ValidationError("ttl_seconds 는 양수여야 합니다")
+        if max_jobs_per_worker is not None and (
+            not _is_int(max_jobs_per_worker) or max_jobs_per_worker <= 0
+        ):
+            raise ValidationError("max_jobs_per_worker 는 양의 정수여야 합니다")
         with self._locked():
             now = time.time() if now is None else now
             record = self._load_job(job_id)
             if record["status"] == "done":
                 raise LeaseError(f"job {job_id} 는 이미 완료됐습니다")
             existing = self._find_lease(job_id)
+            expired_lease = None
             if existing is not None:
-                _, lease, path = existing
-                if lease["expires_at"] > now:
+                _, existing_lease, existing_path = existing
+                if existing_lease["expires_at"] > now:
                     raise LeaseError(
-                        f"job {job_id} 는 워커 {lease['worker']} 에게 "
+                        f"job {job_id} 는 워커 {existing_lease['worker']} 에게 "
                         "이미 할당돼 있습니다 (중복 할당 방지)"
                     )
-                self._remove_lease_file(path)
-                self._record_event(record, now, "lease_expired", lease["worker"])
+                expired_lease = (existing_lease, existing_path)
+            # 상한 검사를 만료 lease 회수보다 먼저 한다. 회수 후 상한에서
+            # 거부되면 lease 파일 없는 leased 상태로 고아가 돼 expire() 가
+            # 다시 보지 못한다.
             if max_jobs_per_worker is not None:
                 active = 0
                 worker_dir = self.leases_dir / worker
                 if worker_dir.is_dir():
-                    for path in worker_dir.glob("*.json"):
-                        lease = read_json_file(path, "lease")
-                        if lease["expires_at"] > now:
+                    for active_path in worker_dir.glob("*.json"):
+                        active_lease = read_json_file(active_path, "lease")
+                        if active_lease["expires_at"] > now:
                             active += 1
                 if active >= max_jobs_per_worker:
                     raise LeaseError(
                         f"워커 {worker} 의 동시 작업 상한({max_jobs_per_worker})에 도달했습니다"
                     )
+            if expired_lease is not None:
+                old_lease, old_path = expired_lease
+                # pending 기록을 lease 파일 삭제보다 먼저 영속화한다.
+                # 이후 단계가 실패해도 작업은 재배정 가능한 상태로 남는다.
+                record["status"] = "pending"
+                self._record_event(record, now, "lease_expired", old_lease["worker"])
+                self._save_job(record)
+                self._remove_lease_file(old_path)
             epoch = record["epoch"] + 1
             lease = {
                 "schema": SCHEMA,
@@ -659,6 +707,8 @@ class Coordinator:
                 raise LeaseError("heartbeat 토큰이 현재 lease 와 다릅니다")
             if lease["expires_at"] <= now:
                 raise LeaseError("만료된 lease 는 heartbeat 로 되살릴 수 없습니다")
+            if not _is_positive_number(lease.get("ttl_seconds")):
+                raise LeaseError("lease ttl_seconds 가 잘못됐습니다")
             lease["heartbeat_at"] = now
             lease["expires_at"] = now + lease["ttl_seconds"]
             atomic_write_json(path, lease)
@@ -681,19 +731,23 @@ class Coordinator:
                             self._remove_lease_file(path)
                             cleaned.append(job_id)
                         elif lease["expires_at"] <= now:
-                            self._remove_lease_file(path)
                             record["status"] = "pending"
                             self._record_event(
                                 record, now, "lease_expired", lease["worker"]
                             )
                             self._save_job(record)
+                            self._remove_lease_file(path)
                             expired.append(job_id)
             return {"expired": expired, "cleaned": cleaned}
 
     # -- 결과 수신·주입 -----------------------------------------------------
 
     def _verify_manifest_binding(self, spec, manifest):
-        if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
+        if (
+            not isinstance(manifest, dict)
+            or not _is_int(manifest.get("schema"))
+            or manifest.get("schema") != SCHEMA
+        ):
             raise RejectError("결과 매니페스트 schema 가 잘못됐습니다")
         for key in ("job_id", "stage", "shard", "normalized_slice_key", "input_digest"):
             if manifest.get(key) != spec[key]:
@@ -714,8 +768,24 @@ class Coordinator:
         staging_dir = Path(staging_dir)
         dest_dir = Path(dest_dir)
         manifest_path = staging_dir / MANIFEST_NAME
-        if staging_dir.is_symlink() or not manifest_path.is_file():
+        if (
+            staging_dir.is_symlink()
+            or manifest_path.is_symlink()
+            or not manifest_path.is_file()
+        ):
             raise WorkerError("스테이징 결과 매니페스트가 없습니다 (운영 오류로 보고, lease 유지)")
+        # dest 가 스테이징 안(예: staging/result)이거나 스테이징을 품으면
+        # 멱등 분기로 빠져 산출물이 임시 스테이징에 남은 채 done 이 된다.
+        staging_resolved = staging_dir.resolve()
+        dest_resolved = dest_dir.resolve()
+        if (
+            dest_resolved == staging_resolved
+            or dest_resolved.is_relative_to(staging_resolved)
+            or staging_resolved.is_relative_to(dest_resolved)
+        ):
+            raise WorkerError(
+                "주입 대상과 스테이징 디렉터리가 겹칩니다 (운영 오류로 보고, lease 유지)"
+            )
         manifest = read_json_file(manifest_path, "결과 매니페스트")
 
         with self._locked():
@@ -741,6 +811,7 @@ class Coordinator:
             token_hash = sha256_bytes(lease["token"].encode("utf-8"))
             if (
                 manifest.get("worker") != lease_worker
+                or not _is_int(manifest.get("epoch"))
                 or manifest.get("epoch") != lease["epoch"]
                 or not hmac.compare_digest(
                     str(manifest.get("lease_token_sha256", "")), token_hash
@@ -751,10 +822,10 @@ class Coordinator:
                     "(만료·재배정된 워커의 늦은 결과로 보고 거부, 현재 lease 유지)"
                 )
             if lease["expires_at"] <= now:
-                self._remove_lease_file(lease_path)
                 record["status"] = "pending"
                 self._record_event(record, now, "lease_expired", lease_worker)
                 self._save_job(record)
+                self._remove_lease_file(lease_path)
                 raise LeaseError("lease 가 만료돼 결과를 받지 않습니다 (재배정 대상)")
 
             try:
@@ -782,17 +853,17 @@ class Coordinator:
                     _fsync_dir(dest_dir.parent)
                     already = False
             except RejectError as e:
-                self._remove_lease_file(lease_path)
                 record["status"] = "pending"
                 record["attempts"] += 1
                 self._record_event(record, now, "result_rejected", str(e)[:200])
                 self._save_job(record)
+                self._remove_lease_file(lease_path)
                 raise
 
-            self._remove_lease_file(lease_path)
             record["status"] = "done"
             self._record_event(record, now, "accepted", lease_worker)
             self._save_job(record)
+            self._remove_lease_file(lease_path)
             return {
                 "job_id": job_id,
                 "status": "done",
@@ -811,6 +882,8 @@ class Coordinator:
 
 def build_result_manifest(spec, worker, token, epoch, output_dir) -> dict:
     validate_worker_name(worker)
+    if not _is_int(epoch) or epoch <= 0:
+        raise ValidationError("epoch 는 양의 정수여야 합니다")
     measured = verify_output_dir(spec, Path(output_dir))
     return {
         "schema": SCHEMA,
@@ -844,11 +917,17 @@ def submit_result(spec, worker, token, epoch, output_dir, staging_dir) -> dict:
         for rel in spec["expected_outputs"]:
             dst = result_tmp / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(output_dir / rel, dst)
-            with open(dst, "rb") as f:
-                os.fsync(f.fileno())
+            # 쓰기 fd 를 fsync 한다. 읽기 전용 fd fsync 는 엄격한 POSIX
+            # 파일시스템에서 EBADF/EINVAL 로 실패할 수 있다.
+            with open(output_dir / rel, "rb") as src, open(dst, "wb") as out:
+                shutil.copyfileobj(src, out, length=1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
         # 복사본 전건 재검증 (부분 복사·손상 차단).
         verify_output_dir(spec, result_tmp, manifest["files"])
+        for dirpath, _dirnames, _filenames in os.walk(result_tmp, topdown=False):
+            _fsync_dir(Path(dirpath))
+        _fsync_dir(tmp)
         atomic_write_json(tmp / MANIFEST_NAME, manifest)
         os.rename(tmp, staging_dir)
         _fsync_dir(staging_dir.parent)
@@ -878,6 +957,10 @@ def run_job(
     --allow-job-command 로 명시 허용한 경우에만 실행한다. 운영자가
     직접 준 명령(command 인자)은 항상 우선한다.
     """
+    if timeout is not None and not _is_positive_number(timeout):
+        raise WorkerError("timeout 은 양수여야 합니다")
+    if not _is_positive_number(heartbeat_interval):
+        raise WorkerError("heartbeat_interval 은 양수여야 합니다")
     if command is None:
         if spec.get("command") is None:
             raise WorkerError("실행할 명령이 없습니다 (명세 command 도, 직접 명령도 없음)")
@@ -926,13 +1009,15 @@ def run_job(
                 proc.kill()
             proc.wait()
             raise WorkerError(f"작업 명령이 시간 제한({timeout}초)을 넘겨 종료됐습니다") from None
+        if rc != 0:
+            raise WorkerError(f"작업 명령이 실패했습니다 (exit {rc}), 제출하지 않습니다")
+        # 제출(복사·이중 해시) 중에도 heartbeat 를 유지한다. 먼저 멈추면
+        # 큰 샤드 제출 도중 lease 가 만료돼 재배정될 수 있다.
+        return submit_result(spec, worker, token, epoch, output_dir, staging_dir)
     finally:
         stop.set()
         if hb_thread is not None:
             hb_thread.join(timeout=5)
-    if rc != 0:
-        raise WorkerError(f"작업 명령이 실패했습니다 (exit {rc}), 제출하지 않습니다")
-    return submit_result(spec, worker, token, epoch, output_dir, staging_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +1027,8 @@ def run_job(
 
 def _load_spec_file(path) -> dict:
     data = read_json_file(Path(path), "작업 명세")
+    if not isinstance(data, dict):
+        raise WorkerError("작업 명세 파일은 JSON 객체여야 합니다")
     if isinstance(data, dict) and "spec" in data and isinstance(data["spec"], dict):
         data = data["spec"]
     # 정규화는 멱등이다: 코디네이터가 준 정규화 명세를 다시 통과시켜도
@@ -969,10 +1056,38 @@ def _load_spec_file(path) -> dict:
 
 def _load_lease_file(path) -> dict:
     lease = read_json_file(Path(path), "lease")
+    if not isinstance(lease, dict):
+        raise WorkerError("lease 파일은 JSON 객체여야 합니다")
     for key in ("job_id", "worker", "token", "epoch"):
         if key not in lease:
             raise WorkerError(f"lease 파일에 {key} 가 없습니다")
+    if not _is_int(lease["epoch"]) or lease["epoch"] <= 0:
+        raise WorkerError("lease epoch 는 양의 정수여야 합니다")
+    for key in ("job_id", "worker", "token"):
+        if not isinstance(lease[key], str) or not lease[key]:
+            raise WorkerError(f"lease {key} 는 비어 있지 않은 문자열이어야 합니다")
     return lease
+
+
+def _load_token_file(path) -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise WorkerError(
+            f"토큰 파일을 읽을 수 없습니다: {e.__class__.__name__}"
+        ) from None
+    except UnicodeDecodeError:
+        raise WorkerError("토큰 파일이 UTF-8 텍스트가 아닙니다") from None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            raise WorkerError("토큰 파일 JSON 형식이 잘못됐습니다") from None
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token:
+            raise WorkerError("토큰 파일 JSON 에 token 문자열이 없습니다")
+        return token
+    return text
 
 
 def _print_json(obj) -> None:
@@ -1062,9 +1177,7 @@ def main(argv=None) -> int:
                 _print_json({"ok": True, "lease": lease})
         elif args.cmd == "heartbeat":
             if args.token_file:
-                token = Path(args.token_file).read_text(encoding="utf-8").strip()
-                if token.startswith("{"):
-                    token = json.loads(token)["token"]
+                token = _load_token_file(args.token_file)
             else:
                 token = os.environ.get(args.token_env, "")
             if not token:
@@ -1124,6 +1237,14 @@ def main(argv=None) -> int:
                          "files": len(manifest["files"])})
     except WorkerError as e:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False),
+              file=sys.stderr)
+        return 2
+    except OSError as e:
+        # 파일시스템 운영 오류(EIO/ENOSPC 등)는 traceback 대신 구조화해
+        # 보고한다. 프로그래밍 오류는 그대로 드러낸다.
+        print(json.dumps({"ok": False,
+                          "error": f"{e.__class__.__name__}: {e}"},
+                         ensure_ascii=False),
               file=sys.stderr)
         return 2
     return 0

@@ -10,14 +10,17 @@ gpu off/auto 가 같은 작업으로 정규화된다.
 작업은 재배정 가능 상태로 돌아간다.
 """
 
+import errno
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -419,6 +422,275 @@ class RemoteBuildWorkerTest(unittest.TestCase):
                 command=[sys.executable, "-c", "raise SystemExit(3)"],
             )
         self.assertFalse((self.base / "staging").exists())
+
+    # -- 적대 리뷰 blk/nb 회귀 (INV-10 양성/음성) ---------------------------
+
+    def test_assign_max_jobs_rejection_does_not_orphan_expired_lease(self):
+        # BLK-1 음성: 상한 거부 후에도 lease 파일이 남아 expire 가 회수한다.
+        record1 = self.coord.add_job(make_spec(shard="p04"), now=self.now)
+        record2 = self.coord.add_job(make_spec(shard="p05"), now=self.now)
+        job1 = record1["spec"]["job_id"]
+        job2 = record2["spec"]["job_id"]
+        self.coord.assign(job1, "worker-a", ttl_seconds=100, now=self.now)
+        self.coord.assign(job2, "worker-b", ttl_seconds=1000, now=self.now)
+        with self.assertRaises(rbw.LeaseError):
+            self.coord.assign(job1, "worker-b", ttl_seconds=100,
+                              max_jobs_per_worker=1, now=self.now + 200)
+        self.assertEqual(self.coord.get_job(job1)["status"], "leased")
+        expired = self.coord.expire(now=self.now + 200)
+        self.assertEqual(expired["expired"], [job1])
+        self.assertEqual(self.coord.get_job(job1)["status"], "pending")
+        # 양성: 회수 후 재배정된다.
+        lease = self.coord.assign(job1, "worker-c", ttl_seconds=100,
+                                  now=self.now + 201)
+        self.assertEqual(lease["worker"], "worker-c")
+
+    def test_assign_lease_write_failure_leaves_pending(self):
+        # BLK-1 음성: 만료 회수 뒤 lease 기록이 실패해도 pending 으로 남는다.
+        spec, _ = self.add_and_assign(ttl=100)
+        original = rbw.atomic_write_json
+
+        def fail_lease_write(path, obj):
+            if "leases" in Path(path).parts:
+                raise OSError(errno.EIO, "injected")
+            return original(path, obj)
+
+        with mock.patch.object(rbw, "atomic_write_json", fail_lease_write):
+            with self.assertRaises(OSError):
+                self.coord.assign(spec["job_id"], "worker-b",
+                                  ttl_seconds=100, now=self.now + 200)
+        self.assertEqual(self.coord.get_job(spec["job_id"])["status"], "pending")
+        # 양성: 재시도하면 재배정된다.
+        lease = self.coord.assign(spec["job_id"], "worker-b",
+                                  ttl_seconds=100, now=self.now + 201)
+        self.assertEqual(lease["worker"], "worker-b")
+
+    def test_run_job_heartbeat_continues_during_submit(self):
+        # BLK-2 양성: 제출 구간에도 heartbeat 가 계속 돈다.
+        spec, lease = self.add_and_assign()
+        beats = []
+        observed = {}
+        original_submit = rbw.submit_result
+
+        def slow_submit(*args, **kwargs):
+            start = len(beats)
+            time.sleep(0.25)
+            observed["during"] = len(beats) - start
+            return original_submit(*args, **kwargs)
+
+        output = self.make_output()
+        with mock.patch.object(rbw, "submit_result", slow_submit):
+            rbw.run_job(
+                spec, lease["worker"], lease["token"], lease["epoch"],
+                self.base, output, self.base / "staging",
+                command=[sys.executable, "-c", "pass"],
+                heartbeat_fn=lambda: beats.append(1),
+                heartbeat_interval=0.02,
+            )
+        self.assertGreaterEqual(observed["during"], 2)
+        self.assertTrue((self.base / "staging/result-manifest.json").is_file())
+
+    def test_fsync_dir_propagates_real_errors_only(self):
+        # BLK-3 음성: EIO/ENOSPC 는 전파한다. 양성: 미지원 errno 만 용인한다.
+        for err in (errno.EIO, errno.ENOSPC):
+            with mock.patch("os.fsync", side_effect=OSError(err, "injected")):
+                with self.assertRaises(OSError):
+                    rbw._fsync_dir(self.base)
+        for err in (errno.EINVAL, errno.ENOTSUP):
+            with mock.patch("os.fsync", side_effect=OSError(err, "injected")):
+                rbw._fsync_dir(self.base)  # 예외 없이 통과해야 한다
+        rbw._fsync_dir(self.base)
+
+    def test_submit_fsyncs_writable_file_fds(self):
+        # BLK-3: 제출 파일 fsync 는 읽기 전용 fd 가 아니어야 한다.
+        spec, lease = self.add_and_assign()
+        modes = []
+        original_fsync = os.fsync
+
+        def recording_fsync(fd):
+            import stat as stat_mod
+
+            if not stat_mod.S_ISDIR(os.fstat(fd).st_mode):
+                import fcntl as fcntl_mod
+                modes.append(fcntl_mod.fcntl(fd, fcntl_mod.F_GETFL) & os.O_ACCMODE)
+            return original_fsync(fd)
+
+        with mock.patch("os.fsync", recording_fsync):
+            self.submit(spec, lease)
+        self.assertTrue(modes)
+        self.assertTrue(all(m != os.O_RDONLY for m in modes))
+
+    def test_bool_rejected_for_integer_fields(self):
+        # NB-1 음성: bool 이 int 검사를 우회하지 못한다.
+        with self.assertRaises(rbw.ValidationError):
+            rbw.normalize_job_spec(make_spec(schema=True))
+        record = self.coord.add_job(make_spec(), now=self.now)
+        job_id = record["spec"]["job_id"]
+        with self.assertRaises(rbw.ValidationError):
+            self.coord.assign(job_id, "worker-a", ttl_seconds=True, now=self.now)
+        with self.assertRaises(rbw.ValidationError):
+            self.coord.assign(job_id, "worker-a", ttl_seconds=100,
+                              max_jobs_per_worker=True, now=self.now)
+        # 양성: 정상 정수는 통과한다.
+        lease = self.coord.assign(job_id, "worker-a", ttl_seconds=100,
+                                  max_jobs_per_worker=1, now=self.now)
+        spec = record["spec"]
+        with self.assertRaises(rbw.ValidationError):
+            rbw.build_result_manifest(spec, "worker-a", lease["token"], True,
+                                      self.make_output())
+
+    def test_bool_manifest_epoch_and_schema_rejected(self):
+        # NB-1 음성: epoch=true(epoch 1 과 동등)는 fencing 에서 거부되고
+        # lease 가 유지된다. 양성: 원래 매니페스트로는 수락된다.
+        spec, lease = self.add_and_assign()
+        self.submit(spec, lease)
+        manifest_path = self.base / "staging/result-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["epoch"] = True
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaises(rbw.LeaseError):
+            self.coord.accept(spec["job_id"], self.base / "staging",
+                              self.base / "dest", now=self.now + 10)
+        self.assertEqual(self.coord.get_job(spec["job_id"])["status"], "leased")
+        manifest["epoch"] = lease["epoch"]
+        manifest_path.write_text(json.dumps(manifest))
+        result = self.coord.accept(spec["job_id"], self.base / "staging",
+                                   self.base / "dest", now=self.now + 11)
+        self.assertEqual(result["status"], "done")
+
+    def test_bool_manifest_schema_and_size_rejected(self):
+        # NB-1 음성: schema=true, 1바이트 파일의 size=true 모두 거부된다.
+        spec, lease = self.add_and_assign(
+            make_spec(shard="p06"),
+        )
+        output = self.make_output(
+            "one-byte",
+            files={"shard/out.jsonl": b"x", "shard/meta.json": b"y"},
+        )
+        self.submit(spec, lease, output=output, staging_name="staging-bool")
+        manifest_path = self.base / "staging-bool/result-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"]["shard/out.jsonl"]["size"] = True
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaises(rbw.RejectError):
+            self.coord.accept(spec["job_id"], self.base / "staging-bool",
+                              self.base / "dest-bool", now=self.now + 10)
+        self.assertEqual(self.coord.get_job(spec["job_id"])["status"], "pending")
+        # schema=true 는 바인딩 검증에서 직접 거부된다.
+        manifest["schema"] = True
+        with self.assertRaises(rbw.RejectError):
+            self.coord._verify_manifest_binding(spec, manifest)
+
+    def test_epoch_only_mismatch_rejected_fencing(self):
+        # NB-4 음성: 같은 워커·토큰에서 epoch 만 바꿔도 거부된다.
+        spec, lease = self.add_and_assign()
+        self.submit(spec, lease)
+        manifest_path = self.base / "staging/result-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["epoch"] = lease["epoch"] + 1
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaises(rbw.LeaseError):
+            self.coord.accept(spec["job_id"], self.base / "staging",
+                              self.base / "dest", now=self.now + 10)
+        self.assertFalse((self.base / "dest").exists())
+        self.assertEqual(self.coord.get_job(spec["job_id"])["status"], "leased")
+        # 양성: 원래 epoch 로 되돌리면 같은 lease 로 수락된다.
+        manifest["epoch"] = lease["epoch"]
+        manifest_path.write_text(json.dumps(manifest))
+        result = self.coord.accept(spec["job_id"], self.base / "staging",
+                                   self.base / "dest", now=self.now + 11)
+        self.assertEqual(result["status"], "done")
+
+    def test_symlinked_manifest_and_overlapping_dest_rejected(self):
+        # NB-2 음성: 심링크 매니페스트와 겹치는 dest 는 lease 유지 거부.
+        spec, lease = self.add_and_assign()
+        self.submit(spec, lease)
+        staging = self.base / "staging"
+        manifest_path = staging / "result-manifest.json"
+        real_manifest = manifest_path.read_bytes()
+        outside = self.base / "outside-manifest.json"
+        outside.write_bytes(real_manifest)
+        manifest_path.unlink()
+        manifest_path.symlink_to(outside)
+        with self.assertRaises(rbw.WorkerError):
+            self.coord.accept(spec["job_id"], staging, self.base / "dest",
+                              now=self.now + 10)
+        self.assertEqual(self.coord.get_job(spec["job_id"])["status"], "leased")
+        manifest_path.unlink()
+        manifest_path.write_bytes(real_manifest)
+        for dest in (staging / "result", staging, self.base):
+            with self.assertRaises(rbw.WorkerError):
+                self.coord.accept(spec["job_id"], staging, dest,
+                                  now=self.now + 10)
+            self.assertEqual(
+                self.coord.get_job(spec["job_id"])["status"], "leased")
+        # 양성: 겹치지 않는 dest 로는 수락된다.
+        result = self.coord.accept(spec["job_id"], staging,
+                                   self.base / "dest", now=self.now + 11)
+        self.assertEqual(result["status"], "done")
+
+    def test_run_job_rejects_non_positive_timeout_and_interval(self):
+        # NB-3 음성: 비양수 timeout/interval 은 명령 실행 전에 거부된다.
+        spec, lease = self.add_and_assign()
+        for kwargs in ({"timeout": 0}, {"timeout": -1},
+                       {"heartbeat_interval": 0}, {"heartbeat_interval": -5},
+                       {"timeout": True}):
+            with self.assertRaises(rbw.WorkerError):
+                rbw.run_job(
+                    spec, lease["worker"], lease["token"], lease["epoch"],
+                    self.base, self.base / "run-output",
+                    self.base / "staging",
+                    command=[sys.executable, "-c", "pass"], **kwargs,
+                )
+        self.assertFalse((self.base / "staging").exists())
+
+    def test_cli_heartbeat_token_file_errors_are_structured(self):
+        # NB-3 음성: 누락·깨진 토큰 파일은 traceback 없이 rc=2 다.
+        # CLI 는 실제 시각을 쓰므로 만료가 실제 시각보다 뒤인 lease 를 쓴다.
+        spec, lease = self.add_and_assign(ttl=200_000_000)
+        root = str(self.base / "coord")
+        bad_json = self.base / "bad-token.json"
+        bad_json.write_text("{not json")
+        no_token = self.base / "no-token.json"
+        no_token.write_text(json.dumps({"other": "x"}))
+        for token_file in (self.base / "missing-token", bad_json, no_token):
+            r = self.run_cli(
+                "heartbeat", "--root", root, "--job", spec["job_id"],
+                "--worker", "worker-a", "--token-file", str(token_file),
+            )
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertFalse(json.loads(r.stderr)["ok"])
+        # 양성: JSON 토큰 파일로 heartbeat 가 된다.
+        good = self.base / "good-token.json"
+        good.write_text(json.dumps({"token": lease["token"]}))
+        r = self.run_cli(
+            "heartbeat", "--root", root, "--job", spec["job_id"],
+            "--worker", "worker-a", "--token-file", str(good),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["ok"])
+
+    def test_cli_run_rejects_non_positive_timeout(self):
+        # NB-3 음성(CLI): --timeout 0 / --heartbeat-interval 0 은 rc=2 다.
+        spec, lease = self.add_and_assign()
+        spec_path = self.base / "run-spec.json"
+        spec_path.write_text(json.dumps(make_spec()))
+        lease_path = self.base / "run-lease.json"
+        lease_path.write_text(json.dumps(lease))
+        for extra in (("--timeout", "0"), ("--heartbeat-interval", "0"),
+                      ("--timeout", "-3")):
+            r = self.run_cli(
+                "run", "--spec", str(spec_path), "--lease", str(lease_path),
+                "--workdir", str(self.base),
+                "--output-dir", str(self.base / "cli-run-output"),
+                "--staging", str(self.base / "cli-run-staging"),
+                *extra, "--", sys.executable, "-c", "pass",
+            )
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse((self.base / "cli-run-staging").exists())
+
 
     # -- CLI 스모크 --------------------------------------------------------------
 
