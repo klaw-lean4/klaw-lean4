@@ -50,15 +50,17 @@ theorem records_pick_readings :
 
 /-- 1차 윤석열 표결은 재석 수를 모른다(투표 195만 기록). 재석이 195~300 어느 값이어도
 `needVoid` 해석에서는 불성립이다. 재석을 투표자 수와 같다고 적은 인코딩이 결론을 만들지 않는다.
-대조: `attendVoid` 해석은 재석 200 이상이면 부결로 갈리므로, 이 해석의 일치는 재석 인코딩에 달려 있다. -/
+대조: `attendVoid` 해석은 출석 요건이 없거나(`replacesAll`) 재적 과반수 151(`approveOnly`)이라
+재석 195~300 전 구간에서 재석 인코딩과 무관하게 부결이 되어 기록(불성립)과 맞지 않는다. -/
 theorem yoon2024a_void_any_present :
     ∀ p, p < 301 → 195 ≤ p →
       outcome .needVoid (impeach .approveOnly .byOffice .president) ⟨300, p, 0, 0, some 195⟩ = .void := by
   decide +kernel
 
 theorem yoon2024a_attendVoid_rejected_any_present :
-    ∀ p, p < 301 → 195 ≤ p →
-      outcome .attendVoid (impeach .approveOnly .byOffice .president) ⟨300, p, 0, 0, some 195⟩ = .rejected := by
+    ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ ar ∈ [ActingReading.byOffice, .asPresident],
+      ∀ p, p < 301 → 195 ≤ p →
+        outcome .attendVoid (impeach sr ar .president) ⟨300, p, 0, 0, some 195⟩ = .rejected := by
   decide +kernel
 
 /-- 1차 윤석열 표결은 찬성이 몇 표였든(0~195) `needVoid` 해석에서 불성립이다. 찬성 수를 0 으로 둔 것이 결과에

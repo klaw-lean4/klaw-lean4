@@ -76,8 +76,6 @@ def extends? (s : State) (a : Amendment) : Bool :=
   let c' := applyConst s.const a
   setsTerm? a && decide (s.incumbentTerm < c'.term || s.const.term < c'.term)
 
-def repeals? (a : Amendment) : Bool := a.contains .repeal128_2
-
 /-- 개정안의 순효과로 제128조 제2항이 사라지는가. 한 개정안 안에서 삭제와 복원을 함께 하면
 (`[.repeal128_2, .restore128_2]`) 최종 문언은 그대로이므로 삭제가 아니다. 목록 순서가 아니라
 최종 문언으로 판단한다. -/

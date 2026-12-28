@@ -57,19 +57,29 @@ elab tk:"#audit_axioms" : command => do
   -- `Init/Prelude.lean` 같은 그림자 모듈을 두어 접두사를 프로젝트 빌드 디렉터리로 바꿀 수 있고,
   -- 그러면 프로젝트 모듈이 감사에서 빠진다 (#607).
   let sysLibPrefix? : Option String ← do
-    match ← realLibPrefix (← getLibDir (← findSysroot)) with
+    -- 지금 실행 중인 컴파일러(`IO.appPath`, 심볼릭 링크 해소 후 `.../bin/lean`) 위치에서
+    -- 툴체인 라이브러리를 먼저 복원한다. 서브프로세스 호출이 없어 `PATH`·`LEAN_SYSROOT`
+    -- 환경에 흔들리지 않고, 그림자 모듈로 접두사를 바꿀 수 없어 위 주석의 보호가 유지된다.
+    let fromApp : IO (Option String) := do
+      try
+        let app ← IO.FS.realPath (← IO.appPath)
+        match app.parent with
+        | some binDir =>
+          match binDir.parent with
+          | some root => realLibPrefix (root / "lib" / "lean")
+          | none => pure none
+        | none => pure none
+      catch _ =>
+        pure none
+    match ← fromApp with
     | some pfx => pure (some pfx)
     | none =>
-      -- `lake build` 에서는 `LEAN_SYSROOT` 가 없어 `findSysroot` 가 fake 경로를 돌려준다.
-      -- 그때는 실행 파일(`.../bin/lean`) 위치에서 툴체인 라이브러리를 복원한다.
-      -- 그림자 모듈로 접두사를 바꿀 수 없는 경로라 위 주석의 보호가 유지된다.
-      let app ← IO.appPath
-      match app.parent with
-      | some binDir =>
-        match binDir.parent with
-        | some root => realLibPrefix (root / "lib" / "lean")
-        | none => pure none
-      | none => pure none
+      -- 실행 파일이 프록시(elan 등)라 라이브러리를 못 찾으면 `findSysroot` 로 폴백한다.
+      -- `findSysroot` 는 `PATH` 의 `lean` 서브프로세스를 실행할 수 있어 예외까지 감싼다.
+      try
+        realLibPrefix (← getLibDir (← findSysroot))
+      catch _ =>
+        pure none
   -- 접두사를 못 찾으면 표준 모듈을 프로젝트 모듈로 오인해 감사 전체가 거짓 실패한다.
   -- 조용히 진행하지 않고 원인을 밝혀 실패한다.
   let some sysLibPrefix := sysLibPrefix?
