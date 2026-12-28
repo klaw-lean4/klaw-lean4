@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 klaw-pack.workspace = true
-chrono.workspace = true
+time.workspace = true
 flate2.workspace = true
 klaw-xml.workspace = true
 ksem-front.workspace = true

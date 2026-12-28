@@ -30,6 +30,7 @@ RUN bash scripts/install.sh --deps-only
 
 COPY . .
 RUN bash scripts/install.sh --no-deps \
+ && target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \
  && chmod -R a+rX /opt/klaw /opt/elan /opt/cargo /opt/rustup
 
 CMD ["bash", "scripts/check.sh"]

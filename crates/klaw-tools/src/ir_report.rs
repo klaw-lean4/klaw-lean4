@@ -7,7 +7,7 @@
 //!   klaw-tools ir-report guard DIR
 //!   klaw-tools ir-report comment REPORT.md
 
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use time::{Date, OffsetDateTime};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use crate::{ir_findings, ir_metrics as M, sensitive_guard};
+use crate::{datetime, ir_findings, ir_metrics as M, sensitive_guard};
 
 const REPO: &str = "klaw-lean4/klaw-lean4";
 const URL: &str = "https://github.com/klaw-lean4/klaw-lean4";
@@ -1159,25 +1159,24 @@ fn issue_link(n: i64, pr: bool) -> String {
     format!("[#{n}]({URL}/{seg}/{n})")
 }
 
-fn parse_dt(s: Option<&str>) -> Option<DateTime<chrono::FixedOffset>> {
-    let raw = s?;
-    DateTime::parse_from_rfc3339(raw).ok()
+fn parse_dt(s: Option<&str>) -> Option<OffsetDateTime> {
+    datetime::parse_rfc3339(s?)
 }
 
 /// RFC3339 시각을 한국 시각 날짜(YYYY-MM-DD)로 바꾼다. 문자열 앞 10자만 자르면
 /// `2026-12-14T20:00:00Z`(KST 12-15 05:00)가 12-14 로 찍혀 기간 경계와 어긋난다(#929).
 fn kst_date_label(s: &str) -> String {
-    match DateTime::parse_from_rfc3339(s) {
-        Ok(dt) => dt.with_timezone(&M::kst()).format("%Y-%m-%d").to_string(),
-        Err(_) => char_slice(s, 0, 10),
+    match datetime::parse_rfc3339(s) {
+        Some(dt) => datetime::format_date(dt.to_offset(M::kst()).date()),
+        None => char_slice(s, 0, 10),
     }
 }
 
 /// RFC3339 시각을 한국 시각 월-일(MM-DD)로 바꾼다(차트 눈금).
 fn kst_month_day_label(s: &str) -> String {
-    match DateTime::parse_from_rfc3339(s) {
-        Ok(dt) => dt.with_timezone(&M::kst()).format("%m-%d").to_string(),
-        Err(_) => {
+    match datetime::parse_rfc3339(s) {
+        Some(dt) => datetime::format_month_day(dt.to_offset(M::kst()).date()),
+        None => {
             if s.chars().count() >= 10 {
                 char_slice(s, 5, 10)
             } else {
@@ -1189,9 +1188,9 @@ fn kst_month_day_label(s: &str) -> String {
 
 /// RFC3339 시각을 한국 시각 일시(YYYY-MM-DD HH:MM)로 바꾼다(실패 기록·GitHub 읽은 때).
 fn kst_datetime_label(s: &str) -> String {
-    match DateTime::parse_from_rfc3339(s) {
-        Ok(dt) => dt.with_timezone(&M::kst()).format("%Y-%m-%d %H:%M").to_string(),
-        Err(_) => char_slice(s, 0, 16).replace('T', " "),
+    match datetime::parse_rfc3339(s) {
+        Some(dt) => datetime::format_datetime_min(dt.to_offset(M::kst())),
+        None => char_slice(s, 0, 16).replace('T', " "),
     }
 }
 
@@ -1208,7 +1207,7 @@ fn has_bug_label(item: &Value) -> bool {
 
 fn open_at<'a>(
     items: &'a [Value],
-    t: DateTime<chrono::FixedOffset>,
+    t: OffsetDateTime,
     bug_only: bool,
 ) -> Vec<&'a Value> {
     items
@@ -1238,8 +1237,8 @@ fn within<'a>(
     items: &'a [Value],
     key: &str,
     pr: bool,
-    start: DateTime<chrono::FixedOffset>,
-    end: DateTime<chrono::FixedOffset>,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
 ) -> Vec<&'a Value> {
     items
         .iter()
@@ -1266,10 +1265,7 @@ fn gh_failed(gh: &Value) -> String {
 }
 
 pub fn fetch_github(repo: &str) -> Value {
-    let at = Utc::now()
-        .with_timezone(&M::kst())
-        .format("%Y-%m-%dT%H:%M:%S%:z")
-        .to_string();
+    let at = datetime::format_offset_seconds(datetime::now_kst());
     let mut items = Vec::new();
     let mut page = 1usize;
     loop {
@@ -1826,7 +1822,7 @@ fn load_report_template(cwd_path: &Path, repo_path: &Path) -> Result<String, Str
 
 pub fn render(
     dir: &Path,
-    day: NaiveDate,
+    day: Date,
     github: Option<Value>,
     findings: &[Value],
     days: i64,
@@ -1835,16 +1831,11 @@ pub fn render(
     if !(1..=36_500).contains(&days) {
         return Err(format!("--days 범위 오류: {days} (1~36500)"));
     }
-    let kst = M::kst();
     let next_day = day
-        .succ_opt()
+        .next_day()
         .ok_or_else(|| format!("--date 가 날짜 표현 범위를 넘음: {day}"))?;
-    let end_dt = kst
-        .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
-        .single()
-        .ok_or_else(|| format!("날짜 경계를 계산할 수 없음: {day}"))?;
-    let start_dt = end_dt
-        .checked_sub_signed(Duration::days(days))
+    let end_dt = datetime::kst_midnight(next_day);
+    let start_dt = datetime::sub_days_dt(end_dt, days)
         .ok_or_else(|| format!("기간 시작을 계산할 수 없음: {day} - {days}일"))?;
     // 템플릿 검사를 데이터 쓰기 전에 끝낸다. 실패 시 부분 적용 상태를 남기지 않는다.
     let tpl_path = std::path::Path::new("docs/ir-report/template.md");
@@ -1867,7 +1858,7 @@ pub fn render(
                     .file_name()
                     .to_str()
                     .and_then(|name| name.strip_suffix(".md"))
-                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                    .and_then(datetime::parse_date)
                     .is_some_and(|d| d > day)
                 {
                     newer = true;
@@ -1931,7 +1922,7 @@ pub fn render(
         .filter(|r| {
             r.get("finished")
                 .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .and_then(datetime::parse_rfc3339)
                 .map(|dt| dt < end_dt)
                 .unwrap_or(false)
         })
@@ -1971,7 +1962,7 @@ pub fn render(
         .and_then(|p| p.get("finished").and_then(Value::as_str))
         .map(|s| format!("앞 빌드({})", kst_date_label(s)))
         .unwrap_or_default();
-    let begin = format!("기간 시작({})", start_dt.date_naive());
+    let begin = format!("기간 시작({})", start_dt.date());
     used.insert("m");
     used.insert("f");
     used.insert("g");
@@ -2008,7 +1999,7 @@ pub fn render(
                 && f.get("in_build").and_then(Value::as_bool) == Some(true)
         })
         .collect();
-    let start_day_str = start_dt.date_naive().to_string();
+    let start_day_str = start_dt.date().to_string();
     let conf_now = confirmed.len() as i64;
     let conf_then = confirmed
         .iter()
@@ -2832,7 +2823,7 @@ pub fn render(
     parts_map.insert("date", day.to_string());
     parts_map.insert(
         "period",
-        format!("{}부터 {day}까지 {days}일", start_dt.date_naive()),
+        format!("{}부터 {day}까지 {days}일", start_dt.date()),
     );
     parts_map.insert("build_line", build_line);
     parts_map.insert("summary", summary);
@@ -2872,7 +2863,7 @@ pub fn render(
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let stem = name.strip_suffix(".md")?;
-            if NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_ok() {
+            if datetime::parse_date(stem).is_some() {
                 Some(stem.to_string())
             } else {
                 None
@@ -3035,7 +3026,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             };
             let dir = PathBuf::from(&args[1]);
-            let mut day = Utc::now().with_timezone(&M::kst()).date_naive();
+            let mut day = datetime::today_kst();
             let mut days = 7i64;
             let mut github_path: Option<PathBuf> = None;
             // 명시 여부를 구분한다: 생략 시 기본 경로가 없을 수 있는 CWD 에서도
@@ -3063,10 +3054,10 @@ pub fn run(args: &[String]) -> i32 {
                             Ok(v) => v,
                             Err(c) => return c,
                         };
-                        match NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
-                            Ok(d) => day = d,
-                            Err(e) => {
-                                eprintln!("--date 오류: {e}");
+                        match datetime::parse_date(&raw) {
+                            Some(d) => day = d,
+                            None => {
+                                eprintln!("--date 오류: YYYY-MM-DD 달력 날짜가 아님: {raw:?}");
                                 return 2;
                             }
                         }
@@ -3254,7 +3245,7 @@ mod tests {
             "{\"schema\":1,\"finished\":\"2026-12-14T12:00:00+09:00\",\"commit\":\"624477f93a0c70630ffc9a602e28c9d19f12b674\",\"snapshot\":{\"date\":\"2026-12-14\",\"sha256\":null},\"corpora\":{\"law\":{\"laws\":10,\"refs\":20,\"refs_ok\":19,\"units\":10,\"parsed\":10,\"audit_declarations\":100}},\"build\":{\"seconds\":60,\"peak_bytes\":null}}\n",
         )
         .unwrap();
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let day = datetime::date_from_ymd(2026, 12, 15).unwrap();
         let _ = render(&dir, day, None, &[], 7, None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3336,7 +3327,7 @@ mod tests {
             ]
         });
 
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let day = datetime::date_from_ymd(2026, 12, 15).unwrap();
         let out = render(&dir, day, Some(gh), &findings, 7, Some("메모".into())).unwrap();
 
         assert!(out.contains("핵심 법령 유효 인용률"));
@@ -4309,7 +4300,7 @@ mod tests {
         )
         .unwrap();
 
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let day = datetime::date_from_ymd(2026, 12, 15).unwrap();
         let out = render(&dir, day, None, &[], 7, None).unwrap();
 
         assert!(out.contains("### 문서 종류별 검출 요약"));
@@ -4380,8 +4371,8 @@ mod tests {
             "build": {"seconds": 60, "peak_bytes": null}
         });
         fs::write(dir.join("data/metrics.jsonl"), format!("{}\n", row)).unwrap();
-        let d1 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
-        let d2 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let d1 = datetime::date_from_ymd(2026, 12, 14).unwrap();
+        let d2 = datetime::date_from_ymd(2026, 12, 15).unwrap();
         let t1 = render(&dir, d1, None, &[], 7, None).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("reports/latest.md")).unwrap(),
@@ -4417,7 +4408,7 @@ mod tests {
             "과거 날짜 보고서가 최신 보고서의 코멘트를 가져갔다"
         );
         // 대상 파일이 아직 없는 과거 날짜를 처음 렌더해도 latest.md 의 코멘트를 가져오지 않는다.
-        let d0 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let d0 = datetime::date_from_ymd(2026, 12, 13).unwrap();
         let t0 = render(&dir, d0, None, &[], 7, None).unwrap();
         assert!(
             !t0.contains("최신 메모"),
@@ -4449,7 +4440,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();
         fs::write(dir.join("reports"), "not a directory").unwrap();
-        let d1 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let d1 = datetime::date_from_ymd(2026, 12, 14).unwrap();
         let err = render(&dir, d1, None, &[], 7, None).unwrap_err();
         assert!(
             err.contains("보고서 디렉터리 읽기 실패"),
@@ -4650,7 +4641,7 @@ mod tests {
             "build": {"seconds": 60, "peak_bytes": null}
         });
         fs::write(dir.join("data/metrics.jsonl"), format!("{}\n", row)).unwrap();
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let day = datetime::date_from_ymd(2026, 12, 15).unwrap();
         let out = render(&dir, day, None, &[], 7, None).unwrap();
         assert!(
             out.contains("빌드 지표는 2026-12-15에 끝난 전체 빌드"),
@@ -4665,9 +4656,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_ir_rep_ovf_929_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();
-        let err = render(&dir, NaiveDate::MAX, None, &[], 7, None).unwrap_err();
+        let err = render(&dir, Date::MAX, None, &[], 7, None).unwrap_err();
         assert!(err.contains("날짜") || err.contains("범위"), "{err}");
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let day = datetime::date_from_ymd(2026, 12, 15).unwrap();
         assert!(render(&dir, day, None, &[], 0, None).is_err());
         assert!(render(&dir, day, None, &[], -3, None).is_err());
         assert!(render(&dir, day, None, &[], 40_000, None).is_err());

@@ -16,15 +16,13 @@ unsound = "all"
 # 만료 2027-03-21(2026-12-21 기준 3개월): klaw-ingest 갱신으로 해소하는 것이 조건이며, 기한이 지나면 ignore가 풀려 다시 실패로 드러난다.
 # 노출 범위: 파싱 입력은 수집 파이프라인이 가져온 법령 XML 스냅샷이다.
 # allow는 직접 의존 허용 목록이다: quick-xml 0.37.5를 직접 끌어오는 klaw-xml 1곳만 연다(2026-12-21 실측). 다른 크레이트가 같은 취약 버전에 의존하면 실패한다.
-# chrono는 2026-05 이후 유지보수 중단 공지. 대체(time) 전환은 별도 슬라이스.
-# 만료 2027-06-21(2026-12-21 기준 6개월): 취약점이 아닌 유지보수 중단 공지라 quick-xml보다 길게 잡되, time 전환 완료가 해소 조건이다.
-# allow는 chrono 0.4.46을 직접 끌어오는 klaw-tools 1곳만 연다(2026-12-21 실측).
+# chrono(RUSTSEC-2026-0543 유지보수 중단)는 time 전환으로 제거했다 (#921).
+# supply-chain-check 가 chrono 재유입을 차단하므로 ignore 를 남기지 않는다.
 # ignore 항목이 실측 그래프에서 더 이상 쓰이지 않으면 실패하도록 deny로 강제한다.
 unused-ignored-advisory = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0194", expiry = "2027-03-21", allow = ["klaw-xml"], reason = "quick-xml 0.37.5 via klaw-xml (klaw-ingest v0.1.1); bump in klaw-ingest; parses pipeline-fetched statute XML snapshots" },
   { id = "RUSTSEC-2026-0195", expiry = "2027-03-21", allow = ["klaw-xml"], reason = "quick-xml 0.37.5 via klaw-xml (klaw-ingest v0.1.1); bump in klaw-ingest; parses pipeline-fetched statute XML snapshots" },
-  { id = "RUSTSEC-2026-0543", expiry = "2027-06-21", allow = ["klaw-tools"], reason = "chrono unmaintained; migration to time crate is a separate slice" },
 ]
 
 [licenses]

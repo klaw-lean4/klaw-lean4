@@ -26,8 +26,12 @@
 //!     `cargo`·`github-actions`·`docker` 각 1항목 `directory: "/"`·`target-branch: "develop"`·`weekly`·그룹 고정)를 강제한다 (#1001).
 //! 11. `.github/workflows/*.{yml,yaml}`(및 로컬 액션/재사용 워크플로·루트 `Dockerfile`)의 모든 `uses:` 40자 소문자 SHA 고정과
 //!     `container`·`services.<svc>.image`·`docker://`·`Dockerfile FROM` 의 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다 (#1001).
+//! 12. 워크플로 `runs-on` 은 버전 고정 라벨(`ubuntu-24.04` 등)이나 `self-hosted` 목록만 허용하고
+//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543)는
+//!     `Cargo.lock` 재유입을 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
+//!     `license-notices` 생성 명령과 Dockerfile 배포물 생성 단계를 강제한다 (#921).
 
-use chrono::NaiveDate;
+use time::Date;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1616,7 +1620,7 @@ fn lock_git_source_has_tag_or_rev_spec(
     Ok(norm)
 }
 
-fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
+fn parse_strict_iso_date(s: &str) -> Option<Date> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -1628,7 +1632,7 @@ fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+    crate::datetime::parse_date(s)
 }
 
 /// `deny.toml` 의 공급망·자문·라이선스·출처 거부 수준과 `Cargo.lock` 정합성을 검증한다 (#1108).
@@ -1636,7 +1640,7 @@ fn check_deny_toml(
     root: &Path,
     lock_exists: bool,
     lock_pkgs: &[LockPkg],
-    today: Option<NaiveDate>,
+    today: Option<Date>,
     errs: &mut Vec<String>,
 ) {
     let deny_path = root.join("deny.toml");
@@ -3347,6 +3351,117 @@ fn check_on_trigger_value(rel: &str, line_no: usize, val: &str, errs: &mut Vec<S
     }
 }
 
+/// `runs-on` 라벨 고정 검사 (#921). `ubuntu-latest` 같은 가변 라벨은 같은 커밋이
+/// 다른 날 다른 러너 이미지에서 돌아 공급망 고정을 깬다. 버전 고정 라벨
+/// (`ubuntu-24.04`·`windows-2025`·`macos-15` 등)과 `self-hosted` 목록만 허용하고,
+/// 표현식(`${{ matrix.os }}`)은 값을 확정할 수 없어 거부한다(fail-closed).
+fn validate_runs_on(rel: &str, line_no: usize, val: &str, errs: &mut Vec<String>) {
+    let val = val.trim();
+    if val.is_empty() {
+        errs.push(format!(
+            "{rel}:{line_no}: `runs-on:` 값이 비어 있음 (버전 고정 라벨이나 `[self-hosted, ...]` 목록을 한 줄로 적을 것, #921)"
+        ));
+        return;
+    }
+    if val.contains("${{") {
+        errs.push(format!(
+            "{rel}:{line_no}: `runs-on: {val}` 표현식 라벨은 고정 여부를 확정할 수 없어 허용되지 않음 (#921)"
+        ));
+        return;
+    }
+    if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let labels: Vec<String> = inner
+            .split(',')
+            .map(|s| unquote_yaml_scalar(s.trim()).unwrap_or_else(|_| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if labels.is_empty() || !labels.iter().any(|l| l == "self-hosted") {
+            errs.push(format!(
+                "{rel}:{line_no}: `runs-on: {val}` 목록 라벨은 `self-hosted` 를 포함해야 함 (#921)"
+            ));
+        }
+        for label in &labels {
+            if label.ends_with("-latest") {
+                errs.push(format!(
+                    "{rel}:{line_no}: `runs-on` 가변 라벨 `{label}` 은 허용되지 않음 (버전 고정, #921)"
+                ));
+            }
+        }
+        return;
+    }
+    let label = unquote_yaml_scalar(val).unwrap_or_else(|_| val.to_string());
+    if is_pinned_runner_label(&label) {
+        return;
+    }
+    errs.push(format!(
+        "{rel}:{line_no}: `runs-on: {label}` 은 버전 고정 라벨이 아님 (`ubuntu-24.04` 처럼 고정하거나 `[self-hosted, ...]` 를 쓸 것, #921)"
+    ));
+}
+
+fn is_pinned_runner_label(label: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    if let Some(rest) = label.strip_prefix("ubuntu-") {
+        let rest = rest.strip_suffix("-arm").unwrap_or(rest);
+        let mut it = rest.split('.');
+        return matches!((it.next(), it.next(), it.next()),
+            (Some(y), Some(m), None) if y.len() == 2 && m.len() == 2 && digits(y) && digits(m));
+    }
+    if let Some(rest) = label.strip_prefix("windows-") {
+        return rest.len() == 4 && digits(rest);
+    }
+    if let Some(rest) = label.strip_prefix("macos-") {
+        let rest = ["-large", "-xlarge", "-intel"]
+            .iter()
+            .find_map(|sfx| rest.strip_suffix(sfx))
+            .unwrap_or(rest);
+        return (1..=2).contains(&rest.len()) && digits(rest);
+    }
+    false
+}
+
+/// 라이선스 고지 생성 배선 검사 (#921). 정책 문서(`THIRD_PARTY_NOTICES.md`)가
+/// 있으면 생성 명령을 명시해야 하고, 루트 Dockerfile(배포 이미지)은 생성 단계를
+/// 포함해 고지가 배포물에 들어가야 한다. 주석 줄만으로는 배선으로 세지 않는다.
+fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
+    let notices_path = root.join("THIRD_PARTY_NOTICES.md");
+    let Ok(notices) = fs::read_to_string(&notices_path) else {
+        return;
+    };
+    let mentions_cmd = notices.lines().any(|l| {
+        let l = l.trim();
+        !l.starts_with("<!--") && l.contains("license-notices")
+    });
+    if !mentions_cmd {
+        errs.push(
+            "THIRD_PARTY_NOTICES.md 에 `license-notices` 생성 명령이 없음 (정책과 생성 자동화 불일치, #921)"
+                .to_string(),
+        );
+    }
+    let dockerfile_path = root.join("Dockerfile");
+    match fs::read_to_string(&dockerfile_path) {
+        Ok(df) => {
+            let wired = df.lines().any(|l| {
+                let l = l.trim();
+                !l.starts_with('#')
+                    && l.contains("license-notices")
+                    && l.contains("THIRD_PARTY_RUST_LICENSES.md")
+            });
+            if !wired {
+                errs.push(
+                    "Dockerfile 에 `license-notices` 로 THIRD_PARTY_RUST_LICENSES.md 를 생성하는 단계가 없음 (배포 이미지에 크레이트 라이선스 고지 누락, #921)"
+                        .to_string(),
+                );
+            }
+        }
+        Err(_) => errs.push(
+            "THIRD_PARTY_NOTICES.md 가 있는데 루트 Dockerfile 이 없어 배포물 고지 생성을 확정할 수 없음 (#921)"
+                .to_string(),
+        ),
+    }
+}
+
 fn scan_yaml_file(
     root: &Path,
     path: &Path,
@@ -3725,6 +3840,9 @@ fn scan_yaml_file(
             if let Some(ji) = current_job_indent {
                 if key_indent > ji {
                     let jpi = *job_prop_indent.get_or_insert(key_indent);
+                    if key_indent == jpi && key == "runs-on" {
+                        validate_runs_on(&rel, line_no, val, errs);
+                    }
                     if key_indent == jpi && key == "permissions" {
                         check_permissions_write_all(&rel, line_no, "작업(job)", val, errs);
                         if val.is_empty() {
@@ -4613,11 +4731,12 @@ pub fn check_root(root: &Path) -> Vec<String> {
 }
 
 /// 기준일 `today`(`Some(date)` 이면 `deny.toml` `ignore.expiry < date` 만료 경과도 함께 거부)로 저장소 루트를 검사한다.
-pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<String> {
+pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
 
     // 0. 워크플로·Dockerfile·Dependabot·Cargo 설정 allowlist 검사 (#1001).
     check_workflows_and_dockerfiles(root, &mut errs);
+    check_license_notices_wiring(root, &mut errs);
     check_dependabot(root, &mut errs);
     check_cargo_config(root, &mut errs);
 
@@ -4745,6 +4864,15 @@ pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<Strin
             (false, Vec::new())
         }
     };
+
+    // 2b. 유지보수 중단된 chrono 재유입 차단 (#921, RUSTSEC-2026-0543).
+    // time 전환 뒤 deny.toml ignore 를 제거했으므로, lock 에 다시 들어오면 여기서 닫는다.
+    if lock_pkgs.iter().any(|p| p.name == "chrono") {
+        errs.push(
+            "Cargo.lock 에 유지보수 중단된 chrono 가 있음 (time 으로 전환할 것, RUSTSEC-2026-0543, #921)"
+                .to_string(),
+        );
+    }
 
     // 3. rust-toolchain.toml 채널 고정.
     match fs::read_to_string(root.join("rust-toolchain.toml")) {
@@ -5328,7 +5456,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         },
-        Err(_) => chrono::Utc::now().date_naive(),
+        Err(_) => crate::datetime::today_utc(),
     };
     let errs = check_root_with_today(&root, Some(today));
     if errs.is_empty() {
@@ -5446,7 +5574,7 @@ mod tests {
 
     fn valid_ci_yml() -> String {
         format!(
-            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - run: echo ok\n"
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - run: echo ok\n"
         )
     }
 
@@ -5776,9 +5904,98 @@ mod tests {
     }
 
     #[test]
+    fn issue_921_runs_on_must_be_pinned() {
+        let tree = valid_tree("runs_on");
+        // Positive: 버전 고정 라벨과 self-hosted 목록은 통과한다.
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let self_hosted = valid_ci_yml().replace(
+            "runs-on: ubuntu-24.04",
+            "runs-on: [self-hosted, klaw-corpus]",
+        );
+        write(&tree.root, ".github/workflows/ci.yml", &self_hosted);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Negative: 가변 라벨·표현식·빈 값은 거부한다.
+        for bad in [
+            "ubuntu-latest",
+            "windows-latest",
+            "${{ matrix.os }}",
+            "[ubuntu-latest]",
+            "ubuntu",
+        ] {
+            let wf = valid_ci_yml().replace("runs-on: ubuntu-24.04", &format!("runs-on: {bad}"));
+            write(&tree.root, ".github/workflows/ci.yml", &wf);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["runs-on"]),
+                "runs-on `{bad}` must be rejected: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_921_chrono_reintroduction_is_reported() {
+        let tree = valid_tree("chrono_ban");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let mut lock = lockfile();
+        lock.push_str(
+            "\n[[package]]\nname = \"chrono\"\nversion = \"0.4.46\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        write(&tree.root, "Cargo.lock", &lock);
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["chrono", "RUSTSEC-2026-0543"]), "{errs:?}");
+    }
+
+    #[test]
+    fn issue_921_license_notices_wiring_is_enforced() {
+        let tree = valid_tree("license_wiring");
+        // Positive 대조: 정책 문서가 없으면 이 검사는 걸리지 않는다.
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Negative: 정책만 있고 생성 명령·Dockerfile 단계가 없으면 거부한다.
+        write(&tree.root, "THIRD_PARTY_NOTICES.md", "# 고지\n정책만 있음\n");
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["license-notices"]), "{errs:?}");
+        // Negative: 명령은 적었으나 Dockerfile 생성 단계가 없으면 거부한다.
+        write(
+            &tree.root,
+            "THIRD_PARTY_NOTICES.md",
+            "# 고지\n`klaw-tools license-notices` 로 생성한다.\n",
+        );
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\nRUN echo ok\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]),
+            "{errs:?}"
+        );
+        // Positive: 생성 단계까지 배선하면 통과한다. 주석 줄만으로는 안 된다.
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 # license-notices THIRD_PARTY_RUST_LICENSES.md\nRUN echo ok\n"
+            ),
+        );
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile"]));
+        write(
+            &tree.root,
+            "Dockerfile",
+            &format!(
+                "FROM ubuntu:26.04@sha256:{DIGEST_64}\n\
+                 RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
     fn issue_921_repository_tree_passes() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let today = crate::datetime::date_from_ymd(2026, 12, 21).unwrap();
         let errs = check_root_with_today(&repo, Some(today));
         assert!(
             errs.is_empty(),
@@ -5908,8 +6125,8 @@ mod tests {
     fn inv10_issue1108_deny_toml_policy_expiry_and_lock_parity_enforced() {
         let tree = valid_tree("deny1108");
         let base_deny = deny_toml();
-        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
-        let expired = NaiveDate::from_ymd_opt(2027, 3, 22).unwrap();
+        let on_time = crate::datetime::date_from_ymd(2027, 3, 21).unwrap();
+        let expired = crate::datetime::date_from_ymd(2027, 3, 22).unwrap();
 
         // 양성 대조: 만료 당일(2027-03-21)까지는 정상 통과한다.
         assert_eq!(
@@ -6066,7 +6283,7 @@ mod tests {
     fn inv10_issue1108_nb1_nb2_deny_toml_unknown_keys_and_allow_registry_symmetry() {
         let tree = valid_tree("deny1108_nb1_nb2");
         let base_deny = deny_toml();
-        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
+        let on_time = crate::datetime::date_from_ymd(2027, 3, 21).unwrap();
 
         // 양성 1(nb-1): 허용된 섹션·키로만 구성된 정상 deny.toml 은 통과한다.
         assert_eq!(
@@ -6507,7 +6724,7 @@ mod tests {
 
         // Positive control: digest-pinned job container, multi-service images, docker:// action, and Dockerfile
         let pinned_ci = format!(
-            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    container:\n      image: ubuntu:26.04@sha256:{DIGEST_64}\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        image: postgres:16@sha256:{DIGEST_64}\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - uses: docker://alpine:3.20@sha256:{DIGEST_64}\n"
+            "name: CI\non:\n  push:\n    branches: [develop]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    container:\n      image: ubuntu:26.04@sha256:{DIGEST_64}\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        image: postgres:16@sha256:{DIGEST_64}\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n      - uses: docker://alpine:3.20@sha256:{DIGEST_64}\n"
         );
         write(&tree.root, ".github/workflows/ci.yml", &pinned_ci);
         write(
@@ -6522,8 +6739,8 @@ mod tests {
             (
                 "scalar container mutable tag",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container: ubuntu:latest\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container: ubuntu:latest\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6532,8 +6749,8 @@ mod tests {
             (
                 "block container without image key",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container:\n      options: --cpus 1\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container:\n      options: --cpus 1\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6542,8 +6759,8 @@ mod tests {
             (
                 "container expression injection",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    &format!("    runs-on: ubuntu-latest\n    container: ${{{{ env.IMG }}}}@sha256:{DIGEST_64}\n"),
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container: ${{{{ env.IMG }}}}@sha256:{DIGEST_64}\n"),
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6552,9 +6769,9 @@ mod tests {
             (
                 "second service missing image (multi-service bypass)",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
+                    "    runs-on: ubuntu-24.04\n",
                     &format!(
-                        "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        ports:\n          - 5432:5432\n"
+                        "    runs-on: ubuntu-24.04\n    services:\n      redis:\n        image: redis:7@sha256:{DIGEST_64}\n      postgres:\n        ports:\n          - 5432:5432\n"
                     ),
                     1,
                 ),
@@ -6564,8 +6781,8 @@ mod tests {
             (
                 "service mutable image tag",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    services:\n      redis:\n        image: redis:7-alpine\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    services:\n      redis:\n        image: redis:7-alpine\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -6601,8 +6818,8 @@ mod tests {
             (
                 "flow-mapping container",
                 base_ci.replacen(
-                    "    runs-on: ubuntu-latest\n",
-                    "    runs-on: ubuntu-latest\n    container: { image: ubuntu:latest }\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container: { image: ubuntu:latest }\n",
                     1,
                 ),
                 format!("FROM ubuntu:26.04@sha256:{DIGEST_64}\n"),
@@ -7060,8 +7277,8 @@ mod tests {
             ),
         ] {
             let wf = base_ci.replacen(
-                "    runs-on: ubuntu-latest\n",
-                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                "    runs-on: ubuntu-24.04\n",
+                &format!("    runs-on: ubuntu-24.04\n{job_perms}"),
                 1,
             );
             write(&tree.root, ".github/workflows/ci.yml", &wf);
@@ -7074,8 +7291,8 @@ mod tests {
 
         // 양성 대조: 정준 permissions 블록 매핑은 최상위·job-level 모두 통과한다.
         let ok_job_perm = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n",
             1,
         );
         write(&tree.root, ".github/workflows/ci.yml", &ok_job_perm);
@@ -7183,8 +7400,8 @@ mod tests {
             ),
         ] {
             let wf = base_ci.replacen(
-                "    runs-on: ubuntu-latest\n",
-                &format!("    runs-on: ubuntu-latest\n{job_perms}"),
+                "    runs-on: ubuntu-24.04\n",
+                &format!("    runs-on: ubuntu-24.04\n{job_perms}"),
                 1,
             );
             write(&tree.root, ".github/workflows/ci.yml", &wf);
@@ -7223,8 +7440,8 @@ mod tests {
             );
         }
         let job_write = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n",
             1,
         );
         write(&tree.root, ".github/workflows/ci.yml", &job_write);
@@ -7342,8 +7559,8 @@ mod tests {
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
         let allowed_job = base_ci.replacen(
-            "    runs-on: ubuntu-latest\n",
-            "    runs-on: ubuntu-latest\n    permissions:\n      security-events: write\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    permissions:\n      security-events: write\n",
             1,
         );
         write(&tree.root, ".github/workflows/codeql.yml", &allowed_job);
@@ -7555,7 +7772,7 @@ mod tests {
             &tree.root,
             ".github/workflows/ci.yml",
             &format!(
-                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                "name: CI\nos: [&a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
             ),
         );
         let errs = check_root(&tree.root);
@@ -7669,7 +7886,7 @@ mod tests {
             &tree.root,
             ".github/workflows/ci.yml",
             &format!(
-                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                "name: CI\nos: [don't, &a pull_request_target]\non: [*a]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@{CHECKOUT_SHA}\n"
             ),
         );
         let errs = check_root(&tree.root);
