@@ -119,11 +119,20 @@ def render(metrics):
 
     fs = metrics.get("findings_summary") or {}
     if fs:
-        lines.append(
+        summary = (
             f"전체 탐지 **{esc(fmt_int(fs.get('total')))}건**, "
             f"문제 탐지 법령 **{esc(fmt_int(fs.get('laws_with_findings')))}개**, "
             f"인용 단절 {esc(fmt_int(fs.get('dangling_total')))}건, "
             f"삭제 조항 인용 {esc(fmt_int(fs.get('deleted_total')))}건.")
+        by_grade = fs.get("by_grade") or {}
+        if isinstance(by_grade, dict) and by_grade:
+            grades = ", ".join(
+                f"grade {esc(k)} {esc(fmt_int(by_grade[k]))}건"
+                for k in sorted(by_grade, key=str))
+            summary = summary[:-1] + f" ({grades})."
+        if isinstance(fs.get("citation_edges"), int) and not isinstance(fs.get("citation_edges"), bool):
+            summary = summary[:-1] + f", 인용 간선 {esc(fmt_int(fs['citation_edges']))}건."
+        lines.append(summary)
         lines.append("")
         if fs.get("caveat"):
             lines.append(f"> {esc(fs['caveat'])}")

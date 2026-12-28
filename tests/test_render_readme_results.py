@@ -1163,6 +1163,19 @@ def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_mark
         )
 
 
+
+def test_findings_summary_renders_grade_and_citation_edges():
+    m = {**BASE, "findings_summary": {"total": 27185, "laws_with_findings": 7167,
+        "dangling_total": 15018, "deleted_total": 2487,
+        "by_grade": {"M": 9186, "A": 17999}, "citation_edges": 2414}}
+    out = render_mod.render(m)
+    check("summary-grade-rendered", "grade A 17,999건, grade M 9,186건" in out)
+    check("summary-citation-edges-rendered", "인용 간선 2,414건" in out)
+    m2 = {**BASE, "findings_summary": {"total": 1, "laws_with_findings": 1,
+        "dangling_total": 0, "deleted_total": 0}}
+    out2 = render_mod.render(m2)
+    check("summary-no-grade-no-fabrication", "grade" not in out2 and "인용 간선" not in out2)
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -1176,6 +1189,7 @@ if __name__ == "__main__":
     test_workflow_pr_create_fail_closed_guard_mutations()
     test_consistency_snapshot_pairs()
     test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers()
+    test_findings_summary_renders_grade_and_citation_edges()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)
