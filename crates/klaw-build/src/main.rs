@@ -3421,6 +3421,14 @@ fn load_files_sha(
             None => v.as_object(),
         };
         // state.json 의 files_meta(#865): 표에 적힌 메타가 실제 파일과 같을 때만 해시를 재사용한다.
+        // files_meta 가 있는데 객체도 null 도 아니면 손상된 표다. 키 누락과
+        // 같은 것으로 접으면 손상 표가 경고 없이 앞 표 결과에 섞인다.
+        if let Some(mv) = v.get("files_sha256").and_then(|_| v.get("files_meta")) {
+            if !mv.is_object() && !mv.is_null() {
+                eprintln!("[주의] --files-sha files_meta 꼴이 달라 대조표를 쓰지 않습니다 ({part})");
+                return None;
+            }
+        }
         let meta_map = v.get("files_sha256").and_then(|_| v.get("files_meta")).and_then(|m| m.as_object());
         let Some(data) = data else {
             eprintln!("[주의] --files-sha 파일 꼴이 달라 대조표를 쓰지 않습니다 ({part})");
@@ -3428,9 +3436,6 @@ fn load_files_sha(
         };
         for (k, val) in data {
             let Some(orig) = want.get(&norm_key(k)) else { continue };
-            if conflicted.contains(orig) {
-                continue;
-            }
             let Some(h) = val.as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
                 eprintln!("[주의] --files-sha 해시 꼴이 달라 대조표를 쓰지 않습니다 ({part}: {k})");
                 return None;
@@ -3473,6 +3478,11 @@ fn load_files_sha(
                     // 다시 해시한다(fail-closed, #1016 1차 B5: 크기가 달라진 파일에도 옛 해시가 통과하던 결함).
                     continue;
                 }
+            }
+            // 충돌로 퇴거된 파일은 형식 검사를 마친 뒤에야 건너뛴다. 먼저
+            // 건너뛰면 뒤 표의 손상된 해시·메타가 표 거부 검사를 우회한다.
+            if conflicted.contains(orig) {
+                continue;
             }
             let h = h.to_ascii_lowercase();
             match out.get(orig) {
@@ -15679,6 +15689,42 @@ mod tests {
         );
         // 음성: --verify-input-sha 면 메타가 맞아도 표를 재사용하지 않는다.
         assert!(load_files_sha(&s_good, &wanted, true).is_none());
+        // 음성: 충돌로 퇴거된 키라도 뒤 표의 손상된 해시는 표 거부 검사를
+        // 우회하지 못한다(형식 검사가 충돌 건너뛰기보다 먼저다). 정상 형제
+        // 항목이 살아 있어야 "표 전체 거부"와 "충돌 키만 건너뜀"이 구분된다.
+        let fb = dir.join("sibling.xml");
+        fs::write(&fb, b"<law id=\"2\"/>").unwrap();
+        let kb = fb.to_string_lossy().into_owned();
+        let s_sibling = {
+            let sp = dir.join("sibling.json");
+            fs::write(
+                &sp,
+                serde_json::to_vec(&json!({
+                    "files_sha256": { kb.clone(): h_good.clone() },
+                    "files_meta": { kb.clone(): meta_row_for_load_test(&fb) }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            sp.to_string_lossy().into_owned()
+        };
+        let wanted2 = vec![k.clone(), kb.clone()];
+        // 양성 대조: 손상 표가 없으면 형제 항목은 살아남는다.
+        let alive = load_files_sha(
+            &format!("{s_sibling},{s_good},{s_bad}"),
+            &wanted2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(alive.get(&kb), Some(&h_good));
+        assert_eq!(alive.get(&k), None);
+        let s_malformed = mk("malformed.json", "not-64-hex");
+        assert!(load_files_sha(
+            &format!("{s_sibling},{s_good},{s_bad},{s_malformed}"),
+            &wanted2,
+            false
+        )
+        .is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15694,19 +15740,49 @@ mod tests {
         let h = "c".repeat(64);
 
         // 음성: ctime_ns 가 문자열인 손상 행은 0 와일드카드로 접지 않고 표를 버린다.
+        // 정상 형제 항목을 함께 둬야 "항목만 건너뜀"과 "표 전체 거부"가 구분된다.
+        let fb = dir.join("sibling.xml");
+        fs::write(&fb, b"<law id=\"2\"/>").unwrap();
+        let kb = fb.to_string_lossy().into_owned();
+        let wanted2 = vec![k.clone(), kb.clone()];
         let mut row = meta_row_for_load_test(&f);
         row["ctime_ns"] = json!("not-a-number");
         let sp = dir.join("bad_axis.json");
         fs::write(
             &sp,
             serde_json::to_vec(&json!({
-                "files_sha256": { k.clone(): h.clone() },
-                "files_meta": { k.clone(): row }
+                "files_sha256": { k.clone(): h.clone(), kb.clone(): h.clone() },
+                "files_meta": { k.clone(): row, kb.clone(): meta_row_for_load_test(&fb) }
             }))
             .unwrap(),
         )
         .unwrap();
-        assert!(load_files_sha(&sp.to_string_lossy(), &wanted, false).is_none());
+        assert!(load_files_sha(&sp.to_string_lossy(), &wanted2, false).is_none());
+
+        // 음성: 최상위 files_meta 가 객체도 null 도 아니면 손상된 표로 버린다.
+        // 앞 표가 정상이어도 손상 표와 섞인 결과는 반환하지 않는다.
+        let good = dir.join("good.json");
+        fs::write(
+            &good,
+            serde_json::to_vec(&json!({
+                "files_sha256": { kb.clone(): h.clone() },
+                "files_meta": { kb.clone(): meta_row_for_load_test(&fb) }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let top_bad = dir.join("top_bad_meta.json");
+        fs::write(
+            &top_bad,
+            serde_json::to_vec(&json!({
+                "files_sha256": { k.clone(): h.clone() },
+                "files_meta": "not-an-object"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let joined = format!("{},{}", good.display(), top_bad.display());
+        assert!(load_files_sha(&joined, &wanted2, false).is_none());
 
         // 음성: mtime_ns=0 행은 실제 파일 메타와 같을 수 없어 재사용하지 않는다.
         let mut row0 = meta_row_for_load_test(&f);
