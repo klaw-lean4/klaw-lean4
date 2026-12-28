@@ -83,7 +83,7 @@ fn all_rejects_ambiguous_comma_list_paths_in_parse_args_before_out_creation() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "stderr={stderr}");
     assert!(
-        stderr.contains("--raw") && stderr.contains("쉼표"),
+        stderr.contains("argument --raw:") && stderr.contains("쉼표"),
         "parse_args must name --raw in the ambiguity error: stderr={stderr}"
     );
     assert!(
@@ -111,7 +111,7 @@ fn all_rejects_ambiguous_comma_list_paths_in_parse_args_before_out_creation() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "stderr={stderr}");
     assert!(
-        stderr.contains("--parse-cache") && stderr.contains("쉼표"),
+        stderr.contains("argument --parse-cache:") && stderr.contains("쉼표"),
         "parse_args must name --parse-cache in the ambiguity error: stderr={stderr}"
     );
     assert!(
