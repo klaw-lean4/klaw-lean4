@@ -16,7 +16,7 @@ use crate::{
     scan_stale_lean,
     unique_suffix, TxnOp,
 };
-use klaw_norm::cert::{solve_norm_sat_batch_auto, NormSatCert, NormSatProblem};
+use klaw_norm::cert::{solve_norm_sat_batch_cpu, NormSatCert, NormSatProblem};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -1992,7 +1992,8 @@ fn emit_checks_inner(
     })?;
     if !pending_sat.is_empty() {
         let probs: Vec<NormSatProblem> = pending_sat.iter().map(|p| p.prob.clone()).collect();
-        let (solved, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
+        // klaw-verify v0.1.4: GPU SAT 경로 폐기(#71)로 CPU 배치만 남았다.
+        let solved = solve_norm_sat_batch_cpu(&probs);
         let mut sat_lines: Vec<(usize, usize)> = Vec::new();
         for (item, cert) in pending_sat.into_iter().zip(solved) {
             match cert {
