@@ -3,7 +3,9 @@ name: readme-results
 # Renders the klaw-results section of README.md from the committed
 # metrics JSON (metrics/readme-results.json). The metrics JSON itself is
 # produced on the corpus build host by scripts/extract_corpus_metrics.py
-# (build completion + periodic runs) and delivered as a commit/PR,
+# (build completion / promotion + periodic runs; structural findings are
+# aggregated automatically via --structural-findings, see
+# scripts/aggregate_findings.py) and delivered as a commit/PR,
 # because GitHub-hosted runners cannot reach the corpus data.
 #
 # Update path (user decision 2026-12-25, option C): never push to
