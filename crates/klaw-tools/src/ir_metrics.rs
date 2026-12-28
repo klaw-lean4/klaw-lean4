@@ -134,8 +134,10 @@ pub(crate) fn canonical_shard_name(idx: u64) -> String {
 /// 상위 `summary.json` 기준으로 하위 `pNN` 샤드 집계가 활성 상태인지 판정한다 (#870).
 /// - `summary.json` 이 없으면 샤드 전용 빌드로 보아 `true`.
 /// - `summary.json` 이 손상됐으면 하위 샤드 폴백을 위해 경고를 남기고 `true`.
-/// - 정상 객체면 `shards` 필드가 비어 있지 않은 배열이거나 양수일 때만 `true`
-///   (`shards` 누락·`[]`·`0`·잘못된 타입은 비샤드 요약으로 보아 `false`).
+/// - 정상 객체면 `render_review::shards_active` 와 동일한 타입 규칙으로 판정한다:
+///   `shards` 가 `true`, 비어 있지 않은 배열, 양수(`as_f64() > 0.0`, 예: `2`, `2.0`, `0.5`),
+///   공백·`"0"` 이 아닌 문자열(예: `"2"`)일 때만 `true` 이고, 누락·`false`·`[]`·`0`(및 `0.0`·음수)·
+///   `""`/`"0"`·`null` 은 무경고 `false`, 그 밖의 잘못된 타입(중첩 객체 `{}` 등)은 경고를 남기고 `false`.
 fn top_summary_shards_active(top_summary: &Path, warnings: &mut Vec<String>) -> bool {
     if !top_summary.is_file() {
         return true;
@@ -146,8 +148,14 @@ fn top_summary_shards_active(top_summary: &Path, warnings: &mut Vec<String>) -> 
     {
         Some(Value::Object(obj)) => match obj.get("shards") {
             None => false,
+            Some(Value::Bool(b)) => *b,
             Some(Value::Array(a)) => !a.is_empty(),
-            Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x > 0.0),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                !(t.is_empty() || t == "0")
+            }
+            Some(Value::Null) => false,
             Some(other) => {
                 warnings.push(format!(
                     "잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
@@ -2548,6 +2556,121 @@ mod tests {
         assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.join("p00")]));
         assert_eq!(warns.len(), 1, "active canonical+alias must warn: {warns:?}");
         assert!(warns[0].contains("정규 표기"), "{warns:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn top_summary_shards_active_matches_render_review_types_and_rejects_invalid_870() {
+        // #1221 nb-1 & nb-2: `top_summary_shards_active` 의 `shards` 타입 해석을
+        // `render_review::shards_active` (Bool / String / Null / Number as_f64 > 0.0)와 일치시키고,
+        // 잘못된 타입(중첩 객체 `{}`)이 경고 1건과 함께 비활성(`false`)으로 처리됨을 고정해 M9 를 잡는다.
+        let root = std::env::temp_dir().join(format!(
+            "klaw_ir_shards_type_parity_870_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+        fs::create_dir_all(ordin.join("p00")).unwrap();
+        fs::write(ordin.join("p00/summary.json"), r#"{"laws":1,"refs":99}"#).unwrap();
+
+        // 1. 양성(활성): `2.0`, `0.5`, `2`, `"2"`, `" p00 "`, `true`, `["p00"]` -> 무경고 하위 샤드(`p00`) 수집.
+        for active_val in ["2.0", "0.5", "2", r#""2""#, r#"" p00 ""#, "true", r#"["p00"]"#] {
+            fs::write(
+                ordin.join("summary.json"),
+                format!(r#"{{"laws":1,"refs":5,"shards":{active_val}}}"#),
+            )
+            .unwrap();
+            let mut warns = Vec::new();
+            assert_eq!(
+                parts_warn(&root, &mut warns).get("ordin"),
+                Some(&vec![ordin.join("p00")]),
+                "active shards={active_val} must collect p00"
+            );
+            assert!(
+                warns.is_empty(),
+                "active shards={active_val} must not emit invalid-type warning: {warns:?}"
+            );
+        }
+
+        // 2. 음성(무경고 비활성): `false`, `null`, `0`, `0.0`, `-1`, `-0.5`, `""`, `"   "`, `"0"`, `" 0 "`, `[]`
+        //    -> 정규+별칭(`p00`+`p000`)에서도 경고 0건으로 상위 summary 폴백.
+        fs::create_dir_all(ordin.join("p000")).unwrap();
+        fs::write(ordin.join("p000/summary.json"), r#"{"laws":1,"refs":99}"#).unwrap();
+        for inactive_val in [
+            "false",
+            "null",
+            "0",
+            "0.0",
+            "-1",
+            "-0.5",
+            r#""""#,
+            r#""   ""#,
+            r#""0""#,
+            r#"" 0 ""#,
+            "[]",
+        ] {
+            fs::write(
+                ordin.join("summary.json"),
+                format!(r#"{{"laws":1,"refs":5,"shards":{inactive_val}}}"#),
+            )
+            .unwrap();
+            let mut warns = Vec::new();
+            assert_eq!(
+                parts_warn(&root, &mut warns).get("ordin"),
+                Some(&vec![ordin.clone()]),
+                "inactive shards={inactive_val} must fall back to top summary"
+            );
+            assert!(
+                warns.is_empty(),
+                "inactive shards={inactive_val} must emit 0 warnings: {warns:?}"
+            );
+        }
+
+        // 3. 잘못된 타입 경계(nb-2, M9 사살): 중첩 객체 `{}` / `{"count":2}` 는 잘못된 타입 경고만 남기고
+        //    비활성(`false`)으로 폴백하며, 별칭 경고는 억제한다.
+        for bad_val in ["{}", r#"{"count":2}"#] {
+            fs::write(
+                ordin.join("summary.json"),
+                format!(r#"{{"laws":1,"refs":5,"shards":{bad_val}}}"#),
+            )
+            .unwrap();
+            let mut warns = Vec::new();
+            assert_eq!(
+                parts_warn(&root, &mut warns).get("ordin"),
+                Some(&vec![ordin.clone()]),
+                "invalid-typed shards={bad_val} must fall back to top summary (inactive)"
+            );
+            assert_eq!(
+                warns.len(),
+                1,
+                "invalid-typed shards={bad_val} must emit only invalid-type warning (not alias warning): {warns:?}"
+            );
+            assert!(
+                warns[0].contains("잘못된 shards 필드 타입") && !warns[0].contains("별칭"),
+                "unexpected warning for shards={bad_val}: {warns:?}"
+            );
+        }
+
+        // 정규 표기 없는 모호 별칭만(`p0`+`p000`) 있을 때도 잘못된 타입은 비활성으로 폴백하고 별칭 경고는 억제한다.
+        fs::remove_dir_all(ordin.join("p00")).unwrap();
+        fs::create_dir_all(ordin.join("p0")).unwrap();
+        fs::write(ordin.join("p0/summary.json"), r#"{"laws":1,"refs":99}"#).unwrap();
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"laws":1,"refs":5,"shards":{"bad":true}}"#,
+        )
+        .unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(
+            parts_warn(&root, &mut warns).get("ordin"),
+            Some(&vec![ordin.clone()])
+        );
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(
+            warns[0].contains("잘못된 shards 필드 타입") && !warns[0].contains("별칭"),
+            "{warns:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
