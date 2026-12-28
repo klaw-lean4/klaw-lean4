@@ -69,6 +69,15 @@ target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no
 - 외부 단계 실행 파일(`klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-rec`, `klaw-norm`, `klaw-sem` 등)은 같은 바이너리 디렉터리 또는 `KLAW_RUST_ROOT`에서 찾습니다.
 - 빌드 출력 비교는 `klaw-tools compare-build OLD_OUT NEW_OUT`를 사용합니다.
 
+## 시효 표시 계약 (`future`·`expired`, klaw-verify#20)
+
+- 조 `future`는 실제 달력 날짜인 시행일이 기준일보다 뒤일 때만 붙는다. `9999` 자리표시·없는 날짜는
+  시행 전으로 단정하지 않으며, 조 시행일이 없거나 무효·자리표시면 법령 시행일을 전파한다.
+  유효한 조 시행일이 있으면 그 값이 우선한다. 기준일이 없으면 옛 `future` 표시는 지운다.
+- `expired`는 `expiry`가 있고 기준일이 있을 때 검사 결과로 항상 남는다(지난 기한이 없으면
+  `passed=false` 행 또는 빈 배열). 키 부재는 미검사다. `expiry.targets` 좌표
+  (`art`·`para`·`item`)가 없거나 모양이 어긋나면 0으로 접지 않고 오류로 멈춘다.
+
 ## 파싱 캐시 (`_parse_cache.pkl`)
 
 `scripts/compare_build.py` 는 이 피클의 내용을 견주므로 파이썬과 같은 내용을 씁니다. 파이썬과 Rust 가 같은 OUT 을 이어 써도 됩니다.
