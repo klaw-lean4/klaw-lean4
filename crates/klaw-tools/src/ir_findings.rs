@@ -5,13 +5,13 @@
 //!   klaw-tools ir-findings verify --snap SNAP [--file PATH]
 //!   klaw-tools ir-findings status OUT [--file PATH]
 
-use time::Date;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use time::Date;
 
 use crate::{datetime, ir_metrics};
 
@@ -145,9 +145,26 @@ fn is_truthy(v: Option<&Value>) -> bool {
     }
 }
 
+const OPENING_WRAPPERS: &[char] = &[
+    '(', '[', '{', '<', '（', '［', '｛', '"', '\'', '“', '‘', '「', '『', '〈', '《',
+];
+
 const CLOSING_WRAPPERS: &[char] = &[
     ')', ']', '}', '>', '）', '］', '｝', '"', '\'', '”', '’', '」', '』', '〉', '》',
 ];
+
+fn strip_opening_wrappers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(first) = trimmed.chars().next() {
+            if OPENING_WRAPPERS.contains(&first) {
+                s = &trimmed[first.len_utf8()..];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
 
 fn strip_closing_wrappers(mut s: &str) -> &str {
     loop {
@@ -163,27 +180,22 @@ fn strip_closing_wrappers(mut s: &str) -> &str {
 }
 
 /// 발췌 표지(`…`·`...`)가 붙은 인용 본문의 최소 글자·숫자 수 (#870, #1220 NB-2).
-/// `다…`, `500…`, `1…` 같은 1~4자 조각이 공허하게 통과하는 것을 막는다.
+/// `다…`, `500…`, `1…`, `가나다라…` 같은 1~4자 조각이 공허하게 통과하는 것을 막는다.
 const MIN_EXCERPT_ALNUM_CHARS: usize = 5;
 
-/// 인용 끝의 단일 정규 발췌 표지(`…` 1개 또는 정확히 3점 `...`)를 벗기고 표지 존재 여부를 돌려준다 (#870, #1220 NB-2).
-/// - `....`(4점 이상), `……`(중복 말줄임표), `….` / `.…` 혼합 꼬리는 발췌 표지로 인정하지 않는다.
+/// 인용 끝의 단일 정규 발췌 표지(`…` 1개 또는 정확히 3점 `...`)를 벗기고 표지 존재 여부를 돌려준다 (#870, #1220).
+/// - `....`(4점 이상), `……`(중복 말줄임표), `….` / `.…` / `... ...` / `… …`(공백 낀 이중·혼합 표지)는
+///   발췌 표지로 인정하지 않는다.
 fn strip_excerpt_marker(s: &str) -> (&str, bool) {
     let cur = s.trim_end();
-    if let Some(rest) = cur.strip_suffix('…') {
-        let trimmed = rest.trim_end();
-        if trimmed.ends_with('…') || trimmed.ends_with('.') {
-            return (cur, false);
-        }
-        return (trimmed, true);
+    let Some(rest) = cur.strip_suffix('…').or_else(|| cur.strip_suffix("...")) else {
+        return (cur, false);
+    };
+    let trimmed = rest.trim_end();
+    if trimmed.ends_with('…') || trimmed.ends_with('.') {
+        return (cur, false);
     }
-    if let Some(rest) = cur.strip_suffix("...") {
-        if rest.ends_with('.') || rest.trim_end().ends_with('…') {
-            return (cur, false);
-        }
-        return (rest.trim_end(), true);
-    }
-    (cur, false)
+    (trimmed, true)
 }
 
 /// 인용 끝(또는 바깥 닫는 괄호·따옴표 안쪽 끝)의 발췌 표지(`…`·`...`)를 벗긴다 (#870).
@@ -201,12 +213,14 @@ fn strip_trailing_excerpt(s: &str) -> (&str, bool) {
     (s.trim_end(), false)
 }
 
-/// 마침표 없이 `-다`로 끝나는 한국어 법령 서술어 종결 어미인지 판정한다 (#870, #1220 NB-1).
-/// - `보다`(비교 격조사·부사), `마다`·`다가`(보조사·연결어미), `바다`·`캐나다`·`가나다`·`수다` 등
-///   `-다`로 끝나는 명사·조사 중간 절단을 거부하고, 해라체 평서형 종결 어미만 허용한다.
+/// 마침표 없이 `-다`로 끝나는 한국어 법령 서술어 종결 어미인지 판정한다 (#870, #1220).
+/// - `보다`(비교 격조사·부사), `마다`·`다가`(보조사·연결어미), `바다`·`캐나다`·`가나다`·`수다`·`사이다` 등
+///   `-다`로 끝나는 명사·조사 중간 절단과, 연결어미 `-다(가)` 절단과 동형인 동사 기본형(`처리하다`·`살다`·`먹다`)을
+///   fail-closed(INV-03)로 거부하고 해라체 평서형 종결 어미만 허용한다.
 fn has_korean_declarative_da_ending(core: &str) -> bool {
-    let last_word = core.split_whitespace().next_back().unwrap_or("");
-    let Some(stem) = last_word.strip_suffix('다') else {
+    let raw_last_word = core.split_whitespace().next_back().unwrap_or("");
+    let word = strip_opening_wrappers(raw_last_word);
+    let Some(stem) = word.strip_suffix('다') else {
         return false;
     };
     let Some(prev) = stem.chars().next_back() else {
@@ -215,25 +229,55 @@ fn has_korean_declarative_da_ending(core: &str) -> bool {
     if !('가'..='힣').contains(&prev) {
         return false;
     }
-    // 1) 직전 음절이 받침 `ㄴ`(종성 4: 한다·된다·말한다·본다·둔다·인용한다 등 현재 시제 종결) 또는
-    //    `ㅆ`(종성 20: 있다·없다·같다·하였다·되었다 등 형용사·과거 시제 종결)이면 서술형 종결이다.
     let jong = (prev as u32 - 0xAC00) % 28;
     if jong == 4 || jong == 20 {
         return true;
     }
-    // 2) 그 밖의 법령 표준 평서형 종결 어절/접미(`이다`·`아니다`·`같다`·`크다`·`작다`·`높다`·`낮다`·`많다`·`적다` 등).
-    //    (`바다`·`캐나다`·`가나다`·`보다`·`마다`·`다가` 등은 어디에도 해당하지 않아 거부된다.)
+    if word == "아니다" {
+        return true;
+    }
+    const NON_TERMINAL_IDA_WORDS: &[&str] = &[
+        "사이다",
+        "레이다",
+        "붙이다",
+        "높이다",
+        "움직이다",
+        "기울이다",
+        "섞이다",
+        "쌓이다",
+    ];
+    if let Some(before_ida) = word.strip_suffix("이다") {
+        return before_ida.chars().any(char::is_alphanumeric)
+            && !NON_TERMINAL_IDA_WORDS.contains(&word);
+    }
     const EXPLICIT_DA_ENDINGS: &[&str] = &[
         "없다",
-        "이다",
-        "아니다",
+        "않다",
         "같다",
+        "다르다",
+        "좋다",
+        "싫다",
+        "그렇다",
+        "이렇다",
+        "저렇다",
+        "롭다",
+        "스럽다",
         "크다",
         "작다",
         "높다",
         "낮다",
         "많다",
         "적다",
+        "넓다",
+        "좁다",
+        "깊다",
+        "얕다",
+        "길다",
+        "짧다",
+        "멀다",
+        "가깝다",
+        "무겁다",
+        "가볍다",
         "옳다",
         "그르다",
         "어렵다",
@@ -241,12 +285,44 @@ fn has_korean_declarative_da_ending(core: &str) -> bool {
         "가능하다",
         "불가능하다",
         "필요하다",
+        "불필요하다",
         "적합하다",
         "부적합하다",
         "유효하다",
         "무효하다",
+        "동일하다",
+        "유사하다",
+        "상이하다",
+        "적법하다",
+        "위법하다",
+        "정당하다",
+        "부당하다",
+        "타당하다",
+        "적절하다",
+        "부적절하다",
+        "충분하다",
+        "불충분하다",
+        "부족하다",
+        "명백하다",
+        "명확하다",
+        "불명확하다",
+        "분명하다",
+        "불분명하다",
+        "중대하다",
+        "경미하다",
+        "곤란하다",
+        "현저하다",
+        "불가피하다",
+        "유리하다",
+        "불리하다",
+        "공정하다",
+        "불공정하다",
+        "엄격하다",
+        "위험하다",
+        "안전하다",
+        "중요하다",
     ];
-    EXPLICIT_DA_ENDINGS.iter().any(|suf| last_word.ends_with(suf))
+    EXPLICIT_DA_ENDINGS.iter().any(|suf| word.ends_with(suf))
 }
 
 /// `확인` 판정 인용이 문장 종결 형태(또는 명시적 발췌 표지)로 끝나는지 검사한다 (#870).
@@ -262,7 +338,10 @@ pub fn quote_is_terminal(quote: &str) -> bool {
     }
     let (without_marker, had_marker) = strip_excerpt_marker(core);
     if had_marker {
-        return without_marker.chars().filter(|c| c.is_alphanumeric()).count()
+        return without_marker
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
             >= MIN_EXCERPT_ALNUM_CHARS;
     }
     if core.ends_with("..") || core.ends_with('…') {
@@ -390,11 +469,7 @@ pub fn check(items: &[Value]) -> Vec<String> {
         if verdict == "확인" {
             let mut any_empty = false;
             for (pi, p) in places.iter().enumerate() {
-                let q = p
-                    .get("quote")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let q = p.get("quote").and_then(Value::as_str).unwrap_or("").trim();
                 if q.is_empty() {
                     any_empty = true;
                 } else if !quote_is_terminal(q) {
@@ -1158,7 +1233,29 @@ mod tests {
             "캐나다",
             "가나다",
             "회계연도마다",
+            "수다",
+            "회계연도마다",
             "처리하다가",
+            "주민 의견 수렴을 통해 선정된.…",
+            "주민 의견 수렴을 통해 선정된… …",
+            "주민 의견 수렴을 통해 선정된 ... ...",
+            "주민 의견 수렴을 통해 선정된 … ...",
+            "주민 의견 수렴을 통해 선정된... …",
+            "선정된 자. …",
+            "선정된 자. ...",
+            "이다",
+            "\"이다\"",
+            "사이다",
+            "탄산음료인 사이다",
+            "\"사이다\"",
+            "(사이다)",
+            "레이다",
+            "다이아니다",
+            "이를 처리하다",
+            "서류를 제출하다",
+            "벽에 붙이다",
+            "사람이 살다",
+            "밥을 먹다",
         ] {
             let errs = check(&[sample_item(bad_q)]);
             assert!(
@@ -1170,8 +1267,29 @@ mod tests {
 
         // 음성: 발췌 표지·문장부호만 있거나 본문이 5자 미만인 초단편 발췌(NB-2: `다…`, `500…`, `1…`)는 check 에서 거부된다.
         for empty_or_short in [
-            "…", "...", "……", "......", "(…)", "\"...\"", "<…>", ".", "?", "!",
-            "다…", "500…", "1…", "0…", "선정된…", "다...", "\"1…\"",
+            "…",
+            "...",
+            "……",
+            "......",
+            "(…)",
+            "\"...\"",
+            "<…>",
+            ".",
+            "?",
+            "!",
+            "다…",
+            "500…",
+            "1…",
+            "0…",
+            "선정된…",
+            "다...",
+            "\"1…\"",
+            "가나다라…",
+            "가나다라...",
+            "1234…",
+            "1234...",
+            "\"가나다라…\"",
+            "(가나다라...)",
         ] {
             let errs = check(&[sample_item(empty_or_short)]);
             assert!(
@@ -1214,7 +1332,26 @@ mod tests {
             "요청할 수 없다",
             "낙농관련단체의 요건은 다음과 같다",
             "유효한 처분이다",
+            "담당 의사이다",
+            "적법한 급수공사이다",
+            "해당하는 경우이다",
+            "이 음료는 사이다이다",
             "대상이 아니다",
+            "대상이 \"아니다\"",
+            "기준과 다르다",
+            "규정이 새롭다",
+            "공익에 부합하여 자연스럽다",
+            "결과가 좋다",
+            "타당하지 않다",
+            "범위가 넓다",
+            "내용이 동일하다",
+            "사유가 정당하다",
+            "가나다라마…",
+            "가나다라마...",
+            "12345…",
+            "12345...",
+            "\"가나다라마…\"",
+            "(가나다라마...)",
             "(\"공직자\"를 말한다.)",
             "\"위원장을 말한다\"",
             "제96조를 준용한다. <개정 2024. 2. 6.>",
@@ -1258,6 +1395,8 @@ mod tests {
         assert!(verify(&[excerpt_u.clone()], &snap).is_empty());
         assert!(verify(&[excerpt_a], &snap).is_empty());
         assert!(verify(&[excerpt_wrapped], &snap).is_empty());
+        assert!(verify(&[sample_item("주민 의견 수…")], &snap).is_empty());
+        assert!(verify(&[sample_item("주민 의견 수...")], &snap).is_empty());
 
         let ok_file = base.join("ok.jsonl");
         fs::write(&ok_file, format!("{excerpt_u}\n")).unwrap();
@@ -1286,7 +1425,11 @@ mod tests {
             "다…",
             "1…",
             "선정된…",
+            "주민 의견…",
+            "주민 의견...",
             "주민 의견 수렴을 통해 선정된....",
+            "주민 의견 수렴을 통해 선정된 ... ...",
+            "주민 의견 수렴을 통해 선정된… …",
             "임명할 수 있다....",
         ] {
             let v_errs = verify(&[sample_item(bad_verify_q)], &snap);
