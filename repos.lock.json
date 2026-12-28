@@ -12,8 +12,8 @@
     },
     "klaw-ingest": {
       "url": "https://github.com/klaw-lean4/klaw-ingest.git",
-      "tag": "v0.1.1",
-      "rev": "a7d80a264507d6d41f9cc3a501ed2f58f3a134d3",
+      "tag": "v0.1.2",
+      "rev": "56ebb41eae952d42adcde595e48136a0c34a7a93",
       "bins": [
         "klaw-xml",
         "klaw-fetch",
@@ -33,8 +33,8 @@
     },
     "klaw-verify": {
       "url": "https://github.com/klaw-lean4/klaw-verify.git",
-      "tag": "v0.1.3",
-      "rev": "60a434d33b8c0e200b733f36f38eb2e534e3bfdd",
+      "tag": "v0.1.4",
+      "rev": "f8fb7c6a48e40676f8d0e87fb49cf43138aabe1f",
       "bins": [
         "klaw-check",
         "klaw-resolve",
