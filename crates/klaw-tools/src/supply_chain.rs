@@ -2563,6 +2563,56 @@ fn dockerfile_skip_ws_tokens(s: &str, n: usize) -> &str {
     rest.trim_start()
 }
 
+/// Dockerfile 명령 인자를 BuildKit(`parseWords`)과 같은 규칙으로 단어 분해한다.
+/// 따옴표 밖 공백에서만 단어를 나누고, 따옴표 문자는 단어에서 제거하며, 작은따옴표
+/// 밖의 백슬래시는 다음 문자를 그대로 잇는다. 따옴표 안의 공백·`=`·`$` 는 같은
+/// 단어의 일부로 남으므로 값 안의 `$VAR`·`APT_CONFIG=` 조각을 키로 오인하지 않는다.
+fn dockerfile_parse_words(s: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q != '\'' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else {
+                    word.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_word = true;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                    in_word = true;
+                } else if ch.is_whitespace() {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                } else {
+                    word.push(ch);
+                    in_word = true;
+                }
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
 /// Dockerfile JSON 배열 형식(`["src", "dest"]`)의 문자열 원소를 해석한다.
 /// `\/`·`\uXXXX` 등 JSON 이스케이프도 복원하며, 형식 오류는 fail-closed로 돌려준다.
 fn parse_dockerfile_json_array(s: &str) -> Result<Vec<String>, String> {
@@ -3201,17 +3251,28 @@ fn validate_dockerfile(rel: &str, dockerfile_path: &Path, errs: &mut Vec<String>
         } else if instr.eq_ignore_ascii_case("env") || instr.eq_ignore_ascii_case("arg") {
             // APT_CONFIG 는 -o/-c 와 같은 소스·설정 변경 경로라 환경변수로도 막는다 (#921).
             // BuildKit 은 ENV 키의 따옴표·백슬래시 이스케이프를 확장 단계에서 벗기고
-            // 변수 확장까지 하므로, 따옴표·백슬래시를 제거한 뒤 비교하고 키에 변수
-            // 확장이 있으면 확정할 수 없어 fail-closed 로 거부한다.
-            if tokens[1..].iter().any(|t| {
-                let normalized: String = t
+            // 변수 확장까지 하므로, 인용을 인식한 단어 단위로 키만 따옴표·백슬래시를
+            // 제거해 비교하고 키에 변수 확장이 있으면 확정할 수 없어 fail-closed 로
+            // 거부한다. 값 안의 `$VAR`(`ENV FOO="hello $USER"`)는 키가 아니므로 통과한다.
+            let args = dockerfile_parse_words(dockerfile_skip_ws_tokens(
+                line,
+                if onbuild { 2 } else { 1 },
+            ));
+            let legacy = args.first().is_some_and(|w| !w.contains('='));
+            let keys: Vec<&str> = if legacy {
+                // 레거시 형식(`ENV KEY value`)은 첫 단어만 키이고 나머지는 전부 값이다.
+                args.first().map(String::as_str).into_iter().collect()
+            } else {
+                args.iter()
+                    .filter_map(|w| w.split_once('=').map(|(k, _)| k))
+                    .collect()
+            };
+            if keys.iter().any(|k| {
+                let normalized: String = k
                     .chars()
                     .filter(|c| *c != '"' && *c != '\'' && *c != '\\')
                     .collect();
-                let key = normalized.split('=').next().unwrap_or(&normalized);
-                normalized == "APT_CONFIG"
-                    || normalized.starts_with("APT_CONFIG=")
-                    || key.contains('$')
+                normalized == "APT_CONFIG" || normalized.contains('$')
             }) {
                 errs.push(format!(
                     "{rel}: Dockerfile `APT_CONFIG` 환경변수는 apt 소스·설정을 바꿀 수 있어 허용되지 않음 (#921)"
@@ -6733,6 +6794,66 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue921_env_dollar_value_is_not_a_key() {
+        // Round 4 validNB-1 회귀: 값 안의 `$VAR` 는 키가 아니므로 거부하지 않는다.
+        let tree = valid_tree("envfp");
+        let positives: &[&str] = &[
+            "ENV FOO=\"hello $USER\"",
+            "ENV CMD=\"sh -c $FOO\"",
+            "ENV \"FOO\" \"$BAR\"",
+            "ENV FOO $BAR",
+            "ENV FOO=\"a $BAR=1 b\"",
+            "ENV MSG=\"say APT_CONFIG=1\"",
+            "ARG FOO=$BAR",
+            "ENV FOO=\"x\" BAR=\"$Y\"",
+        ];
+        for (n, line) in positives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "값 쪽 `$VAR` 양성 사례 {n} `{line}` 는 통과해야 한다"
+            );
+        }
+        // 키 위치의 `APT_CONFIG`·변수 확장은 계속 fail-closed 로 거부한다.
+        let negatives: &[&str] = &[
+            "ENV $V=/tmp/evil.conf",
+            "ENV \"$V\"=/tmp/evil.conf",
+            "ENV APT_CONFIG$UNDEF=/tmp/evil.conf",
+            "ENV \"APT_CONFIG$UNDEF\"=/tmp/evil.conf",
+            "ENV FOO=\"x\" $BAR=1",
+            "ENV FOO=1 APT_CONFIG=/tmp/evil.conf",
+            "ENV APT_CONFIG /tmp/evil.conf",
+            "ENV \"APT_CONFIG\" \"/tmp/evil.conf\"",
+            "ENV APT\\_CONFIG=/tmp/evil.conf",
+            "ENV \\APT_CONFIG=/tmp/evil.conf",
+            "ARG APT_CONFIG",
+            "ARG $V=/tmp/evil.conf",
+            "ENV $V /tmp/evil.conf",
+        ];
+        for (n, line) in negatives.iter().enumerate() {
+            write(
+                &tree.root,
+                "Dockerfile",
+                &dockerfile_with_run(&format!(
+                    "{line}\nRUN apt-get install -y curl=8.18.0-1ubuntu2.9"
+                )),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.iter().any(|e| e.contains("apt") && e.contains("#921")),
+                "키 위치 우회 사례 {n} `{line}` 을 잡아야 한다: {errs:?}"
+            );
+        }
     }
 
     #[test]
