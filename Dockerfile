@@ -14,9 +14,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:/opt/elan/bin:$PATH
 
+# apt 패키지도 버전을 고정한다 (#921). 고정하지 않으면 apt-get update 시점의 아카이브
+# 최신판이 들어와 같은 커밋이 다른 이미지가 된다. 올릴 때는 베이스 다이제스트와 함께
+# 후보 버전을 실측해 바꾼다. 고정 버전이 아카이브에서 사라지면 빌드가 실패로 드러난다.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gcc libc6-dev jq python3 \
+      ca-certificates=20261130ubuntu0.26.04.1 \
+      curl=8.18.0-1ubuntu2.9 \
+      git=1:2.53.0-1ubuntu1.2 \
+      gcc=4:15.2.0-5ubuntu1 \
+      libc6-dev=2.43-2ubuntu2.9 \
+      jq=1.8.1-4ubuntu2.2 \
+      python3=3.14.3-0ubuntu2 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/klaw
