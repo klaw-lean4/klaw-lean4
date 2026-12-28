@@ -20,7 +20,7 @@ jobs:
         id: check
         run: python3 scripts/repos_bump.py
       - name: Open PR if repos.lock.json changed
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

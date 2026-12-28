@@ -23,6 +23,7 @@
 - lock 기록은 같은 디렉토리의 임시 파일에 쓰고 fsync 한 뒤
   원자적 rename(``os.replace``)으로 교체한다 (INV-07).
 """
+import errno
 import json
 import os
 import re
@@ -224,17 +225,18 @@ def write_lock_atomically(lock_path, lock):
         except FileNotFoundError:
             pass
         raise
-    # rename 자체의 내구성까지 보장하려면 디렉토리도 fsync 한다.
-    # 일부 파일시스템은 디렉토리 fsync 를 지원하지 않으므로 실패를
-    # 기록 실패로 취급하지 않는다 (교체 자체는 이미 원자적으로 끝났다).
-    try:
-        dir_fd = os.open(str(lock_path.parent), os.O_RDONLY)
-    except OSError:
-        return
+    # rename 자체의 내구성까지 보장하려면 부모 디렉토리도 fsync 한다
+    # (INV-07). 디렉토리 fsync 를 지원하지 않는 파일시스템의 명시적
+    # 미지원 오류만 허용하고, 그 외 오류(EIO 등)는 성공으로 보고하지
+    # 않고 전파한다. 이 시점에는 rename 이 이미 끝났으므로 호출자는
+    # 실패를 크게 보고해야 하며, 자동화는 실패한 실행으로 PR 을
+    # 열지 않는다 (워크플로 success() 게이트).
+    dir_fd = os.open(str(lock_path.parent), os.O_RDONLY)
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
     finally:
         os.close(dir_fd)
 

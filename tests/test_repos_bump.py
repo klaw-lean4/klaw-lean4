@@ -3,6 +3,7 @@
 
 실행: python3 tests/test_repos_bump.py
 """
+import errno
 import json
 import os
 import stat
@@ -341,6 +342,42 @@ class AtomicWriteTest(unittest.TestCase):
         self.assertEqual([p.name for p in Path(tmp.name).iterdir()], [path.name])
 
 
+    def test_dir_fsync_failure_is_not_swallowed(self):
+        # INV-07: 부모 디렉토리 fsync EIO 는 성공으로 보고되지 않는다.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "repos.lock.json"
+        path.write_text("{}\n", encoding="utf-8")
+        real_fsync = os.fsync
+        calls = []
+        def fsync_spy(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError(errno.EIO, "injected dir fsync failure")
+            return real_fsync(fd)
+        with mock.patch.object(repos_bump.os, "fsync", fsync_spy):
+            with self.assertRaises(OSError):
+                repos_bump.write_lock_atomically(path, lock_with())
+        self.assertEqual([p.name for p in Path(tmp.name).iterdir()], [path.name])
+
+    def test_dir_fsync_unsupported_is_tolerated(self):
+        # 디렉토리 fsync 미지원 파일시스템의 명시적 오류만 허용한다.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "repos.lock.json"
+        path.write_text("{}\n", encoding="utf-8")
+        real_fsync = os.fsync
+        calls = []
+        def fsync_spy(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError(errno.EINVAL, "injected unsupported")
+            return real_fsync(fd)
+        with mock.patch.object(repos_bump.os, "fsync", fsync_spy):
+            repos_bump.write_lock_atomically(path, lock_with())
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), lock_with())
+
+
 def make_git_repo(path):
     """커밋 1개와 annotated/lightweight/blob/tree 태그를 가진 저장소."""
     path.mkdir(parents=True)
@@ -479,6 +516,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("downgrade", workflow)
         self.assertIn("atomic rename", workflow)
         self.assertIn("commit object", workflow)
+        # 검증 실패 시 PR 을 열지 않는다.
+        self.assertIn("if: ${{ success() }}", workflow)
+        self.assertNotIn("!cancelled()", workflow)
         for section in [
             "## 1. Issue & Mission",
             "## 2. 30s Human Review Brief",
