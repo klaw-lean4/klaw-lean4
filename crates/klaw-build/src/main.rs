@@ -629,7 +629,49 @@ fn parse_args(argv: &[String]) -> Args {
     if a.store.as_ref().is_some_and(|s| s.contains(',')) {
         usage_exit("argument --store: 쉼표(,)가 들어간 경로는 쓸 수 없습니다");
     }
+    if let Err(msg) = validate_comma_list_paths(&a) {
+        usage_exit(&msg);
+    }
     a
+}
+
+/// 쉼표 구분 목록 인자(`--raw D[,D…]` 등)에서 값 전체가 쉼표 든 단일 경로로도
+/// 실재하면 목록 해석과 단일 경로 해석이 갈린다 (#865 잔여).
+/// 단일 경로(`--out`·`--snap`·`--cache-dir`·`--store`)는 이미 쉼표를 거부하므로,
+/// 목록 인자도 모호한 경우만 명시 오류로 막는다. 전체 경로가 실재하지 않는 정상
+/// 목록(`a,b` 두 디렉터리)은 그대로 통과한다. 전체만 실재하고 조각이 없으면
+/// 종전에는 조각 부재 오류나 표 무시로 엉뚱하게 실패했고, 둘 다 실재하면 조용히
+/// 목록 쪽 코퍼스로 빌드됐다. 하위 명령도 쉼표 목록 계약이라 이스케이프로는
+/// 풀 수 없어, 이름을 바꾸거나 심볼릭 링크 경유로 지정하게 한다.
+fn reject_ambiguous_comma_list_path(flag: &str, value: &str, want_dir: bool) -> R<()> {
+    if !value.contains(',') {
+        return Ok(());
+    }
+    let whole = Path::new(value);
+    let whole_exists = if want_dir { whole.is_dir() } else { whole.is_file() };
+    if whole_exists {
+        return Err(format!(
+            "argument {flag}: 쉼표(,)가 든 단일 경로 '{value}' 는 쉼표 구분 목록과 구분할 수 없어 쓸 수 없습니다. 경로 이름을 바꾸거나 심볼릭 링크 경유로 지정하세요"
+        ));
+    }
+    Ok(())
+}
+
+/// 쉼표 구분 목록으로 해석되는 모든 경로 인자의 모호성을 검사한다 (#865).
+fn validate_comma_list_paths(a: &Args) -> R<()> {
+    reject_ambiguous_comma_list_path("--raw", &a.raw, true)?;
+    reject_ambiguous_comma_list_path("--context", &a.context, true)?;
+    reject_ambiguous_comma_list_path("--detc", &a.detc, true)?;
+    reject_ambiguous_comma_list_path("--prec", &a.prec, true)?;
+    reject_ambiguous_comma_list_path("--trty", &a.trty, true)?;
+    reject_ambiguous_comma_list_path("--ordinance-delegations", &a.ordinance_delegations, false)?;
+    if let Some(v) = &a.files_sha {
+        reject_ambiguous_comma_list_path("--files-sha", v, false)?;
+    }
+    if let Some(v) = &a.parse_cache {
+        reject_ambiguous_comma_list_path("--parse-cache", v, false)?;
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────── 경로·실행 파일
@@ -3815,6 +3857,9 @@ fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
 
 impl Build {
     fn new(mut a: Args, env: Env) -> R<Build> {
+        // parse_args 가 이미 막지만, Args 를 직접 만드는 경로에서도 잠금·GC·
+        // 입력 수집 전에 같은 검사를 거친다 (#865).
+        validate_comma_list_paths(&a)?;
         let cache_dir_str = a
             .cache_dir
             .clone()
@@ -18244,6 +18289,67 @@ mod tests {
             ]),
             2
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_865_comma_list_path_ambiguity_rejected() {
+        let dir = mk_temp_dir("865_comma_list");
+        // 쉼표 든 단일 디렉터리와, 목록으로 해석될 조각 디렉터리를 함께 둔다.
+        let comma_dir = dir.join("a,b");
+        fs::create_dir_all(&comma_dir).unwrap();
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let comma_dir_s = comma_dir.to_string_lossy().into_owned();
+
+        // 음성: 전체가 실재하는 쉼표 경로는 목록과 구분할 수 없어 거부한다.
+        let err = reject_ambiguous_comma_list_path("--raw", &comma_dir_s, true).unwrap_err();
+        assert!(err.contains("--raw") && err.contains("쉼표"), "{err}");
+
+        // 양성: 전체 경로가 실재하지 않는 정상 목록은 그대로 통과한다.
+        let list = format!("{},{}", dir.join("a").display(), dir.join("b").display());
+        assert!(reject_ambiguous_comma_list_path("--raw", &list, true).is_ok());
+        // 양성: 쉼표 없는 단일 경로와 빈 값은 통과한다.
+        assert!(reject_ambiguous_comma_list_path("--raw", &dir.join("a").to_string_lossy(), true).is_ok());
+        assert!(reject_ambiguous_comma_list_path("--raw", "", true).is_ok());
+        // 양성 대조: 파일 인자에 디렉터리인 전체 경로는 모호하지 않다(조각 해석만 남음).
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_dir_s, false).is_ok());
+
+        // 파일 목록 인자도 같은 규칙이다.
+        let comma_file = dir.join("t,1.json");
+        fs::write(&comma_file, b"{}").unwrap();
+        let comma_file_s = comma_file.to_string_lossy().into_owned();
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_file_s, false).is_err());
+        let f1 = dir.join("t1.json");
+        let f2 = dir.join("t2.json");
+        fs::write(&f1, b"{}").unwrap();
+        fs::write(&f2, b"{}").unwrap();
+        let file_list = format!("{},{}", f1.display(), f2.display());
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &file_list, false).is_ok());
+
+        // validate_comma_list_paths 가 목록 인자 전부를 검사한다.
+        for i in 0..8 {
+            let mut a = Args::default();
+            match i {
+                0 => a.raw = comma_dir_s.clone(),
+                1 => a.context = comma_dir_s.clone(),
+                2 => a.detc = comma_dir_s.clone(),
+                3 => a.prec = comma_dir_s.clone(),
+                4 => a.trty = comma_dir_s.clone(),
+                5 => a.ordinance_delegations = comma_file_s.clone(),
+                6 => a.files_sha = Some(comma_file_s.clone()),
+                _ => a.parse_cache = Some(comma_file_s.clone()),
+            }
+            assert!(validate_comma_list_paths(&a).is_err(), "목록 인자 {i} 가 검사를 통과했다");
+        }
+        // 양성: 정상 목록 조합은 통과한다.
+        let mut ok = Args::default();
+        ok.raw = list.clone();
+        ok.context = list;
+        ok.files_sha = Some(file_list.clone());
+        ok.parse_cache = Some(file_list);
+        assert!(validate_comma_list_paths(&ok).is_ok());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
