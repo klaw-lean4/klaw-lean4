@@ -16,6 +16,13 @@ summary.json shape (all optional):
    "problems_by_type": [{"label": "...", "count": 45}]}
 findings.jsonl rows (optional): {"law": "...", "article": "...", "finding": "..."}
 Only rows with "confirmed": true are included as confirmed cases.
+
+--structural-findings takes the raw structural_findings.jsonl produced
+by corpus promotion and aggregates it (scripts/aggregate_findings.py):
+problems_by_type, findings_summary, top_laws and example_cases are
+filled automatically, so the analysis step no longer depends on a
+hand-computed summary. This is the step that runs at build completion /
+promotion time on the build host.
 """
 import argparse
 import json
@@ -23,6 +30,9 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aggregate_findings  # noqa: E402
 
 
 DOCUMENT_KEYS = ("label", "count", "coverage", "note")
@@ -33,7 +43,8 @@ PROBLEM_KEYS = ("label", "count")
 SENSITIVE = [
     re.compile(
         r"\b(?:10(?:\.\d+){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2}"
-        r"|192\.168(?:\.\d+){2})\b"
+        r"|192\.168(?:\.\d+){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])"
+        r"(?:\.\d+){2})\b"
     ),
     re.compile(r"\.ts\.net\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
@@ -66,6 +77,8 @@ def main():
                     default="unknown")
     ap.add_argument("--summary")
     ap.add_argument("--findings")
+    ap.add_argument("--structural-findings")
+    ap.add_argument("--citation-edges")
     ap.add_argument("--source-note", default="법제처 공식 원문 스냅샷 집계")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -87,6 +100,42 @@ def main():
         metrics["problems_by_type"] = project(
             summary.get("problems_by_type", []), PROBLEM_KEYS
         )
+    if args.citation_edges and not args.structural_findings:
+        print("--citation-edges requires --structural-findings",
+              file=sys.stderr)
+        return 1
+    if args.structural_findings:
+        try:
+            rows = aggregate_findings.load_jsonl(args.structural_findings)
+            summary = aggregate_findings.aggregate(rows)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        metrics["problems_by_type"] = [
+            {"label": k["kind"], "count": k["count"]}
+            for k in summary["by_kind"]
+        ]
+        metrics["findings_summary"] = {
+            "total": summary["total"],
+            "laws_with_findings": summary["laws_with_findings"],
+            "by_grade": summary["by_grade"],
+            "dangling_total": summary["dangling_total"],
+            "deleted_total": summary["deleted_total"],
+            "caveat": summary["caveat"],
+        }
+        if args.citation_edges:
+            try:
+                edges = aggregate_findings.load_jsonl(args.citation_edges)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            if not edges:
+                print("no citation-edge rows: refusing vacuous count",
+                      file=sys.stderr)
+                return 1
+            metrics["findings_summary"]["citation_edges"] = len(edges)
+        metrics["top_laws"] = summary["top_laws"]
+        metrics["example_cases"] = summary["examples"]
     if args.findings:
         for line in Path(args.findings).read_text(encoding="utf-8").splitlines():
             line = line.strip()
