@@ -310,6 +310,8 @@ echo "[check] 4f. python3 tests/test_repos_bump.py"
 python3 tests/test_repos_bump.py
 echo "[check] 4g. python3 tests/test_aggregate_findings.py"
 python3 tests/test_aggregate_findings.py
+echo "[check] 4h. python3 scripts/test_remote_build_worker.py"
+python3 scripts/test_remote_build_worker.py
 
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
