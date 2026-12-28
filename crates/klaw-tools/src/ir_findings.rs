@@ -76,10 +76,24 @@ fn art_match_str(s: &str) -> Option<String> {
 }
 
 pub fn make_id(f: &Value) -> Option<String> {
+    make_id_inner(f, false)
+}
+
+/// `law_id` 를 정규형으로 바꾼 발견 ID. 자릿수만 다른 중복 탐지에 쓴다 (#870).
+fn make_id_canon(f: &Value) -> Option<String> {
+    make_id_inner(f, true)
+}
+
+fn make_id_inner(f: &Value, canon: bool) -> Option<String> {
     let p = f.get("places")?.as_array()?.first()?;
     let art = art_match_str(p.get("art")?.as_str()?)?;
     let kind = squash(f.get("kind")?.as_str()?);
-    let law_id = p.get("law_id")?.as_str()?;
+    let raw_law_id = p.get("law_id")?.as_str()?;
+    let law_id = if canon {
+        canon_law_id(raw_law_id)
+    } else {
+        raw_law_id.to_string()
+    };
     let mut id = format!("{kind}:{law_id}:{art}");
     if let Some(term) = f
         .get("term")
@@ -90,6 +104,20 @@ pub fn make_id(f: &Value) -> Option<String> {
         id.push_str(&squash(term));
     }
     Some(id)
+}
+
+/// 법령 ID 대조용 정규형. 숫자 ID 는 최소 6자리로 0 을 채운다.
+///
+/// 목록에는 5자리(`54332`)와 0 채운 6자리(`054332`)가 섞여 있어, 문자열 그대로
+/// 대조하면 같은 법령이 다른 ID 로 취급돼 원문 대조(`verify`)가 거짓으로
+/// 실패하고 빌드 존재 판정(`status`)에서 확인된 발견이 조용히 빠진다 (#870).
+/// 7자리 이상과 숫자가 아닌 ID 는 그대로 둬 서로 다른 ID 를 합치지 않는다.
+pub fn canon_law_id(s: &str) -> String {
+    if !s.is_empty() && s.len() < 6 && s.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{s:0>6}")
+    } else {
+        s.to_string()
+    }
 }
 
 pub fn load(path: &Path) -> Result<Vec<Value>, String> {
@@ -120,6 +148,7 @@ fn is_truthy(v: Option<&Value>) -> bool {
 pub fn check(items: &[Value]) -> Vec<String> {
     let mut errs = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_canon: HashMap<String, String> = HashMap::new();
     for (idx, f) in items.iter().enumerate() {
         let id_str = f.get("id").and_then(Value::as_str).unwrap_or("?");
         let who = format!("{}번째({id_str})", idx + 1);
@@ -196,6 +225,8 @@ pub fn check(items: &[Value]) -> Vec<String> {
         let bad_place = places.iter().any(|p| {
             !(is_truthy(p.get("law"))
                 && matches!(p.get("law_id"), Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace))
+                // 숫자 art 는 make_id 가 읽지 못해 ID·중복 검사를 우회하므로 거부한다.
+                && matches!(p.get("art"), Some(Value::String(_)))
                 && p.get("art").and_then(art_code).is_some())
         });
         if bad_place {
@@ -207,6 +238,18 @@ pub fn check(items: &[Value]) -> Vec<String> {
         if let Some(expected) = make_id(f) {
             if id_str != expected {
                 errs.push(format!("{who}: ID 는 {expected} 이어야 함"));
+            }
+            // 자릿수만 다른 law_id 로 같은 발견을 두 번 적으면 중복이다 (#870).
+            let canon_id = make_id_canon(f).unwrap_or_else(|| expected.clone());
+            match seen_canon.get(&canon_id) {
+                Some(prev) if prev != id_str => {
+                    errs.push(format!(
+                        "{who}: law_id 자릿수만 다른 중복 발견임 (앞선 ID {prev})"
+                    ));
+                }
+                _ => {
+                    seen_canon.insert(canon_id, id_str.to_string());
+                }
             }
         }
         if verdict == "확인"
@@ -250,6 +293,7 @@ fn insert_side_laws(
         squash(&val_str(side.get("law_id"))),
         squash(&val_str(side.get("law_name"))),
     ] {
+        sig.insert((kind.to_string(), canon_law_id(&law), art, term.to_string()));
         sig.insert((kind.to_string(), law, art, term.to_string()));
     }
 }
@@ -372,7 +416,7 @@ pub fn in_build_checked(items: &[Value], out: &Path) -> Result<BTreeMap<String, 
         };
         let all_hit = need.iter().all(|p| {
             let art = p.get("art").and_then(art_code);
-            let law_id = val_str(p.get("law_id"));
+            let law_id = canon_law_id(&val_str(p.get("law_id")));
             let law_name = squash(&val_str(p.get("law")));
             sig.contains(&(kind.clone(), law_id, art, term.clone()))
                 || sig.contains(&(kind.clone(), law_name, art, term.clone()))
@@ -431,7 +475,7 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
     for f in items {
         if let Some(arr) = f.get("places").and_then(Value::as_array) {
             for p in arr {
-                want.insert(val_str(p.get("law_id")));
+                want.insert(canon_law_id(&val_str(p.get("law_id"))));
             }
         }
     }
@@ -448,7 +492,7 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
                         continue;
                     }
                     if let Ok(r) = serde_json::from_str::<Value>(ln) {
-                        let lid = val_str(r.get("law_id"));
+                        let lid = canon_law_id(&val_str(r.get("law_id")));
                         if want.contains(&lid) {
                             let serial = val_str(r.get("serial"));
                             files
@@ -480,7 +524,7 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
                 if q.is_empty() {
                     continue;
                 }
-                let lid = val_str(p.get("law_id"));
+                let lid = canon_law_id(&val_str(p.get("law_id")));
                 let ok = texts
                     .get(&lid)
                     .map(|ts| ts.iter().any(|t| t.contains(&q)))
@@ -836,6 +880,95 @@ mod tests {
 
         // 양성: 정상 항목은 통과한다.
         assert!(check(&[sample_item("인용")]).is_empty());
+    }
+
+    fn item_with_law_id(law_id: &str) -> Value {
+        json!({
+            "id": format!("danglingArticle:{law_id}:제5조"),
+            "kind": "danglingArticle",
+            "grade": "A",
+            "places": [{"law": "시험법", "law_id": law_id, "art": "제5조", "quote": "인용 문장"}],
+            "fact": "없는 조 인용",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        })
+    }
+
+    #[test]
+    fn law_id_padding_variants_match_in_verify_and_status_870() {
+        // 양성: 목록은 5자리(54332), 카탈로그·빌드는 0 채운 6자리(054332)여도 같은 법령이다.
+        let base = std::env::temp_dir().join(format!("klaw_if_pad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            r#"{"law_id":"054332","serial":"1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            snap.join("law/body/1.xml"),
+            "<조문내용>인용 문장</조문내용>",
+        )
+        .unwrap();
+        assert!(
+            verify(&[item_with_law_id("54332")], &snap).is_empty(),
+            "자릿수만 다른 law_id 는 원문 대조에서 같은 법령이어야 한다"
+        );
+        // 음성: 실제로 다른 법령 ID 는 여전히 인용 없음으로 걸린다.
+        assert!(
+            !verify(&[item_with_law_id("54333")], &snap).is_empty(),
+            "다른 law_id 가 패딩 정규화로 통과하면 안 된다"
+        );
+
+        let out = base.join("out");
+        fs::create_dir_all(out.join("law")).unwrap();
+        fs::write(out.join("law/summary.json"), r#"{"laws":1}"#).unwrap();
+        fs::write(
+            out.join("law/faults.jsonl"),
+            r#"{"kind":"danglingArticle","law_id":"054332","law":"시험법","art":5000}"#,
+        )
+        .unwrap();
+        // 이름으로도 맞으므로, 음성 대조는 이름까지 다른 법령으로 둔다.
+        let mut other = item_with_law_id("54333");
+        other["places"][0]["law"] = json!("다른법");
+        let map = in_build_checked(&[item_with_law_id("54332"), other], &out).unwrap();
+        assert_eq!(map["danglingArticle:54332:제5조"], true, "{map:?}");
+        assert_eq!(map["danglingArticle:54333:제5조"], false, "{map:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_rejects_padding_only_duplicate_finding_870() {
+        // 음성: 자릿수만 다른 같은 발견이 두 줄이면 중복이다.
+        let errs = check(&[item_with_law_id("54332"), item_with_law_id("054332")]);
+        assert!(
+            errs.iter().any(|e| e.contains("자릿수만 다른 중복")),
+            "{errs:?}"
+        );
+        // 양성: 서로 다른 법령의 발견 두 줄은 통과한다.
+        assert!(check(&[item_with_law_id("54332"), item_with_law_id("54333")]).is_empty());
+        // 양성: 7자리 ID 는 6자리로 줄이지 않는다.
+        assert!(check(&[item_with_law_id("2000984")]).is_empty());
+        // 정규폭 6자리와 7자리 비합침을 직접 고정한다 (폭 7·절단·값 기준 정규화 뮤턴트 사살).
+        assert_eq!(canon_law_id("54332"), "054332");
+        assert_eq!(canon_law_id("054332"), "054332");
+        assert_ne!(canon_law_id("054332"), canon_law_id("0054332"));
+        assert_ne!(canon_law_id("0123456"), canon_law_id("123456"));
+        assert_ne!(canon_law_id("2000984"), canon_law_id("000984"));
+        assert!(check(&[item_with_law_id("2000984"), item_with_law_id("000984")]).is_empty());
+        assert!(check(&[item_with_law_id("0123456"), item_with_law_id("123456")]).is_empty());
+        // 숫자 art 는 ID·중복 검사를 우회하므로 거부한다.
+        let mut numeric_art = item_with_law_id("54332");
+        numeric_art["places"][0]["art"] = json!(5000);
+        assert!(
+            check(&[numeric_art])
+                .iter()
+                .any(|e| e.contains("law, law_id(문자열), art(제N조…)")),
+            "숫자 art 는 거부돼야 한다"
+        );
     }
 
     #[test]
