@@ -389,10 +389,13 @@ fn is_shard_dir_name(s: &str) -> bool {
     shard_index(s).is_some()
 }
 
-/// 샤드 폴더 이름의 번호. `p00`·`p000` 은 같은 0번 샤드의 별칭이다 (#870).
+/// 샤드 폴더 이름의 번호. `p00`·`p000`·`p0` 은 같은 0번 샤드의 별칭이다 (#870).
+/// `p` + 1~6자리 ASCII 숫자만 샤드로 본다. 생산자는 `p{idx:02}`(p00·p01·…·p100)만 쓰지만,
+/// `klaw-tools` `ir_metrics::shard_index`(`crates/klaw-tools/src/ir_metrics.rs`)와 같은 경계를
+/// 써야 1자리 `p0` 이 한쪽에서만 별칭으로 보이는 불일치가 없다 (#870 NB-3).
 fn shard_index(s: &str) -> Option<u64> {
     let rest = s.strip_prefix('p')?;
-    if rest.len() < 2 || rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+    if rest.is_empty() || rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     rest.parse().ok()
@@ -1058,6 +1061,34 @@ mod tests {
         fs::write(ordin.join("p000/state.json"), "{}").unwrap();
         let err = shard_bases(&ordin).unwrap_err();
         assert!(err.contains("p000"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shard_index_digit_bounds_match_ir_metrics_870() {
+        // ir_metrics::shard_index 와 같은 경계: `p` + 1~6자리 숫자 (#870 NB-3).
+        assert_eq!(shard_index("p0"), Some(0));
+        assert_eq!(shard_index("p00"), Some(0));
+        assert_eq!(shard_index("p000000"), Some(0));
+        assert_eq!(shard_index("p0000000"), None);
+        assert_eq!(shard_index("p"), None);
+        assert_eq!(shard_index("P00"), None);
+        // 1자리 p0 도 번호 0의 별칭이라 p00 과 함께 있으면 이중 집계 대신 오류다.
+        let root =
+            std::env::temp_dir().join(format!("klaw_slice_bound_870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+        for shard in ["p0", "p00"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("state.json"), "{}").unwrap();
+        }
+        let err = shard_bases(&ordin).unwrap_err();
+        assert!(err.contains("p0") && err.contains("p00"), "{err}");
+        // 7자리는 무시하므로 p00 단독과 같이 기준으로 쓴다.
+        fs::remove_dir_all(ordin.join("p0")).unwrap();
+        fs::create_dir_all(ordin.join("p0000000")).unwrap();
+        fs::write(ordin.join("p0000000/state.json"), "{}").unwrap();
+        assert_eq!(shard_bases(&ordin).unwrap(), vec![ordin.join("p00")]);
         let _ = fs::remove_dir_all(&root);
     }
 }
