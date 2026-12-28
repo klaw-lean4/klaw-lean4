@@ -162,22 +162,28 @@ fn strip_closing_wrappers(mut s: &str) -> &str {
     }
 }
 
-/// 인용 끝의 발췌 표지(`…` 또는 `...`)를 벗기고 표지 존재 여부를 함께 돌려준다 (#870).
+/// 발췌 표지(`…`·`...`)가 붙은 인용 본문의 최소 글자·숫자 수 (#870, #1220 NB-2).
+/// `다…`, `500…`, `1…` 같은 1~4자 조각이 공허하게 통과하는 것을 막는다.
+const MIN_EXCERPT_ALNUM_CHARS: usize = 5;
+
+/// 인용 끝의 단일 정규 발췌 표지(`…` 1개 또는 정확히 3점 `...`)를 벗기고 표지 존재 여부를 돌려준다 (#870, #1220 NB-2).
+/// - `....`(4점 이상), `……`(중복 말줄임표), `….` / `.…` 혼합 꼬리는 발췌 표지로 인정하지 않는다.
 fn strip_excerpt_marker(s: &str) -> (&str, bool) {
-    let mut cur = s.trim_end();
-    let mut had_marker = false;
-    loop {
-        if let Some(rest) = cur.strip_suffix('…') {
-            cur = rest.trim_end();
-            had_marker = true;
-        } else if let Some(rest) = cur.strip_suffix("...") {
-            cur = rest.trim_end();
-            had_marker = true;
-        } else {
-            break;
+    let cur = s.trim_end();
+    if let Some(rest) = cur.strip_suffix('…') {
+        let trimmed = rest.trim_end();
+        if trimmed.ends_with('…') || trimmed.ends_with('.') {
+            return (cur, false);
         }
+        return (trimmed, true);
     }
-    (cur, had_marker)
+    if let Some(rest) = cur.strip_suffix("...") {
+        if rest.ends_with('.') || rest.trim_end().ends_with('…') {
+            return (cur, false);
+        }
+        return (rest.trim_end(), true);
+    }
+    (cur, false)
 }
 
 /// 인용 끝(또는 바깥 닫는 괄호·따옴표 안쪽 끝)의 발췌 표지(`…`·`...`)를 벗긴다 (#870).
@@ -195,11 +201,60 @@ fn strip_trailing_excerpt(s: &str) -> (&str, bool) {
     (s.trim_end(), false)
 }
 
+/// 마침표 없이 `-다`로 끝나는 한국어 법령 서술어 종결 어미인지 판정한다 (#870, #1220 NB-1).
+/// - `보다`(비교 격조사·부사), `마다`·`다가`(보조사·연결어미), `바다`·`캐나다`·`가나다`·`수다` 등
+///   `-다`로 끝나는 명사·조사 중간 절단을 거부하고, 해라체 평서형 종결 어미만 허용한다.
+fn has_korean_declarative_da_ending(core: &str) -> bool {
+    let last_word = core.split_whitespace().next_back().unwrap_or("");
+    let Some(stem) = last_word.strip_suffix('다') else {
+        return false;
+    };
+    let Some(prev) = stem.chars().next_back() else {
+        return false;
+    };
+    if !('가'..='힣').contains(&prev) {
+        return false;
+    }
+    // 1) 직전 음절이 받침 `ㄴ`(종성 4: 한다·된다·말한다·본다·둔다·인용한다 등 현재 시제 종결) 또는
+    //    `ㅆ`(종성 20: 있다·없다·같다·하였다·되었다 등 형용사·과거 시제 종결)이면 서술형 종결이다.
+    let jong = (prev as u32 - 0xAC00) % 28;
+    if jong == 4 || jong == 20 {
+        return true;
+    }
+    // 2) 그 밖의 법령 표준 평서형 종결 어절/접미(`이다`·`아니다`·`같다`·`크다`·`작다`·`높다`·`낮다`·`많다`·`적다` 등).
+    //    (`바다`·`캐나다`·`가나다`·`보다`·`마다`·`다가` 등은 어디에도 해당하지 않아 거부된다.)
+    const EXPLICIT_DA_ENDINGS: &[&str] = &[
+        "없다",
+        "이다",
+        "아니다",
+        "같다",
+        "크다",
+        "작다",
+        "높다",
+        "낮다",
+        "많다",
+        "적다",
+        "옳다",
+        "그르다",
+        "어렵다",
+        "쉽다",
+        "가능하다",
+        "불가능하다",
+        "필요하다",
+        "적합하다",
+        "부적합하다",
+        "유효하다",
+        "무효하다",
+    ];
+    EXPLICIT_DA_ENDINGS.iter().any(|suf| last_word.ends_with(suf))
+}
+
 /// `확인` 판정 인용이 문장 종결 형태(또는 명시적 발췌 표지)로 끝나는지 검사한다 (#870).
 ///
-/// 끝의 닫는 괄호·따옴표를 벗긴 뒤 마침표(`.`)·물음표(`?`)·느낌표(`!`)·고리점(`。`),
-/// 발췌 표지(`…`·`...`), 또는 한국어 종결 어미 `-다`(직전 문자가 한글 음절)로 끝나야 하며,
-/// 표지·문장부호를 제외한 본문에 실질 문자(글자·숫자)가 최소 하나 있어야 한다.
+/// - 발췌 표지(`…` 1개 또는 정확히 3점 `...`)로 끝날 때는 표지를 제외한 본문에
+///   실질 글자·숫자가 최소 `MIN_EXCERPT_ALNUM_CHARS`(5자) 이상 있어야 한다 (`다…`, `500…`, `....` 거부).
+/// - 문장 종결 부호(`.`·`?`·`!`·`。`, 단 `..`·`....` 등 연속 점 제외) 또는 한국어 서술형 종결 어미 `-다`로
+///   끝나야 하며, 부호를 제외한 본문에 실질 문자(글자·숫자)가 최소 하나 있어야 한다.
 pub fn quote_is_terminal(quote: &str) -> bool {
     let core = strip_closing_wrappers(quote);
     if core.is_empty() {
@@ -207,21 +262,22 @@ pub fn quote_is_terminal(quote: &str) -> bool {
     }
     let (without_marker, had_marker) = strip_excerpt_marker(core);
     if had_marker {
-        return without_marker.chars().any(char::is_alphanumeric);
+        return without_marker.chars().filter(|c| c.is_alphanumeric()).count()
+            >= MIN_EXCERPT_ALNUM_CHARS;
     }
-    if core.ends_with("..") {
+    if core.ends_with("..") || core.ends_with('…') {
         return false;
     }
     if let Some(last) = core.chars().next_back() {
         if matches!(last, '.' | '?' | '!' | '。') {
             let body = &core[..core.len() - last.len_utf8()];
+            if body.trim_end().ends_with('…') || body.trim_end().ends_with('.') {
+                return false;
+            }
             return body.chars().any(char::is_alphanumeric);
         }
     }
-    if let Some(before) = core.strip_suffix('다') {
-        return matches!(before.chars().next_back(), Some('가'..='힣'));
-    }
-    false
+    has_korean_declarative_da_ending(core)
 }
 
 pub fn check(items: &[Value]) -> Vec<String> {
@@ -612,11 +668,12 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
                 if raw_q.trim().is_empty() {
                     continue;
                 }
-                let (stripped_q, _) = strip_trailing_excerpt(&raw_q);
+                let (stripped_q, had_marker) = strip_trailing_excerpt(&raw_q);
                 let q = squash(stripped_q);
-                if !q.chars().any(char::is_alphanumeric) {
+                let alnum_count = q.chars().filter(|c| c.is_alphanumeric()).count();
+                if alnum_count == 0 || (had_marker && alnum_count < MIN_EXCERPT_ALNUM_CHARS) {
                     bad.push(format!(
-                        "{id}: {} {} 의 인용에 본문이 없음",
+                        "{id}: {} {} 의 인용 본문이 비어 있거나 너무 짧음",
                         val_str(p.get("law")),
                         val_str(p.get("art"))
                     ));
@@ -1079,7 +1136,8 @@ mod tests {
 
     #[test]
     fn quote_truncation_and_excerpt_marker_controls_870() {
-        // 음성: 확인 판정에서 문장 중간 절단 인용은 places[i] 단위로 거부된다.
+        // 음성: 확인 판정에서 문장 중간 절단 인용(NB-1 `-다`로 끝나는 비교 격조사·명사·연결어미 절단 포함)은
+        // places[i] 단위로 거부된다.
         for bad_q in [
             "주민 의견 수렴을 통해 선정된",
             "⑤ 이미 납부하였거나 납부하여야 할 가산세는",
@@ -1087,9 +1145,20 @@ mod tests {
             "\"용어\" 및 <별표 1>",
             "교도소, 유치장 또는 군교도소",
             "선정된..",
+            "제9조에 따른다....",
+            "주민 의견 수렴을 통해 선정된....",
+            "주민 의견 수렴을 통해 선정된……",
+            "주민 의견 수렴을 통해 선정된….",
             "가, 나, 다",
             "(다)",
             "다",
+            "기준보다",
+            "보다",
+            "바다",
+            "캐나다",
+            "가나다",
+            "회계연도마다",
+            "처리하다가",
         ] {
             let errs = check(&[sample_item(bad_q)]);
             assert!(
@@ -1099,14 +1168,15 @@ mod tests {
             );
         }
 
-        // 음성: 발췌 표지나 문장부호만 있는 공허 인용(INV-03)은 check 에서 거부된다.
-        for empty_marker in [
+        // 음성: 발췌 표지·문장부호만 있거나 본문이 5자 미만인 초단편 발췌(NB-2: `다…`, `500…`, `1…`)는 check 에서 거부된다.
+        for empty_or_short in [
             "…", "...", "……", "......", "(…)", "\"...\"", "<…>", ".", "?", "!",
+            "다…", "500…", "1…", "0…", "선정된…", "다...", "\"1…\"",
         ] {
-            let errs = check(&[sample_item(empty_marker)]);
+            let errs = check(&[sample_item(empty_or_short)]);
             assert!(
                 errs.iter().any(|e| e.contains("places[0].quote")),
-                "표지 단독 인용 `{empty_marker}` 는 거부돼야 한다: {errs:?}"
+                "표지 단독·초단편 발췌 `{empty_or_short}` 는 거부돼야 한다: {errs:?}"
             );
         }
 
@@ -1139,6 +1209,12 @@ mod tests {
             "즉시 중지하라!",
             "효력을 잃는다。",
             "문서 또는 정보를 말한다",
+            "위원회의 의결을 거쳐야 한다",
+            "할 수 있다",
+            "요청할 수 없다",
+            "낙농관련단체의 요건은 다음과 같다",
+            "유효한 처분이다",
+            "대상이 아니다",
             "(\"공직자\"를 말한다.)",
             "\"위원장을 말한다\"",
             "제96조를 준용한다. <개정 2024. 2. 6.>",
@@ -1200,12 +1276,23 @@ mod tests {
         let wrong_excerpt = sample_item("원문에 없는 구절을 통해 선정된…");
         assert!(!verify(&[wrong_excerpt], &snap).is_empty());
 
-        // 음성: 발췌 표지만 있는 인용은 verify 직접 호출에서도 통과하지 않는다 (INV-03).
-        for marker_only in ["…", "...", "(…)", "\"...\""] {
-            let v_errs = verify(&[sample_item(marker_only)], &snap);
+        // 음성: 발췌 표지만 있거나 본문이 5자 미만인 초단편 발췌(`다…`, `1…`), 또는 4점(`....`) 꼬리는
+        // verify 직접 호출에서도 통과하지 않는다 (INV-03, #1220 NB-2).
+        for bad_verify_q in [
+            "…",
+            "...",
+            "(…)",
+            "\"...\"",
+            "다…",
+            "1…",
+            "선정된…",
+            "주민 의견 수렴을 통해 선정된....",
+            "임명할 수 있다....",
+        ] {
+            let v_errs = verify(&[sample_item(bad_verify_q)], &snap);
             assert!(
                 !v_errs.is_empty(),
-                "verify 에서 표지 단독 `{marker_only}` 는 거부돼야 한다"
+                "verify 에서 `{bad_verify_q}` 는 거부돼야 한다"
             );
         }
 
