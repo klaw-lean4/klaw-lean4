@@ -3481,40 +3481,57 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                 if l.starts_with('#') {
                     return false;
                 }
-                let code = l.split('#').next().unwrap_or("");
-                let Some(run) = code.trim().strip_prefix("RUN ") else {
+                let Some(run) = l.strip_prefix("RUN ") else {
                     return false;
                 };
                 // 따옴표 밖 `||`/`;` 는 실패 은폐로 보고 배선으로 세지 않고,
                 // `&&` 분할도 따옴표 밖에서만 한다 (echo "x && ..." 위장 차단).
+                // `#` 은 단어 시작 위치에서만 인라인 주석이다 (리터럴 '#'·\#·a#b
+                // 뒤의 실패 은폐를 주석으로 버리지 않는다).
                 let mut segments: Vec<&str> = Vec::new();
                 let (mut in_s, mut in_d, mut start) = (false, false, 0usize);
+                let mut prev_unescaped_redir = false;
+                let mut end = run.len();
                 let bytes = run.as_bytes();
                 let mut i = 0usize;
                 while i < bytes.len() {
+                    let at_word_start = i == 0
+                        || matches!(bytes[i - 1], b' ' | b'\t' | b'&' | b';' | b'|');
                     match bytes[i] {
                         // 작은따옴표 밖 백슬래시 이스케이프는 다음 바이트를
                         // 연산자·따옴표 토글로 세지 않는다 (\>&, \&& 위장 차단).
-                        b'\\' if !in_s => i += 1,
-                        b'\'' if !in_d => in_s = !in_s,
-                        b'"' if !in_s => in_d = !in_d,
+                        b'\\' if !in_s => {
+                            prev_unescaped_redir = false;
+                            i += 1;
+                        }
+                        b'\'' if !in_d => {
+                            in_s = !in_s;
+                            prev_unescaped_redir = false;
+                        }
+                        b'"' if !in_s => {
+                            in_d = !in_d;
+                            prev_unescaped_redir = false;
+                        }
+                        b'#' if !in_s && !in_d && at_word_start => {
+                            end = i;
+                            break;
+                        }
                         b';' if !in_s && !in_d => return false,
                         // 단일 |/& 도 ||/; 와 같은 실패 은폐라 거부한다
                         // (&& 분할은 아래에서 따로 처리).
                         b'|' if !in_s && !in_d => return false,
                         // fd 복제(2>&1, >&2, <&0, 2>&-)의 & 만 종료 코드를
                         // 전파한다. &> 는 dash 에서 백그라운드+리다이렉트로
-                        // 해석돼 실패를 은폐하므로 거부한다.
+                        // 해석돼 실패를 은폐하므로 거부한다. 직전 >/< 가
+                        // 이스케이프된 리터럴이면 복제가 아니다.
                         b'&' if !in_s
                             && !in_d
                             && bytes.get(i + 1) != Some(&b'&')
-                            && !(matches!(
-                                i.checked_sub(1).map(|p| bytes[p]),
-                                Some(b'>' | b'<')
-                            ) && matches!(
-                                bytes.get(i + 1),
-                                Some(b'0'..=b'9' | b'-')
-                            )) =>
+                            && !(prev_unescaped_redir
+                                && matches!(
+                                    bytes.get(i + 1),
+                                    Some(b'0'..=b'9' | b'-')
+                                )) =>
                         {
                             return false;
                         }
@@ -3522,12 +3539,16 @@ fn check_license_notices_wiring(root: &Path, errs: &mut Vec<String>) {
                             segments.push(&run[start..i]);
                             i += 1;
                             start = i + 1;
+                            prev_unescaped_redir = false;
                         }
-                        _ => {}
+                        b'>' | b'<' if !in_s && !in_d => {
+                            prev_unescaped_redir = true;
+                        }
+                        _ => prev_unescaped_redir = false,
                     }
                     i += 1;
                 }
-                segments.push(&run[start..]);
+                segments.push(&run[start..end]);
                 segments.into_iter().map(str::trim).any(|seg| {
                     let mut toks = seg.split_whitespace();
                     let cmd = toks.next().unwrap_or("");
@@ -6132,6 +6153,11 @@ mod tests {
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\>&true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\<&true",
             "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\&& true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\>&2>/dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\<&0</dev/null",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md '#' || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md \\# || true",
+            "RUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md--#x || true",
         ] {
             write(
                 &tree.root,
@@ -6162,7 +6188,7 @@ mod tests {
             ),
         );
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
-        for redir in [">&2", "<&0", "2>&-"] {
+        for redir in [">&2", "<&0", "2>&-", "# generate notices"] {
             write(
                 &tree.root,
                 "Dockerfile",
