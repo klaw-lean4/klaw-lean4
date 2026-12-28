@@ -177,6 +177,23 @@ class PlanAndRunTest(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(path.read_text(encoding="utf-8"), compact)
 
+    def test_verify_called_for_unchanged_pin(self):
+        # validNB-2: 변경 없는 핀도 커밋 오브젝트 검증을 거친다.
+        # verify 를 변경 시에만 호출하는 뮤턴트를 검출한다.
+        calls = []
+        lock = lock_with()
+        self.assertEqual(
+            repos_bump.plan_updates(
+                lock,
+                {"klaw-verify": line(COMMIT, "v0.1.3")},
+                verify=lambda *args: calls.append(args),
+            ),
+            {},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "klaw-verify")
+        self.assertEqual(calls[0][2:], ("v0.1.3", COMMIT))
+
     def test_invalid_rev_fails_without_touching_lock(self):
         for bad_rev in ["abc123", "g" * 40, "a" * 41, "A" * 40, ""]:
             with self.subTest(bad_rev=bad_rev):
@@ -286,6 +303,27 @@ class AtomicWriteTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), lock_with())
         self.assertEqual([p.name for p in Path(tmp.name).iterdir()], [path.name])
 
+    def test_data_fsync_happens_before_replace(self):
+        # validNB-1: rename 전에 데이터 fsync 가 있어야 한다.
+        # os.fsync(handle.fileno()) 를 지운 뮤턴트를 검출한다.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "repos.lock.json"
+        path.write_text("{}\n", encoding="utf-8")
+        real_fsync = os.fsync
+        real_replace = os.replace
+        fsync_calls_at_replace = []
+        with mock.patch.object(
+            repos_bump.os, "fsync", wraps=real_fsync
+        ) as fsync_mock:
+            def replace_spy(src, dst):
+                fsync_calls_at_replace.append(fsync_mock.call_count)
+                return real_replace(src, dst)
+            with mock.patch.object(repos_bump.os, "replace", replace_spy):
+                repos_bump.write_lock_atomically(path, lock_with())
+        self.assertEqual(len(fsync_calls_at_replace), 1)
+        self.assertGreaterEqual(fsync_calls_at_replace[0], 1)
+
     def test_replace_failure_keeps_original_and_cleans_temp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -352,8 +390,14 @@ class CommitObjectVerifyTest(unittest.TestCase):
         ]
         for tag, rev in cases:
             with self.subTest(tag=tag):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "does not peel"):
                     repos_bump.verify_rev_is_commit("r", self.info, tag, rev)
+
+    def test_missing_tag_fetch_failure_refused(self):
+        with self.assertRaisesRegex(ValueError, "failed to fetch"):
+            repos_bump.verify_rev_is_commit(
+                "r", self.info, "v9.9.9", self.objects["commit"]
+            )
 
     def test_rev_mismatch_refused(self):
         with self.assertRaises(ValueError):

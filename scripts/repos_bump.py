@@ -113,6 +113,11 @@ def verify_rev_is_commit(name, info, tag, rev):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+        except (subprocess.CalledProcessError, KeyError) as exc:
+            raise ValueError(
+                f"{name}: failed to fetch tag {tag} for commit verification"
+            ) from exc
+        try:
             peeled = subprocess.check_output(
                 [
                     "git", "-C", str(bare), "rev-parse",
@@ -121,7 +126,7 @@ def verify_rev_is_commit(name, info, tag, rev):
                 text=True,
                 stderr=subprocess.DEVNULL,
             ).strip()
-        except (subprocess.CalledProcessError, KeyError) as exc:
+        except subprocess.CalledProcessError as exc:
             raise ValueError(
                 f"{name}: tag {tag} does not peel to a commit object"
             ) from exc
