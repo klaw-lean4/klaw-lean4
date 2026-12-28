@@ -848,6 +848,16 @@ def test_consistency_snapshot_pairs():
         )
         check("consistency-completed-stale-snapshot-untouched", "old" in text)
 
+    # (2c) completed: 새 스냅샷이어도 AUTO_KPI 법령 수 HTML이 깨지면 거부(음성, INV-03)
+    with tempfile.TemporaryDirectory() as td:
+        broken = KPI_README.replace("법령·행정규칙 20 + 자치법규 10", "법령 수 미상")
+        newer = {**DONE_MATCH, "snapshot_date": "2026-12-18", "documents": RUNNING_DOCS}
+        r, text = _run_render_text(Path(td), broken, newer)
+        check(
+            "consistency-completed-newer-broken-kpi-rejected",
+            r.returncode != 0 and "old" in text,
+        )
+
     # (3) completed: law 수치 불일치 → 실패(음성)
     with tempfile.TemporaryDirectory() as td:
         bad = {

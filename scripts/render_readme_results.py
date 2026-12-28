@@ -274,10 +274,10 @@ def check_consistency_with_readme(readme_text, metrics):
             errors.append(
                 f"completed 인데 klaw-results 스냅샷({snap})이 AUTO_KPI 스냅샷({kpi_snap})보다 오래됨"
             )
-        law_m = KPI_LAWS.search(kpi) if snap == kpi_snap else None
-        if snap == kpi_snap and not law_m:
+        law_m = KPI_LAWS.search(kpi)
+        if not law_m:
             errors.append("AUTO_KPI 에서 규범 분석 법령 수(법령·행정규칙·자치법규)를 읽지 못함")
-        elif law_m and LAW_DOC_LABEL in counts and ORDIN_DOC_LABEL in counts:
+        elif snap == kpi_snap and LAW_DOC_LABEL in counts and ORDIN_DOC_LABEL in counts:
             kpi_law = int(law_m.group(1).replace(",", ""))
             kpi_ordin = int(law_m.group(2).replace(",", ""))
             law = counts[LAW_DOC_LABEL]
