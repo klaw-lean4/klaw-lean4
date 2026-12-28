@@ -131,7 +131,51 @@ pub(crate) fn canonical_shard_name(idx: u64) -> String {
     format!("p{idx:02}")
 }
 
+/// 상위 `summary.json` 기준으로 하위 `pNN` 샤드 집계가 활성 상태인지 판정한다 (#870).
+/// - `summary.json` 이 없으면 샤드 전용 빌드로 보아 `true`.
+/// - `summary.json` 이 손상됐으면 하위 샤드 폴백을 위해 경고를 남기고 `true`.
+/// - 정상 객체면 `shards` 필드가 비어 있지 않은 배열이거나 양수일 때만 `true`
+///   (`shards` 누락·`[]`·`0`·잘못된 타입은 비샤드 요약으로 보아 `false`).
+fn top_summary_shards_active(top_summary: &Path, warnings: &mut Vec<String>) -> bool {
+    if !top_summary.is_file() {
+        return true;
+    }
+    match fs::read_to_string(top_summary)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(Value::Object(obj)) => match obj.get("shards") {
+            None => false,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+            Some(other) => {
+                warnings.push(format!(
+                    "잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
+                    top_summary.display()
+                ));
+                false
+            }
+        },
+        _ => {
+            warnings.push(format!(
+                "최상위 summary.json 파싱 실패 — 하위 샤드(pNN) 기준으로 집계합니다: {}",
+                top_summary.display()
+            ));
+            true
+        }
+    }
+}
+
 pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut warnings = Vec::new();
+    let found = parts_warn(out, &mut warnings);
+    for w in warnings {
+        eprintln!("[ir-metrics] 경고: {w}");
+    }
+    found
+}
+
+fn parts_warn(out: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, Vec<PathBuf>> {
     let mut found = BTreeMap::new();
     let Ok(rd) = fs::read_dir(out) else {
         return found;
@@ -202,62 +246,37 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
                 dropped_ambiguous = true;
             }
         }
+        // 샤드 폴더(또는 정규 표기 없는 별칭 묶음)가 있었을 때만 상위 summary 의 활성 여부를 본다.
+        // 비활성 샤드 잔재(`shards` 누락·`[]`·`0`)는 정규 표기 유무와 상관없이 집계 대상이 아니므로
+        // 별칭 경고를 남기지 않고 상위 summary 폴백만 쓴다 (#870, #1219 NB-1).
+        let top_summary = d.join("summary.json");
+        let is_active_sharded = if !shards.is_empty() || !alias_warnings.is_empty() {
+            top_summary_shards_active(&top_summary, warnings)
+        } else {
+            false
+        };
         if !shards.is_empty() {
-            let top_summary = d.join("summary.json");
-            let is_active_sharded = if top_summary.is_file() {
-                match fs::read_to_string(&top_summary)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                {
-                    Some(Value::Object(obj)) => match obj.get("shards") {
-                        None => false,
-                        Some(Value::Array(a)) => !a.is_empty(),
-                        Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
-                        Some(other) => {
-                            eprintln!(
-                                "[ir-metrics] 경고: 잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
-                                top_summary.display()
-                            );
-                            false
-                        }
-                    },
-                    _ => {
-                        eprintln!(
-                            "[ir-metrics] 경고: 최상위 summary.json 파싱 실패 — 하위 샤드(pNN) 기준으로 집계합니다: {}",
-                            top_summary.display()
-                        );
-                        true
-                    }
-                }
-            } else {
-                true
-            };
             if is_active_sharded {
                 found.insert(name, shards);
-                for w in &alias_warnings {
-                    eprintln!("[ir-metrics] 경고: {w}");
-                }
+                warnings.extend(alias_warnings);
                 continue;
             }
-            // 비활성 샤드 잔재(상위 summary가 비샤드 빌드라고 말함)는 어차피 집계하지 않으므로
-            // 별칭 경고를 남기지 않고 상위 summary 폴백만 쓴다 (#870).
-            if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
+            if top_summary.is_file() || d.join("coverage.json").is_file() {
                 found.insert(name, vec![d]);
             }
             continue;
         }
         // 샤드가 하나도 남지 않음: 정규 표기 없는 별칭 중복만 있던 경우(#870 NB-4)에도
         // 코퍼스를 `corpora` 에서 통째로 빠뜨리지 않는다. 상위 summary 가 있으면 예전처럼
-        // 병합본으로, 없으면 `one()` 이 모든 키 null 인 fail-closed 코퍼스로 남긴다.
-        if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
-            for w in &alias_warnings {
-                eprintln!("[ir-metrics] 경고: {w}");
+        // 병합본으로(단, 상위 summary 가 비샤드 빌드면 별칭 경고는 억제), 없으면 `one()` 이
+        // 모든 키 null 인 fail-closed 코퍼스로 남기고 경고를 출력한다.
+        if top_summary.is_file() || d.join("coverage.json").is_file() {
+            if is_active_sharded {
+                warnings.extend(alias_warnings);
             }
             found.insert(name, vec![d]);
         } else if dropped_ambiguous {
-            for w in &alias_warnings {
-                eprintln!("[ir-metrics] 경고: {w}");
-            }
+            warnings.extend(alias_warnings);
             found.insert(name, vec![d]);
         }
     }
@@ -2429,6 +2448,107 @@ mod tests {
         .unwrap();
         let (row2, _) = collect(&root, commit, None, None).unwrap();
         assert_eq!(row2["corpora"]["ordin"]["refs"], 30);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parts_suppresses_alias_warnings_only_when_top_summary_shards_inactive_870() {
+        // #1219 NB-1 & NB-2: 비활성 샤드 잔재(`shards` 없음 / `[]` / `0`)에서는 정규 표기 유무
+        // (`p00`+`p000` 뿐 아니라 `p0`+`p000`)와 무관하게 별칭 경고를 억제하고 상위 summary 만 쓴다.
+        // 반대로 활성 샤드(`shards: [...]`, 상위 summary 부재, 손상된 summary.json, coverage.json 단독)
+        // 에서는 별칭 경고와 fail-closed/폴백 동작을 그대로 유지한다.
+        let root = std::env::temp_dir().join(format!(
+            "klaw_ir_inactive_alias_warn_870_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ordin = root.join("ordin");
+
+        // Case A (음성/억제): `{"shards":[],"refs":5}` + 정규 표기 있는 별칭(`p00`+`p000`) -> 경고 0, 상위 폴백.
+        for shard in ["p00", "p000"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("summary.json"), r#"{"laws":1,"refs":99}"#).unwrap();
+        }
+        fs::write(ordin.join("summary.json"), r#"{"laws":1,"refs":5,"shards":[]}"#).unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.clone()]));
+        assert!(warns.is_empty(), "inactive canonical+alias must emit no warning: {warns:?}");
+
+        // Case B (음성/억제 — #1219 NB-1 핵심): `{"shards":[],"refs":5}` + 정규 표기 없는 별칭만(`p0`+`p000`)
+        // -> 경고 0, 상위 폴백(`refs=5`). `shards` 필드 생략 및 `shards: 0` 도 동일하게 억제된다.
+        fs::remove_dir_all(ordin.join("p00")).unwrap();
+        fs::create_dir_all(ordin.join("p0")).unwrap();
+        fs::write(ordin.join("p0/summary.json"), r#"{"laws":1,"refs":99}"#).unwrap();
+        for inactive_summary in [
+            r#"{"laws":1,"refs":5,"shards":[]}"#,
+            r#"{"laws":1,"refs":5}"#,
+            r#"{"laws":1,"refs":5,"shards":0}"#,
+        ] {
+            fs::write(ordin.join("summary.json"), inactive_summary).unwrap();
+            let mut warns = Vec::new();
+            assert_eq!(
+                parts_warn(&root, &mut warns).get("ordin"),
+                Some(&vec![ordin.clone()]),
+                "{inactive_summary}"
+            );
+            assert!(
+                warns.is_empty(),
+                "inactive ambiguous-only shards must emit no alias warning for {inactive_summary}: {warns:?}"
+            );
+        }
+        fs::write(
+            root.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":"2026-12-28T12:00:00Z"}"#,
+        )
+        .unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row_b, _) = collect(&root, commit, None, None).unwrap();
+        assert_eq!(row_b["corpora"]["ordin"]["refs"], 5);
+
+        // Case C (양성/경고 유지 — NB-4 fail-closed): 상위 summary 없음 + `p0`+`p000` -> 코퍼스 유지 + 별칭 경고 1건.
+        fs::remove_file(ordin.join("summary.json")).unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.clone()]));
+        assert_eq!(warns.len(), 1, "missing summary with p0+p000 must warn: {warns:?}");
+        assert!(
+            warns[0].contains("0번 샤드 별칭 폴더가 둘 이상임")
+                && warns[0].contains("정규 표기가 없어"),
+            "{warns:?}"
+        );
+
+        // Case C2 (양성/경고 유지): 상위 summary 없이 `coverage.json` 만 있을 때도 활성 샤드로 보고 별칭 경고를 유지한다.
+        fs::write(ordin.join("coverage.json"), r#"{"ok":1}"#).unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.clone()]));
+        assert_eq!(warns.len(), 1, "coverage-only corpus with p0+p000 must warn: {warns:?}");
+        fs::remove_file(ordin.join("coverage.json")).unwrap();
+
+        // Case D (양성/경고 유지): 상위 `{"shards":["p0","p000"],"refs":30}` -> 상위 폴백(`refs=30`) + 별칭 경고 1건.
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"laws":2,"refs":30,"shards":["p0","p000"]}"#,
+        )
+        .unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.clone()]));
+        assert_eq!(warns.len(), 1, "active sharded summary with p0+p000 must warn: {warns:?}");
+        let (row_d, _) = collect(&root, commit, None, None).unwrap();
+        assert_eq!(row_d["corpora"]["ordin"]["refs"], 30);
+
+        // Case E (양성/경고 유지): 활성 샤드(`shards: ["p00"]`) + `p00`+`p000` -> `p00` 수집 + 별칭 경고 1건.
+        fs::create_dir_all(ordin.join("p00")).unwrap();
+        fs::write(ordin.join("p00/summary.json"), r#"{"laws":1,"refs":7}"#).unwrap();
+        fs::remove_dir_all(ordin.join("p0")).unwrap();
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"laws":1,"refs":7,"shards":["p00"]}"#,
+        )
+        .unwrap();
+        let mut warns = Vec::new();
+        assert_eq!(parts_warn(&root, &mut warns).get("ordin"), Some(&vec![ordin.join("p00")]));
+        assert_eq!(warns.len(), 1, "active canonical+alias must warn: {warns:?}");
+        assert!(warns[0].contains("정규 표기"), "{warns:?}");
+
         let _ = fs::remove_dir_all(&root);
     }
 
