@@ -6950,7 +6950,8 @@ mod tests {
 
         fs::remove_file(tree.root.join("Dockerfile")).unwrap();
         write(&tree.root, ".github/workflows/ci.yml", &base_ci);
-        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        // Dockerfile 삭제는 라이선스 고지 배선 오류로 닫힌다 (#921).
+        assert!(has_err(&check_root(&tree.root), &["Dockerfile", "THIRD_PARTY_RUST_LICENSES.md"]));
     }
 
     #[test]
@@ -7288,11 +7289,11 @@ mod tests {
         for (label, df_body) in [
             (
                 "COPY uppercase FROM stage name",
-                format!("{pinned}COPY --FROM=0 /a /b\n"),
+                format!("{pinned}COPY --FROM=0 /a /b\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "COPY uppercase FROM earlier stage",
-                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\n"),
+                format!("{pinned}FROM ubuntu:26.04@sha256:{DIGEST_64} AS base\nCOPY --FROM=BASE /a /b\nRUN target/release/klaw-tools license-notices --root . --out THIRD_PARTY_RUST_LICENSES.md\n"),
             ),
             (
                 "COPY lowercase FROM unpinned still rejected",
