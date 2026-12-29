@@ -839,3 +839,92 @@ fn mixed_copy_false_faults_unexplained_by_future_copies_are_emitted_loudly() {
         "시행 전 사본으로 설명되는 2건만 사유별로 제외 경고돼야 한다: {err}"
     );
 }
+
+#[test]
+fn future_omitted_para_or_deleted_parent_is_not_explained_boundary_pinned() {
+    // #1229 NB-1 (INV-03·INV-10): '시행 전 사본으로 설명됨'은 방출될 명제 전체(양성 전제 포함)가
+    // 시행 전 사본을 현행으로 볼 때 참일 때만이다. 시행 전 사본이 대상 항을 목록에서 생략하거나
+    // (P6: deletedPara 의 hasPara 전제가 거짓) 상위 호를 deleted:true 로 삭제하면(P12: deletedMok 의
+    // hasItem 전제가 거짓) 시행 전 사본에서도 명제가 거짓이므로 제외하지 않고 그대로 방출해
+    // 커널에서 크게 실패하게 둔다. 같은 자리의 '삭제 표시' 대조는 거짓 명제 사유로 제외한다.
+    let deleted_para_fault = r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":0,"quote":"제1조제1항","msg":"삭제되었다"}"#;
+    let deleted_mok_fault = r#"{"grade":"A","kind":"deletedMok","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":1,"quote":"제1조제1항제1호가목","msg":"삭제되었다"}"#;
+
+    // P6: 시행 전 사본이 제1항을 목록에서 생략 -> deletedPara 는 설명 불가로 방출.
+    let tmp = TmpDir::new("nb1-future-omits-para");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":2,"deleted":false,"items":[]}]}"#;
+    let law = law_with("000001", "시험법", "false", &format!("{live},{fut}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_para_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("theorem L000001_fault_").count(),
+        1,
+        "시행 전 사본이 제1항을 생략한 경우 deletedPara 는 제외되지 않고 방출돼야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("L000001.hasPara 1000 1 = true ∧ L000001.livePara 1000 1 = false"),
+        "{refs_out}"
+    );
+    assert!(
+        !stderr(&o).contains("제외했다"),
+        "설명 불가 결함은 제외 경고 없이 방출한다: {}",
+        stderr(&o)
+    );
+
+    // 대조(INV-10): 같은 자리를 시행 전 사본이 deleted:true 로 삭제하면 명제가 성립해 제외한다.
+    let tmp = TmpDir::new("nb1-future-deletes-para");
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":true,"items":[]}]}"#;
+    let law = law_with("000001", "시험법", "false", &format!("{live},{fut}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_para_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("_fault_").count(),
+        0,
+        "시행 전 사본이 제1항을 deleted:true 로 삭제하면 제외돼야 한다: {refs_out}"
+    );
+    assert!(
+        stderr(&o).contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"),
+        "{}",
+        stderr(&o)
+    );
+
+    // P12: 시행 전 사본이 상위 호(제1호)를 deleted:true 로 삭제 -> deletedMok 은 설명 불가로 방출.
+    let tmp = TmpDir::new("nb1-future-deletes-parent-item");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"deleted":true,"subs":[{"no":1}]}]}]}"#;
+    let law = law_with("000001", "시험법", "false", &format!("{live},{fut}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_mok_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("theorem L000001_fault_").count(),
+        1,
+        "시행 전 사본이 상위 호를 삭제한 경우 deletedMok 은 제외되지 않고 방출돼야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("L000001.hasItem 1000 1 1 = true ∧ L000001.hasMok 1000 1 1 1 = false"),
+        "{refs_out}"
+    );
+    assert!(!stderr(&o).contains("제외했다"), "{}", stderr(&o));
+
+    // 대조(INV-10): 호는 살리고 목만 시행 전 사본에서 deleted:true 로 삭제하면 제외한다.
+    let tmp = TmpDir::new("nb1-future-deletes-mok");
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1,"deleted":true}]}]}]}"#;
+    let law = law_with("000001", "시험법", "false", &format!("{live},{fut}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_mok_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("_fault_").count(),
+        0,
+        "시행 전 사본이 목만 삭제하면 제외돼야 한다: {refs_out}"
+    );
+    assert!(
+        stderr(&o).contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"),
+        "{}",
+        stderr(&o)
+    );
+}
