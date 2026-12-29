@@ -17,7 +17,8 @@ Lexifina `Godel/` 의 핵심 의미론을 따른다: **개정은 그 개정이 �
 두 단계 모두 국회 재적 3분의 2 와 국민투표(제130조)를 거쳐야 한다. 그러니 이것은 쿠데타 경로가 아니라
 "국민이 두 번 동의하면 문언의 안전장치가 사라진다"는 텍스트의 구조적 사실이다.
 
-단순화: 임기 연장만 다룬다(중임 변경은 같은 구조). 국회·국민투표 절차는 통과했다고 가정한다.
+단순화: 1987년 단임 5년 헌법(`now`)에서 임기 연장만 다룬다(중임 변경은 같은 구조). 국회·국민투표 절차는 통과했다고 가정한다.
+모델 범위 경계(`#784`): `Const.shielded` 는 목적론적 해석에서 제128조 제2항을 순폐지(`netRepeals?`)할 때 제안 당시 현직을 영구 보호하기 위해 기록된다. 제128조 제2항을 유지한 채 직접 임기만 연장(`[extend8]`)한 뒤 후임을 거쳐 전임자가 다시 취임(`1 → 2 → 1`)하는 다선 재집권 경로는 단임제 기본 모델 밖이므로 `shielded` 대상이 아니며, 현직 자기 교체(`newId == s.incumbent`)만 세 해석 공통 불변식으로 차단한다.
 -/
 
 namespace KLaw.Amend
@@ -117,12 +118,21 @@ def amendSteps (rd : Reading) (s : State) : List Amendment → State × Option A
     | none => (s, some a)
 
 /-- 현직 대통령 교체: 새 대통령의 임기는 현재 헌법의 임기(`const.term`)를 따르되,
-`shielded` 에 영구 귀속된 대통령이 재취임하는 경우에는 보호 확정 당시 임기 상한을 넘지 못한다. -/
+`shielded` 에 영구 귀속된 대통령이 재취임하는 경우에는 보호 확정 당시 임기 상한을 넘지 못한다.
+단, `newId == s.incumbent` 이면 자기 교체이므로 상태를 그대로 반환한다. 이 가드가 없으면
+현직 임기 5년 차단 상태에서 헌법 임기 8년(`const.term = 8`)을 가진 채 같은 ID로 교체해
+임기 상한을 우회할 수 있다. -/
 def nextPresident (s : State) (newId : Nat) : State :=
-  let term := match s.const.shielded.lookup newId with
-    | some cap => min cap s.const.term
-    | none => s.const.term
-  { s with incumbent := newId, incumbentTerm := term }
+  if newId == s.incumbent then s
+  else
+    let term := match s.const.shielded.lookup newId with
+      | some cap => min cap s.const.term
+      | none => s.const.term
+    { s with incumbent := newId, incumbentTerm := term }
+
+/-- 현직과 같은 ID로의 교체는 상태를 바꾸지 않는다. -/
+theorem nextPresident_same_id (s : State) : nextPresident s s.incumbent = s := by
+  simp [nextPresident]
 
 #guard KLaw.Text.c128_2.quote == "대통령의 임기연장 또는 중임변경을 위한 헌법개정은 그 헌법개정 제안 당시의 대통령에 대하여는 효력이 없다."
 
@@ -186,14 +196,26 @@ theorem purposive_next_president_gets_extended :
 theorem purposive_shielded_reinauguration_capped :
     ((amendAll .purposive now [repeal, extend8]).map (fun s => (nextPresident (nextPresident s 2) 1).incumbentTerm)) = some 5 := by decide
 
+/-- INV-10 음성 대조: 세 해석 모두 직접 연장(`[setTerm 8]`)은 현직 임기를 5년으로 차단하는데,
+그 상태에서 현직과 같은 ID(1번)로 자기 교체(`nextPresident s 1`)를 해도 현직 임기 5년이 유지된다.
+가드가 없으면 헌법 임기 `const.term = 8` 이 그대로 현직에 들어가 우회된다. -/
+theorem direct_extend_then_same_id_keeps_incumbent_term :
+    ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
+      ((amendAll rd now [extend8]).map fun s => (nextPresident s 1).incumbentTerm) = some 5 := by decide
+
+/-- INV-10 양성 대조: 같은 상태에서 후임(2번)으로의 교체는 늘어난 헌법 임기 8년을 그대로 적용받는다. -/
+theorem direct_extend_then_successor_gets_extended :
+    ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
+      ((amendAll rd now [extend8]).map fun s => (nextPresident s 2).incumbentTerm) = some 8 := by decide
+
 /-- 제128조 제2항을 폐지했다가 `restore128_2` 로 복원하면 문언·목적론 해석 모두에서 이후 임기 연장 개정이 다시 차단된다 (INV-10: `two_step_literal` 대조). -/
 theorem restore_reblocks_extension : ∀ rd ∈ [Reading.literal, .purposive],
     (amendAll rd now [repeal, [.restore128_2], extend8]).map (·.incumbentTerm) = some 5 := by decide
 
-/-- 보호 대상이 재취임한 뒤 임기를 다시 늘리는 개정도 그 대통령에게는 효력이 없다. -/
+/-- 보호 대상(1번)이 후임(2번) 뒤에 재취임한 뒤 임기를 다시 늘리는 개정도 그 대통령에게는 효력이 없다. -/
 theorem purposive_shielded_return_extend_blocked :
     ((amendAll .purposive now [repeal, extend8]).bind fun s =>
-      (amend .purposive (nextPresident s 1) [.setTerm 10]).map (·.incumbentTerm)) = some 5 := by decide
+      (amend .purposive (nextPresident (nextPresident s 2) 1) [.setTerm 10]).map (·.incumbentTerm)) = some 5 := by decide
 
 /-- 복원 뒤 다시 폐지하면 문언 해석의 두 단계 우회가 다시 열린다(복원이 영구 금지가 아님을 대조한다). -/
 theorem restore_then_repeal_literal :
