@@ -927,4 +927,75 @@ fn future_omitted_para_or_deleted_parent_is_not_explained_boundary_pinned() {
         "{}",
         stderr(&o)
     );
+
+    // #1230 NB-2a: 중간 계층 deletedItem(p=1, i=1) 에서 시행 전 사본이 상위 제1항을 deleted:true 로 삭제하면
+    // livePara 1 = true 양성 전제가 깨지므로 설명 불가로 방출하고, 제1항은 살리고 제1호만 삭제하면 제외한다.
+    let deleted_item_fault = r#"{"grade":"A","kind":"deletedItem","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"quote":"제1조제1항제1호","msg":"삭제되었다"}"#;
+    let live_item = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]}]}"#;
+    let fut_del_parent_para = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":true,"items":[{"no":1}]}]}"#;
+    let tmp = TmpDir::new("nb2-future-deletes-parent-para");
+    let law = law_with("000001", "시험법", "false", &format!("{live_item},{fut_del_parent_para}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_item_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(refs_out.matches("theorem L000001_fault_").count(), 1, "{refs_out}");
+    assert!(refs_out.contains("L000001.livePara 1000 1 = true ∧ L000001.hasItem 1000 1 1 = false"), "{refs_out}");
+    assert!(!stderr(&o).contains("제외했다"), "{}", stderr(&o));
+
+    let fut_del_item_only = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"deleted":true}]}]}"#;
+    let tmp = TmpDir::new("nb2-future-deletes-item");
+    let law = law_with("000001", "시험법", "false", &format!("{live_item},{fut_del_item_only}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_item_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read_tree(tmp.path(), "Refs").matches("_fault_").count(), 0);
+    assert!(stderr(&o).contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"), "{}", stderr(&o));
+
+    // #1230 NB-2b: 무항(p=0) deletedMok(p=0, i=1, m=1) 에서 시행 전 사본이 상위 제1호를 deleted:true 로 삭제하면
+    // hasItemAny 양성 전제가 깨지므로 설명 불가로 방출하고, 제1호는 살리고 가목만 삭제하면 제외한다.
+    let deleted_mok_p0_fault = r#"{"grade":"A","kind":"deletedMok","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":0,"dst_item":1,"dst_mok":1,"quote":"제1조제1호가목","msg":"삭제되었다"}"#;
+    let live_p0 = r#"{"code":1000,"deleted":false,"paras":[{"no":0,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let fut_p0_del_item = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":0,"deleted":false,"items":[{"no":1,"deleted":true,"subs":[{"no":1}]}]}]}"#;
+    let tmp = TmpDir::new("nb2-p0-future-deletes-parent-item");
+    let law = law_with("000001", "시험법", "false", &format!("{live_p0},{fut_p0_del_item}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_mok_p0_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(refs_out.matches("theorem L000001_fault_").count(), 1, "{refs_out}");
+    assert!(!stderr(&o).contains("제외했다"), "{}", stderr(&o));
+
+    let fut_p0_del_mok = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":0,"deleted":false,"items":[{"no":1,"subs":[{"no":1,"deleted":true}]}]}]}"#;
+    let tmp = TmpDir::new("nb2-p0-future-deletes-mok");
+    let law = law_with("000001", "시험법", "false", &format!("{live_p0},{fut_p0_del_mok}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_mok_p0_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read_tree(tmp.path(), "Refs").matches("_fault_").count(), 0);
+    assert!(stderr(&o).contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"), "{}", stderr(&o));
+}
+
+#[test]
+fn multi_future_copies_evaluate_explanation_per_copy_without_pooled_masking() {
+    let deleted_para_fault = r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":0,"quote":"제1조제1항","msg":"삭제되었다"}"#;
+    let live_p1 = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[]}]}"#;
+    let fut1_del = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":true,"items":[]}]}"#;
+    let fut2_live = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]}]}"#;
+
+    let tmp = TmpDir::new("nb1-multi-future-per-copy-explained");
+    let law = law_with("000001", "시험법", "false", &format!("{live_p1},{fut1_del},{fut2_live}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_para_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(refs_out.matches("_fault_").count(), 0, "{refs_out}");
+    assert!(stderr(&o).contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"), "{}", stderr(&o));
+
+    let deleted_item_fault = r#"{"grade":"A","kind":"deletedItem","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"quote":"제1조제1항제1호","msg":"삭제되었다"}"#;
+    let live_item = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]}]}"#;
+    let fut_a = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]}]}"#;
+    let fut_b = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":true,"items":[{"no":1}]}]}"#;
+    let tmp = TmpDir::new("nb1-multi-future-neither-explains");
+    let law = law_with("000001", "시험법", "false", &format!("{live_item},{fut_a},{fut_b}"));
+    let o = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{deleted_item_fault}\n"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(refs_out.matches("theorem L000001_fault_").count(), 1, "{refs_out}");
+    assert!(!stderr(&o).contains("제외했다"), "{}", stderr(&o));
 }
