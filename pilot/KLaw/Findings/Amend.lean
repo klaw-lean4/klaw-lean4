@@ -17,7 +17,8 @@ Lexifina `Godel/` 의 핵심 의미론을 따른다: **개정은 그 개정이 �
 두 단계 모두 국회 재적 3분의 2 와 국민투표(제130조)를 거쳐야 한다. 그러니 이것은 쿠데타 경로가 아니라
 "국민이 두 번 동의하면 문언의 안전장치가 사라진다"는 텍스트의 구조적 사실이다.
 
-단순화: 임기 연장만 다룬다(중임 변경은 같은 구조). 국회·국민투표 절차는 통과했다고 가정한다.
+단순화: 1987년 단임 5년 헌법(`now`)에서 임기 연장만 다룬다(중임 변경은 같은 구조). 국회·국민투표 절차는 통과했다고 가정한다.
+모델 범위 경계(`#784`): `Const.shielded` 는 목적론적 해석에서 제128조 제2항을 순폐지(`netRepeals?`)할 때 제안 당시 현직을 영구 보호하기 위해 기록된다. 제128조 제2항을 유지한 채 직접 임기만 연장(`[extend8]`)한 뒤 후임을 거쳐 전임자가 다시 취임(`1 → 2 → 1`)하는 다선 재집권 경로는 단임제 기본 모델 밖이므로 `shielded` 대상이 아니며, 현직 자기 교체(`newId == s.incumbent`)만 세 해석 공통 불변식으로 차단한다.
 -/
 
 namespace KLaw.Amend
@@ -211,10 +212,10 @@ theorem direct_extend_then_successor_gets_extended :
 theorem restore_reblocks_extension : ∀ rd ∈ [Reading.literal, .purposive],
     (amendAll rd now [repeal, [.restore128_2], extend8]).map (·.incumbentTerm) = some 5 := by decide
 
-/-- 보호 대상이 재취임한 뒤 임기를 다시 늘리는 개정도 그 대통령에게는 효력이 없다. -/
+/-- 보호 대상(1번)이 후임(2번) 뒤에 재취임한 뒤 임기를 다시 늘리는 개정도 그 대통령에게는 효력이 없다. -/
 theorem purposive_shielded_return_extend_blocked :
     ((amendAll .purposive now [repeal, extend8]).bind fun s =>
-      (amend .purposive (nextPresident s 1) [.setTerm 10]).map (·.incumbentTerm)) = some 5 := by decide
+      (amend .purposive (nextPresident (nextPresident s 2) 1) [.setTerm 10]).map (·.incumbentTerm)) = some 5 := by decide
 
 /-- 복원 뒤 다시 폐지하면 문언 해석의 두 단계 우회가 다시 열린다(복원이 영구 금지가 아님을 대조한다). -/
 theorem restore_then_repeal_literal :
