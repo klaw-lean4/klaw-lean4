@@ -33,7 +33,7 @@
 //! 13. `lean/`·`pilot/` Lake 프로젝트(`lean-toolchain`·`lake-manifest.json`·`lakefile.toml`)의
 //!     심볼릭 링크·중복 키·그늘 설정(`lakefile.lean`)·여분 `lean-toolchain` 금지,
 //!     `leanprover/lean4:vX.Y.Z` 정확 릴리스 태그 고정, `fixedToolchain: true` 및
-//!     `packages` 40자 소문자 커밋 SHA 고정, 그리고 `crates/klaw-emit` 생성 상수
+//!     `packages` 40자 소문자 커밋 SHA 고정, 그리고 필수 `crates/klaw-emit` 생성 상수
 //!     (`TOOLCHAIN`·`LAKE_MANIFEST`·`LAKEFILE`)와의 3중 정합을 강제한다 (#921).
 
 use time::Date;
@@ -6414,125 +6414,162 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
     }
 
     // 4. crates/klaw-emit/src/lib.rs 생성 프로젝트 상수(TOOLCHAIN·LAKE_MANIFEST·LAKEFILE) 3중 정합.
+    //    `crates/klaw-emit` 디렉터리 삭제·이름 변경·심볼릭 링크·비디렉터리 치환으로 3번째 정합 다리가
+    //    조용히 생략되지 않도록 필수 존재를 fail-closed 로 강제한다 (INV-03, #921).
+    if let Ok(cmeta) = fs::symlink_metadata(root.join("crates")) {
+        if cmeta.file_type().is_symlink() {
+            errs.push("crates/ 디렉터리는 심볼릭 링크일 수 없음 (#921)".to_string());
+            return;
+        }
+    }
     let emit_crate_dir = root.join("crates/klaw-emit");
-    if fs::symlink_metadata(&emit_crate_dir).is_ok() {
-        let emit_src_dir = emit_crate_dir.join("src");
-        if let Ok(meta) = fs::symlink_metadata(&emit_src_dir) {
+    match fs::symlink_metadata(&emit_crate_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                errs.push(
+                    "crates/klaw-emit/ 디렉터리는 심볼릭 링크일 수 없음 (#921)".to_string(),
+                );
+                return;
+            }
+            if !meta.is_dir() {
+                errs.push("crates/klaw-emit/ 가 디렉터리가 아님 (#921)".to_string());
+                return;
+            }
+        }
+        Err(_) => {
+            errs.push(
+                "crates/klaw-emit/ 필수 생성기 디렉터리가 없음 (삭제·이름 변경으로 3중 정합 검사를 끌 수 없음, #921)"
+                    .to_string(),
+            );
+            return;
+        }
+    }
+    let emit_src_dir = emit_crate_dir.join("src");
+    match fs::symlink_metadata(&emit_src_dir) {
+        Ok(meta) => {
             if meta.file_type().is_symlink() {
                 errs.push("crates/klaw-emit/src: 심볼릭 링크는 허용되지 않음 (#921)".to_string());
                 return;
             }
+            if !meta.is_dir() {
+                errs.push("crates/klaw-emit/src: 디렉터리가 아님 (#921)".to_string());
+                return;
+            }
         }
-        let emit_lib = emit_src_dir.join("lib.rs");
-        let Some(emit_src) = read_regular_non_symlink_utf8(root, &emit_lib, errs) else {
+        Err(_) => {
+            errs.push("crates/klaw-emit/src 디렉터리가 없음 (#921)".to_string());
             return;
-        };
+        }
+    }
+    let emit_lib = emit_src_dir.join("lib.rs");
+    let Some(emit_src) = read_regular_non_symlink_utf8(root, &emit_lib, errs) else {
+        return;
+    };
 
-        match extract_top_level_rust_str_const(&emit_src, "TOOLCHAIN") {
-            Ok(emit_tc) => {
-                if !emit_tc.ends_with('\n') {
+    match extract_top_level_rust_str_const(&emit_src, "TOOLCHAIN") {
+        Ok(emit_tc) => {
+            if !emit_tc.ends_with('\n') {
+                errs.push(
+                    "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수는 줄바꿈(`\\n`)으로 끝나야 함 (#921)"
+                        .to_string(),
+                );
+            }
+            let emit_line = emit_tc.strip_suffix('\n').unwrap_or(&emit_tc);
+            if !is_pinned_lean_toolchain(emit_line) {
+                errs.push(format!(
+                    "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수가 유효한 `leanprover/lean4:vX.Y.Z` 태그가 아님 ({emit_line:?}, #921)"
+                ));
+            } else if let Some(lean_tc) = toolchains.get("lean") {
+                if emit_line != lean_tc {
+                    errs.push(format!(
+                        "crates/klaw-emit/src/lib.rs 의 `TOOLCHAIN` ({emit_line}) 이 lean/lean-toolchain ({lean_tc}) 과 다름 (#921)"
+                    ));
+                }
+            }
+        }
+        Err(e) => errs.push(format!(
+            "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수 확인 실패: {e} (#921)"
+        )),
+    }
+
+    match extract_top_level_rust_str_const(&emit_src, "LAKE_MANIFEST") {
+        Ok(emit_mf) => {
+            if let Ok(Some(dup)) = find_json_duplicate_key(&emit_mf) {
+                errs.push(format!(
+                    "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 에 JSON 중복 키 `{dup}` 가 있음 (#921)"
+                ));
+            }
+            if let Some(lean_mf) = &lean_manifest_raw {
+                if emit_mf.trim() != lean_mf.trim() {
                     errs.push(
-                        "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수는 줄바꿈(`\\n`)으로 끝나야 함 (#921)"
+                        "crates/klaw-emit/src/lib.rs 의 `LAKE_MANIFEST` 상수가 lean/lake-manifest.json 과 다름 (#921)"
                             .to_string(),
                     );
                 }
-                let emit_line = emit_tc.strip_suffix('\n').unwrap_or(&emit_tc);
-                if !is_pinned_lean_toolchain(emit_line) {
-                    errs.push(format!(
-                        "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수가 유효한 `leanprover/lean4:vX.Y.Z` 태그가 아님 ({emit_line:?}, #921)"
-                    ));
-                } else if let Some(lean_tc) = toolchains.get("lean") {
-                    if emit_line != lean_tc {
-                        errs.push(format!(
-                            "crates/klaw-emit/src/lib.rs 의 `TOOLCHAIN` ({emit_line}) 이 lean/lean-toolchain ({lean_tc}) 과 다름 (#921)"
-                        ));
-                    }
-                }
             }
-            Err(e) => errs.push(format!(
-                "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수 확인 실패: {e} (#921)"
-            )),
         }
+        Err(e) => errs.push(format!(
+            "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 상수 확인 실패: {e} (#921)"
+        )),
+    }
 
-        match extract_top_level_rust_str_const(&emit_src, "LAKE_MANIFEST") {
-            Ok(emit_mf) => {
-                if let Ok(Some(dup)) = find_json_duplicate_key(&emit_mf) {
-                    errs.push(format!(
-                        "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 에 JSON 중복 키 `{dup}` 가 있음 (#921)"
-                    ));
-                }
-                if let Some(lean_mf) = &lean_manifest_raw {
-                    if emit_mf.trim() != lean_mf.trim() {
+    match extract_top_level_rust_str_const(&emit_src, "LAKEFILE") {
+        Ok(emit_lf) => match parse_lakefile_toml(&emit_lf) {
+            Ok(emit_doc) => {
+                if let Some(lean_doc) = &lean_lakefile_doc {
+                    if emit_doc.top != lean_doc.top || emit_doc.tables != lean_doc.tables {
                         errs.push(
-                            "crates/klaw-emit/src/lib.rs 의 `LAKE_MANIFEST` 상수가 lean/lake-manifest.json 과 다름 (#921)"
+                            "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` 최상위/표 설정이 lean/lakefile.toml 과 다름 (#921)"
+                                .to_string(),
+                        );
+                    }
+                    let mut emit_arrays_norm = emit_doc.arrays.clone();
+                    let mut lean_arrays_norm = lean_doc.arrays.clone();
+                    let default_facets_ok = emit_arrays_norm
+                        .get_mut("lean_lib")
+                        .and_then(|libs| libs.first_mut())
+                        .map(|lib| {
+                            match lib.remove("defaultFacets") {
+                                None => true,
+                                Some(TomlVal::Array(items)) => {
+                                    items.len() == 1 && val_str(&items[0]) == Some("leanArts")
+                                }
+                                Some(_) => false,
+                            }
+                        })
+                        .unwrap_or(false);
+                    if let Some(lean_lib) = lean_arrays_norm
+                        .get_mut("lean_lib")
+                        .and_then(|libs| libs.first_mut())
+                    {
+                        if let Some(v) = lean_lib.remove("defaultFacets") {
+                            if !matches!(
+                                v,
+                                TomlVal::Array(ref items)
+                                    if items.len() == 1 && val_str(&items[0]) == Some("leanArts")
+                            ) {
+                                errs.push(
+                                    "lean/lakefile.toml 의 `defaultFacets` 가 허용된 `[\"leanArts\"]` 와 다름 (#921)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    if !default_facets_ok || emit_arrays_norm != lean_arrays_norm {
+                        errs.push(
+                            "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` `[[lean_lib]]`/배열 설정이 lean/lakefile.toml 과 정합하지 않음 (`defaultFacets = [\"leanArts\"]` 외 발산 금지, #921)"
                                 .to_string(),
                         );
                     }
                 }
             }
             Err(e) => errs.push(format!(
-                "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 상수 확인 실패: {e} (#921)"
+                "crates/klaw-emit/src/lib.rs: `LAKEFILE` TOML 파싱 실패: {e} (#921)"
             )),
-        }
-
-        match extract_top_level_rust_str_const(&emit_src, "LAKEFILE") {
-            Ok(emit_lf) => match parse_lakefile_toml(&emit_lf) {
-                Ok(emit_doc) => {
-                    if let Some(lean_doc) = &lean_lakefile_doc {
-                        if emit_doc.top != lean_doc.top || emit_doc.tables != lean_doc.tables {
-                            errs.push(
-                                "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` 최상위/표 설정이 lean/lakefile.toml 과 다름 (#921)"
-                                    .to_string(),
-                            );
-                        }
-                        let mut emit_arrays_norm = emit_doc.arrays.clone();
-                        let mut lean_arrays_norm = lean_doc.arrays.clone();
-                        let default_facets_ok = emit_arrays_norm
-                            .get_mut("lean_lib")
-                            .and_then(|libs| libs.first_mut())
-                            .map(|lib| {
-                                match lib.remove("defaultFacets") {
-                                    None => true,
-                                    Some(TomlVal::Array(items)) => {
-                                        items.len() == 1 && val_str(&items[0]) == Some("leanArts")
-                                    }
-                                    Some(_) => false,
-                                }
-                            })
-                            .unwrap_or(false);
-                        if let Some(lean_lib) = lean_arrays_norm
-                            .get_mut("lean_lib")
-                            .and_then(|libs| libs.first_mut())
-                        {
-                            if let Some(v) = lean_lib.remove("defaultFacets") {
-                                if !matches!(
-                                    v,
-                                    TomlVal::Array(ref items)
-                                        if items.len() == 1 && val_str(&items[0]) == Some("leanArts")
-                                ) {
-                                    errs.push(
-                                        "lean/lakefile.toml 의 `defaultFacets` 가 허용된 `[\"leanArts\"]` 와 다름 (#921)"
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                        }
-                        if !default_facets_ok || emit_arrays_norm != lean_arrays_norm {
-                            errs.push(
-                                "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` `[[lean_lib]]`/배열 설정이 lean/lakefile.toml 과 정합하지 않음 (`defaultFacets = [\"leanArts\"]` 외 발산 금지, #921)"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                Err(e) => errs.push(format!(
-                    "crates/klaw-emit/src/lib.rs: `LAKEFILE` TOML 파싱 실패: {e} (#921)"
-                )),
-            },
-            Err(e) => errs.push(format!(
-                "crates/klaw-emit/src/lib.rs: `LAKEFILE` 상수 확인 실패: {e} (#921)"
-            )),
-        }
+        },
+        Err(e) => errs.push(format!(
+            "crates/klaw-emit/src/lib.rs: `LAKEFILE` 상수 확인 실패: {e} (#921)"
+        )),
     }
 }
 
@@ -7446,6 +7483,7 @@ mod tests {
             "pilot/lake-manifest.json",
             "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klaw\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n",
         );
+        write_valid_emit_stub(&root);
         Tree { root }
     }
 
@@ -10339,13 +10377,13 @@ mod tests {
     }
 
     fn write_valid_emit_stub(root: &Path) {
-        let deps =
-            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
-        write(
-            root,
-            "crates/klaw-emit/Cargo.toml",
-            &member_manifest("klaw-emit", deps),
+        let manifest = concat!(
+            "[package]\nname = \"klaw-emit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "rust-version = \"1.100\"\npublish = false\ndescription = \"test emit crate\"\n",
+            "license = \"Apache-2.0\"\nautobins = false\n\n",
+            "[lib]\npath = \"src/lib.rs\"\n",
         );
+        write(root, "crates/klaw-emit/Cargo.toml", manifest);
         write(
             root,
             "crates/klaw-emit/src/lib.rs",
@@ -10498,7 +10536,6 @@ mod tests {
     #[test]
     fn inv10_issue921_emit_constants_parity_and_symlink_fail_closed() {
         let tree = valid_tree("lake_emit_parity_921");
-        write_valid_emit_stub(&tree.root);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
         // 음성 대조 1: klaw-emit LAKE_MANIFEST 의 fixedToolchain: false 발산 거부.
@@ -10539,7 +10576,59 @@ mod tests {
         write(&tree.root, "crates/klaw-emit/src/lib.rs", &orig_emit);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
-        // 음성 대조 4: lean/ 삭제는 검사를 끄지 못하고 fail-closed 로 거부.
+        // 음성 대조 4: 필수 디렉터리(crates/klaw-emit/, crates/klaw-emit/src, pilot/) 삭제·이름 변경·비디렉터리 치환은
+        // 3중 정합 검사를 조용히 끄지 못하고 fail-closed 로 거부해야 한다 (INV-03, #921).
+        fs::remove_dir_all(tree.root.join("crates/klaw-emit")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/", "필수 생성기 디렉터리가 없음", "#921"]),
+            "missing crates/klaw-emit must fail closed: {errs:?}"
+        );
+        write_valid_emit_stub(&tree.root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        fs::rename(
+            tree.root.join("crates/klaw-emit"),
+            tree.root.join("crates/klaw-emit-renamed"),
+        )
+        .unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/", "필수 생성기 디렉터리가 없음", "#921"]),
+            "renamed crates/klaw-emit must fail closed: {errs:?}"
+        );
+        fs::rename(
+            tree.root.join("crates/klaw-emit-renamed"),
+            tree.root.join("crates/klaw-emit"),
+        )
+        .unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        fs::remove_dir_all(tree.root.join("crates/klaw-emit/src")).unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/src 디렉터리가 없음", "#921"]),
+            "missing crates/klaw-emit/src must fail closed: {errs:?}"
+        );
+        write(&tree.root, "crates/klaw-emit/src", "not-a-dir\n");
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/src: 디렉터리가 아님", "#921"]),
+            "non-dir crates/klaw-emit/src must fail closed: {errs:?}"
+        );
+        fs::remove_file(tree.root.join("crates/klaw-emit/src")).unwrap();
+
+        fs::remove_dir_all(tree.root.join("crates/klaw-emit")).unwrap();
+        write(&tree.root, "crates/klaw-emit", "not-a-dir\n");
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/ 가 디렉터리가 아님", "#921"]),
+            "non-dir crates/klaw-emit must fail closed: {errs:?}"
+        );
+        fs::remove_file(tree.root.join("crates/klaw-emit")).unwrap();
+        write_valid_emit_stub(&tree.root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
         fs::remove_dir_all(tree.root.join("pilot")).unwrap();
         assert!(has_err(&check_root(&tree.root), &["pilot/", "없음"]));
 
@@ -10555,6 +10644,30 @@ mod tests {
             assert!(
                 has_err(&errs, &["lean/lean-toolchain", "심볼릭 링크"]),
                 "symlinked lean-toolchain must fail: {errs:?}"
+            );
+
+            let ext_emit = std::env::temp_dir().join(format!("klaw_ext_emit_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&ext_emit);
+            write_valid_emit_stub(&ext_emit);
+            let ext_emit_crate = ext_emit.join("crates/klaw-emit");
+
+            let tree3 = valid_tree("lake_emit_dir_symlink_921");
+            fs::remove_dir_all(tree3.root.join("crates/klaw-emit")).unwrap();
+            std::os::unix::fs::symlink(&ext_emit_crate, tree3.root.join("crates/klaw-emit")).unwrap();
+            let errs = check_root(&tree3.root);
+            assert!(
+                has_err(&errs, &["crates/klaw-emit/ 디렉터리는 심볼릭 링크일 수 없음 (#921)"]),
+                "symlinked crates/klaw-emit must fail: {errs:?}"
+            );
+
+            let tree4 = valid_tree("lake_emit_src_symlink_921");
+            fs::remove_dir_all(tree4.root.join("crates/klaw-emit/src")).unwrap();
+            std::os::unix::fs::symlink(ext_emit_crate.join("src"), tree4.root.join("crates/klaw-emit/src")).unwrap();
+            let errs = check_root(&tree4.root);
+            let _ = fs::remove_dir_all(&ext_emit);
+            assert!(
+                has_err(&errs, &["crates/klaw-emit/src: 심볼릭 링크는 허용되지 않음 (#921)"]),
+                "symlinked crates/klaw-emit/src must fail: {errs:?}"
             );
         }
     }
