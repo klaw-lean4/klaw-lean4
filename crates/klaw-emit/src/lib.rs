@@ -1570,6 +1570,22 @@ fn fault_target_live(kind: &str, live: &[ArtShape], p: &str, i: &str, m: &str) -
     }
 }
 
+/// 시행 전 사본(`future`, 삭제되지 않은 `future` 사본만 모은 구조)을 현행으로 볼 때 결함 명제가
+/// 성립해 혼합 사본 차이로 결함이 설명되는가(#840 후속 NB-3, INV-03).
+/// 현행 사본(`live`)과 시행 전 사본(`future`) 어디에서도 성립하지 않는 거짓 A등급 결함(예: 양쪽
+/// 사본 모두에 살아 있는 항·호·목을 없다거나 삭제됐다고 하는 결함)은 혼합 사본 탓이 아니므로
+/// 제외하지 않고 그대로 방출해 커널(`decide +kernel`)에서 실패하게 둔다.
+fn fault_explained_by_future(
+    kind: &str,
+    future: &[ArtShape],
+    any: bool,
+    p: &str,
+    i: &str,
+    m: &str,
+) -> bool {
+    !future.is_empty() && !fault_prop_false(kind, future, any, p, i, m)
+}
+
 /// `Ref.sort_key` 한 칸(정규형 자연수 글자)을 Nat 글자로. 0 은 빈 글자로 들어 있다.
 fn sort_key_canon(k: &(usize, String)) -> &str {
     if k.1.is_empty() {
@@ -2478,15 +2494,17 @@ fn ref_chunk(
             "duplicateArticle" => Some(format!("{}.count {} ≥ 2", i_, g("art")?)),
             _ => None,
         };
-        // 결함 정리 제외 판정(#840 nb-1, nb-2, 후속 BLK-1): 제외는 그 조 코드에 시행 전 사본이
+        // 결함 정리 제외 판정(#840 nb-1, nb-2, 후속 BLK-1·NB-3): 제외는 그 조 코드에 시행 전 사본이
         // 있는(`has_future`) 경우에만 한다. 시행 전 사본이 없는 순수 현행 법령의 거짓 A등급 결함
-        // 정리는 제외하지 않고 그대로 방출해 `decide +kernel` 에서 크게 실패하게 둔다(INV-03
-        // 공허 통과 금지: 예전에는 거짓 결함이 주석으로 사라져 emit·빌드가 모두 통과했다).
+        // 정리는 물론, 혼합 사본 코드라도 현행 사본과 시행 전 사본 어디에서도 성립하지 않는 거짓
+        // A등급 결함 정리는 제외하지 않고 그대로 방출해 `decide +kernel` 에서 크게 실패하게 둔다
+        // (INV-03 공허 통과 금지).
         // 제외 사유는 둘로 가른다(#840 nb-2).
         // - `Some(true)` 시행 전 사유: 대상 항·호·목이 현행 사본에 없고 그 코드에 시행 전 사본이 있다.
-        // - `Some(false)` 거짓 명제 사유: 시행 전 사본이 있는 코드인데 방출될 명제가 현행 사본
-        //   구조(=방출될 `Laws` 값)에서 거짓이 된다(이미 현행 사본에 있는 항·호·목을 없다고 하는
-        //   결함 등). 사유가 시행 전과 다르므로 경고 문구도 섞지 않는다.
+        // - `Some(false)` 거짓 명제 사유: 시행 전 사본이 있는 코드에서 방출될 명제가 현행 사본
+        //   구조(=방출될 `Laws` 값)에서는 거짓이지만 시행 전 사본을 현행으로 보면 성립한다(시행 전
+        //   사본에서 삭제되는 항·호·목을 가리키는 결함 등). 사유가 시행 전 전용 대상과 다르므로 경고
+        //   문구도 섞지 않는다.
         // 어느 쪽이든 정리로 내지 않고 주석으로 남기며 사유별로 건수를 센다. 결함 자체는 faults 입력과
         // findings 에 그대로 남는다.
         let canon0 = |k: &str| -> R<String> {
@@ -2505,11 +2523,15 @@ fn ref_chunk(
             let has_future = temporal.and_then(|m| m.get(&code)).map(|c| c.1).unwrap_or(false);
             let copies = law_shapes.get(&dst_key).and_then(|m| m.get(&code));
             let live: &[ArtShape] = copies.map(|c| c.live.as_slice()).unwrap_or(&[]);
+            let future: &[ArtShape] = copies.map(|c| c.future.as_slice()).unwrap_or(&[]);
             let any = copies.map(|c| c.any).unwrap_or(false);
             let (p, i, m) = (canon0("dst_para")?, canon0("dst_item")?, canon0("dst_mok")?);
             if has_future && !fault_target_live(kind, live, &p, &i, &m) {
                 Some(true)
-            } else if has_future && fault_prop_false(kind, live, any, &p, &i, &m) {
+            } else if has_future
+                && fault_prop_false(kind, live, any, &p, &i, &m)
+                && fault_explained_by_future(kind, future, any, &p, &i, &m)
+            {
                 Some(false)
             } else {
                 None
@@ -3020,7 +3042,7 @@ fn law_sig(l: &V, temporal: &ArtTemporal) -> R<String> {
             format!("{}({})", v.len(), v.join(","))
         }
     };
-    let mut futs: Vec<String> = temporal
+    let futs: Vec<String> = temporal
         .iter()
         .filter(|(_, c)| c.1)
         .map(|(code, _)| code.clone())

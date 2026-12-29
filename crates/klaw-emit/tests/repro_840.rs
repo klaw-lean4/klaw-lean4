@@ -364,7 +364,7 @@ fn mixed_copies_dangling_and_item_faults_to_future_only_units_are_excluded() {
     // 현행 사본이 만족하는 인용과 시행 전 사본의 호를 가리키는 인용을 가른다.
     let tmp = TmpDir::new("mixed-item");
     let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
-    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1,"deleted":true},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
     let dst = law_with("000002", "대상법", "false", &format!("{live},{fut}"));
     let src = law_with("000001", "원본법", "false", CUR);
     let laws = format!("{src}\n{dst}\n");
@@ -717,7 +717,7 @@ fn false_fault_theorems_without_future_are_emitted_loudly_not_excluded() {
     // 대조(INV-10): 시행 전 사본이 있는 코드에서만 제외하고 사유별 문구를 가른다.
     let tmp = TmpDir::new("false-fault-mixed");
     let livep1 = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
-    let futp12 = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
+    let futp12 = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1,"deleted":true},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
     let law = law_with("000001", "시험법", "false", &format!("{livep1},{futp12}"));
     let laws = format!("{law}\n");
     let faults = concat!(
@@ -740,3 +740,102 @@ fn false_fault_theorems_without_future_are_emitted_loudly_not_excluded() {
     );
 }
 
+
+#[test]
+fn deleted_future_copy_with_nonempty_residual_paras_never_enters_future_shapes() {
+    // #840 후속 NB-2 (M6b 사살, INV-10): 삭제+시행 전 사본(deleted:true, future:true)에 잔여 항·호
+    // 구조가 남아 있더라도 art_shapes 의 future 사본 목록에 들어가면 안 된다. 같은 코드의 현행 사본에
+    // 없는 잔여 제9항을 가리키는 status:ok 인용은 시행 전 제외 대상이 아니라 어긋난 인용이므로 경고
+    // 없이 증명 그룹에 남아 커널 검증에서 실패해야 한다.
+    let tmp = TmpDir::new("del-fut-nonempty-shapes");
+    let del_fut_p9 = r#"{"code":1000,"deleted":true,"future":true,"paras":[{"no":9,"deleted":false,"items":[{"no":1,"subs":[]}]}]}"#;
+    let src = law_with("000001", "원본법", "false", CUR);
+    let dst = law_with("000002", "대상법", "false", &format!("{CUR},{del_fut_p9}"));
+    let laws = format!("{src}\n{dst}\n");
+    let refs = concat!(
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":1,"dst_item":0}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"대상법","dst_art":1000,"dst_para":9,"dst_item":1}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, refs, "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert!(
+        refs_out.contains("인용 2개")
+            && refs_out.contains("(cR5 (nat_lit 1000) (nat_lit 1000) (nat_lit 9) (nat_lit 1) (nat_lit 0)"),
+        "삭제+시행 전 사본의 잔여 항을 가리키는 ok 인용이 future shape 로 빠져나가면 안 된다: {refs_out}"
+    );
+    assert!(
+        !stderr(&o).contains("시행 전"),
+        "삭제+시행 전 사본의 잔여 항 인용을 시행 전 제외로 경고하면 안 된다: {}",
+        stderr(&o)
+    );
+
+    // 대조(INV-10): 같은 제9항 사본이 삭제되지 않은 시행 전 사본(deleted:false, future:true)이면 제외한다.
+    let tmp = TmpDir::new("undel-fut-nonempty-shapes");
+    let undel_fut_p9 = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":9,"deleted":false,"items":[{"no":1,"subs":[]}]}]}"#;
+    let dst = law_with("000002", "대상법", "false", &format!("{CUR},{undel_fut_p9}"));
+    let laws = format!("{src}\n{dst}\n");
+    let o = run_emit(tmp.path(), &laws, refs, "");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert!(
+        refs_out.contains("인용 1개")
+            && !refs_out.contains("(nat_lit 9) (nat_lit 1) (nat_lit 0)"),
+        "삭제되지 않은 시행 전 사본에만 있는 제9항 인용은 제외돼야 한다: {refs_out}"
+    );
+    assert!(stderr(&o).contains("인용 1건"), "{}", stderr(&o));
+}
+
+#[test]
+fn mixed_copy_false_faults_unexplained_by_future_copies_are_emitted_loudly() {
+    // #840 후속 NB-3 (INV-03·INV-10): 시행 전 사본이 함께 있는 혼합 조 코드라도, 현행 사본과 시행 전
+    // 사본 어디에서도 성립하지 않는 거짓 A등급 결함 정리(양쪽 모두에 살아 있는 항·호·목을 없다거나
+    // 삭제됐다고 하는 결함)는 제외하지 않고 그대로 theorem 으로 방출해 커널에서 크게 실패하게 둔다.
+    // 반면 시행 전 사본을 현행으로 볼 때 성립하는 결함(현행엔 살아 있으나 시행 전 사본에서 삭제된 목을
+    // 가리키는 deletedMok 등)만 거짓 명제 사유로 제외한다.
+    let tmp = TmpDir::new("mixed-unexplained-false-faults");
+    let live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2}]}]}]}"#;
+    // 시행 전 사본: 제1항제1호 가목은 그대로 살아 있고, 나목만 삭제되며, 제2항이 신설된다.
+    let fut = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2,"deleted":true}]}]},{"no":2,"deleted":false,"items":[]}]}"#;
+    let law = law_with("000001", "시험법", "false", &format!("{live},{fut}"));
+    let laws = format!("{law}\n");
+    let faults = concat!(
+        // 1) 음성(방출): 제1항은 현행·시행 전 모두 살아 있으므로 danglingPara(p=1)는 어디서도 성립 안 함 -> 방출
+        r#"{"grade":"A","kind":"danglingPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":0,"quote":"제1조제1항","msg":"거짓"}"#,
+        "\n",
+        // 2) 음성(방출): 가목(m=1)은 현행·시행 전 모두 살아 있으므로 deletedMok(m=1)는 어디서도 성립 안 함 -> 방출
+        r#"{"grade":"A","kind":"deletedMok","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":1,"quote":"제1조제1항제1호가목","msg":"거짓"}"#,
+        "\n",
+        // 3) 양성 대조(거짓 명제 사유 제외): 나목(m=2)은 현행에선 살아 있으나 시행 전 사본에서 삭제됨 -> 제외(거짓 명제 1건)
+        r#"{"grade":"A","kind":"deletedMok","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":2,"quote":"제1조제1항제1호나목","msg":"시행전삭제"}"#,
+        "\n",
+        // 4) 양성 대조(시행 전 사유 제외): 제2항은 현행에 없고 시행 전 사본에만 있음 -> 제외(시행 전 1건)
+        r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":2,"dst_item":0,"quote":"제1조제2항","msg":"시행전전용"}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, "", faults);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("theorem L000001_fault_").count(),
+        2,
+        "시행 전 사본으로도 설명되지 않는 혼합 코드의 거짓 결함 2건은 theorem 으로 방출돼야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("L000001.hasPara 1000 1 = false")
+            && refs_out.contains("L000001.hasMok 1000 1 1 1 = false"),
+        "양쪽 사본 모두에 살아 있는 제1항·가목 거짓 결함만 방출돼야 한다: {refs_out}"
+    );
+    assert!(
+        !refs_out.contains("L000001.hasMok 1000 1 1 2 = false"),
+        "시행 전 사본에서 삭제되는 나목 결함은 제외돼야 한다: {refs_out}"
+    );
+    let err = stderr(&o);
+    assert!(
+        err.contains("시행 전 조를 대상으로 하는 결함 정리 1건")
+            && err.contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"),
+        "시행 전 사본으로 설명되는 2건만 사유별로 제외 경고돼야 한다: {err}"
+    );
+}
