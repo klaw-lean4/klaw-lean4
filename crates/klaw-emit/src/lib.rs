@@ -33,7 +33,7 @@ const REF_SKIP: &[&str] = &["quote", "alts", "src_name"];
 
 const LAKEFILE: &str = "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[[lean_lib]]\nname = \"KLawC\"\ndefaultFacets = [\"leanArts\"]\n";
 const TOOLCHAIN: &str = "leanprover/lean4:v4.35.0\n";
-const LAKE_MANIFEST: &str = "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klawc\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n";
+const LAKE_MANIFEST: &str = "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klawc\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n";
 
 const LAW_HEAD: &str = "import KLawC.Core.Refs\nset_option linter.all false\nset_option maxRecDepth 100000\n\nnamespace KLawC.Laws\nopen KLawC\n";
 const LAW_TAIL: &str = "\nend KLawC.Laws\n";

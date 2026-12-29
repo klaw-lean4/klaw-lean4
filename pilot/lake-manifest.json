@@ -3,4 +3,4 @@
  "packages": [],
  "name": "klaw",
  "lakeDir": ".lake",
- "fixedToolchain": false}
+ "fixedToolchain": true}
