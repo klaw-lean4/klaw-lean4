@@ -30,6 +30,11 @@
 //!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543)는
 //!     `Cargo.lock` 재유입을 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
 //!     `license-notices` 생성 명령과 Dockerfile 배포물 생성 단계를 강제한다 (#921).
+//! 13. `lean/`·`pilot/` Lake 프로젝트(`lean-toolchain`·`lake-manifest.json`·`lakefile.toml`)의
+//!     심볼릭 링크·중복 키·그늘 설정(`lakefile.lean`)·여분 `lean-toolchain` 금지,
+//!     `leanprover/lean4:vX.Y.Z` 정확 릴리스 태그 고정, `fixedToolchain: true` 및
+//!     `packages` 40자 소문자 커밋 SHA 고정, 그리고 `crates/klaw-emit` 생성 상수
+//!     (`TOOLCHAIN`·`LAKE_MANIFEST`·`LAKEFILE`)와의 3중 정합을 강제한다 (#921).
 
 use time::Date;
 use serde_json::Value;
@@ -5325,6 +5330,1212 @@ fn check_cargo_config(root: &Path, errs: &mut Vec<String>) {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+struct LakefileDoc {
+    top: BTreeMap<String, TomlVal>,
+    tables: BTreeMap<String, BTreeMap<String, TomlVal>>,
+    arrays: BTreeMap<String, Vec<BTreeMap<String, TomlVal>>>,
+}
+
+fn parse_lakefile_toml(text: &str) -> Result<LakefileDoc, String> {
+    #[derive(Clone)]
+    enum Target {
+        Top,
+        Table(String),
+        ArrayElem(String, usize),
+    }
+    let statements = split_toml_statements(text)?;
+    let mut doc = LakefileDoc::default();
+    let mut cur = Target::Top;
+    for stmt in statements {
+        let line = stmt.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") {
+            if !line.ends_with("]]") {
+                return Err(format!("배열 표제가 닫히지 않음: {line}"));
+            }
+            let name = normalize_toml_key(line[2..line.len() - 2].trim())?;
+            if doc.top.contains_key(&name) || doc.tables.contains_key(&name) {
+                return Err(format!("표/키와 배열 표제 `[[{name}]]` 가 충돌함"));
+            }
+            let vec = doc.arrays.entry(name.clone()).or_default();
+            vec.push(BTreeMap::new());
+            cur = Target::ArrayElem(name, vec.len() - 1);
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') {
+                return Err(format!("표제가 닫히지 않음: {line}"));
+            }
+            let name = normalize_toml_key(line[1..line.len() - 1].trim())?;
+            if doc.top.contains_key(&name) || doc.arrays.contains_key(&name) {
+                return Err(format!("키/배열 표제와 `[{name}]` 가 충돌함"));
+            }
+            if doc.tables.contains_key(&name) {
+                return Err(format!("중복된 표제 `[{name}]`"));
+            }
+            doc.tables.insert(name.clone(), BTreeMap::new());
+            cur = Target::Table(name);
+            continue;
+        }
+        let Some((key, val)) = split_key_val(line) else {
+            return Err(format!("key = value 가 아님: {line}"));
+        };
+        let parsed = parse_value(val.trim())?;
+        let key_norm = normalize_toml_key(key.trim())?;
+        match &cur {
+            Target::Top => {
+                if doc.tables.contains_key(&key_norm) || doc.arrays.contains_key(&key_norm) {
+                    return Err(format!("최상위 키 `{key_norm}` 가 기존 표제와 충돌함"));
+                }
+                if doc.top.insert(key_norm.clone(), parsed).is_some() {
+                    return Err(format!("최상위에 중복된 키: {key_norm}"));
+                }
+            }
+            Target::Table(sec) => {
+                let map = doc.tables.entry(sec.clone()).or_default();
+                if map.insert(key_norm.clone(), parsed).is_some() {
+                    return Err(format!("[{sec}] 에 중복된 키: {key_norm}"));
+                }
+            }
+            Target::ArrayElem(arr, idx) => {
+                let elem = &mut doc.arrays.get_mut(arr).unwrap()[*idx];
+                if elem.insert(key_norm.clone(), parsed).is_some() {
+                    return Err(format!("[[{arr}]] 항목에 중복된 키: {key_norm}"));
+                }
+            }
+        }
+    }
+    for arr_key in ["lean_lib", "lean_exe", "extern_lib", "require"] {
+        if let Some(v) = doc.top.remove(arr_key) {
+            match v {
+                TomlVal::Array(items) => {
+                    let mut tables = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            TomlVal::Table(t) => tables.push(t),
+                            _ => {
+                                return Err(format!(
+                                    "최상위 `{arr_key}` 배열 원소는 인라인 표여야 함"
+                                ));
+                            }
+                        }
+                    }
+                    doc.arrays.insert(arr_key.to_string(), tables);
+                }
+                _ => {
+                    return Err(format!(
+                        "최상위 `{arr_key}` 는 `[[{arr_key}]]` 또는 표 배열이어야 함"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(doc)
+}
+
+fn is_strict_semver_xyz(ver: &str) -> bool {
+    let parts: Vec<&str> = ver.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts.into_iter().all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| b.is_ascii_digit())
+            && (seg == "0" || !seg.starts_with('0'))
+    })
+}
+
+fn is_pinned_lean_toolchain(line: &str) -> bool {
+    if line.is_empty() || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(ver) = line.strip_prefix("leanprover/lean4:v") else {
+        return false;
+    };
+    is_strict_semver_xyz(ver)
+}
+
+fn is_valid_https_git_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    !rest.split('/').any(|seg| seg == "..")
+}
+
+fn is_safe_rel_subdir(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('/')
+        && !s.contains('\\')
+        && !s.chars().any(|c| c.is_control())
+        && s.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn has_noncanonical_text_markers(text: &str) -> bool {
+    text.starts_with('\u{feff}')
+        || text.contains('\u{85}')
+        || text.contains('\u{2028}')
+        || text.contains('\u{2029}')
+        || text.replace("\r\n", "").contains('\r')
+}
+
+/// JSON 문자열 리터럴·유니코드 이스케이프(`\uXXXX`)까지 복원하여 객체 내 중복 키를 탐지한다.
+fn find_json_duplicate_key(text: &str) -> Result<Option<String>, String> {
+    fn skip_ws(b: &[u8], pos: &mut usize) {
+        while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+            *pos += 1;
+        }
+    }
+    fn scan_str(text: &str, b: &[u8], pos: &mut usize) -> Result<String, String> {
+        if b.get(*pos) != Some(&b'"') {
+            return Err("JSON 문자열 시작 따옴표가 없음".to_string());
+        }
+        let start = *pos;
+        *pos += 1;
+        while *pos < b.len() {
+            match b[*pos] {
+                b'\\' => {
+                    *pos += 2;
+                }
+                b'"' => {
+                    *pos += 1;
+                    return serde_json::from_str::<String>(&text[start..*pos])
+                        .map_err(|e| format!("JSON 문자열 디코딩 실패: {e}"));
+                }
+                _ => {
+                    *pos += 1;
+                }
+            }
+        }
+        Err("닫히지 않은 JSON 문자열".to_string())
+    }
+    fn scan_val(
+        text: &str,
+        b: &[u8],
+        pos: &mut usize,
+        depth: usize,
+    ) -> Result<Option<String>, String> {
+        if depth > 64 {
+            return Err("JSON 중첩 깊이 상한(64) 초과".to_string());
+        }
+        skip_ws(b, pos);
+        let Some(&ch) = b.get(*pos) else {
+            return Err("예상치 못한 JSON 끝".to_string());
+        };
+        match ch {
+            b'{' => {
+                *pos += 1;
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b'}') {
+                    *pos += 1;
+                    return Ok(None);
+                }
+                let mut seen = BTreeSet::new();
+                loop {
+                    skip_ws(b, pos);
+                    let key = scan_str(text, b, pos)?;
+                    if !seen.insert(key.clone()) {
+                        return Ok(Some(key));
+                    }
+                    skip_ws(b, pos);
+                    if b.get(*pos) != Some(&b':') {
+                        return Err("JSON 객체 키 뒤에 `:` 가 없음".to_string());
+                    }
+                    *pos += 1;
+                    if let Some(dup) = scan_val(text, b, pos, depth + 1)? {
+                        return Ok(Some(dup));
+                    }
+                    skip_ws(b, pos);
+                    match b.get(*pos) {
+                        Some(b',') => {
+                            *pos += 1;
+                        }
+                        Some(b'}') => {
+                            *pos += 1;
+                            return Ok(None);
+                        }
+                        _ => return Err("JSON 객체 구분자 `,` 또는 `}` 가 없음".to_string()),
+                    }
+                }
+            }
+            b'[' => {
+                *pos += 1;
+                skip_ws(b, pos);
+                if b.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Ok(None);
+                }
+                loop {
+                    if let Some(dup) = scan_val(text, b, pos, depth + 1)? {
+                        return Ok(Some(dup));
+                    }
+                    skip_ws(b, pos);
+                    match b.get(*pos) {
+                        Some(b',') => {
+                            *pos += 1;
+                        }
+                        Some(b']') => {
+                            *pos += 1;
+                            return Ok(None);
+                        }
+                        _ => return Err("JSON 배열 구분자 `,` 또는 `]` 가 없음".to_string()),
+                    }
+                }
+            }
+            b'"' => {
+                let _ = scan_str(text, b, pos)?;
+                Ok(None)
+            }
+            _ => {
+                let start = *pos;
+                while *pos < b.len()
+                    && !matches!(
+                        b[*pos],
+                        b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}'
+                    )
+                {
+                    *pos += 1;
+                }
+                if *pos == start {
+                    return Err("비어 있는 JSON 토큰".to_string());
+                }
+                Ok(None)
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let dup = scan_val(text, bytes, &mut pos, 0)?;
+    if dup.is_some() {
+        return Ok(dup);
+    }
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err("JSON 최상위 값 뒤에 여분 토큰이 있음".to_string());
+    }
+    Ok(None)
+}
+
+fn scan_stray_lake_configs(dir: &Path, root: &Path, errs: &mut Vec<String>) {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            errs.push(format!(
+                "{}: Lake 설정 탐색 디렉터리 읽기 실패: {e}",
+                rel_path(root, dir)
+            ));
+            return;
+        }
+    };
+    let mut entries: Vec<fs::DirEntry> = Vec::new();
+    for item in rd {
+        match item {
+            Ok(e) => entries.push(e),
+            Err(e) => errs.push(format!(
+                "{}: Lake 설정 탐색 항목 읽기 실패: {e}",
+                rel_path(root, dir)
+            )),
+        }
+    }
+    entries.sort_by_key(|e| e.file_name());
+    let lean_dir = root.join("lean");
+    let pilot_dir = root.join("pilot");
+    for entry in entries {
+        let p = entry.path();
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                errs.push(format!(
+                    "{}: Lake 설정 탐색 파일 형식 확인 실패: {e}",
+                    rel_path(root, &p)
+                ));
+                continue;
+            }
+        };
+        if matches!(lower.as_str(), "lakefile.lean" | "lake-manifest.toml") {
+            errs.push(format!(
+                "{}: 그늘/레거시 Lake 설정 파일 `{name}` 은 허용되지 않음 (`lakefile.toml`·`lake-manifest.json` 만 허용, #921)",
+                rel_path(root, &p)
+            ));
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "lean-toolchain" | "lake-manifest.json" | "lakefile.toml"
+        ) {
+            let in_canonical_proj = dir == lean_dir || dir == pilot_dir;
+            if !in_canonical_proj {
+                errs.push(format!(
+                    "{}: 허용되지 않은 위치의 Lake/Lean 설정 파일 `{name}` (`lean/`·`pilot/` 만 허용, #921)",
+                    rel_path(root, &p)
+                ));
+                continue;
+            }
+            if name.as_ref() != lower.as_str() {
+                errs.push(format!(
+                    "{}: 대소문자 변형 Lake/Lean 설정 파일명 `{name}` 은 허용되지 않음 (`{lower}` 만 허용, #921)",
+                    rel_path(root, &p)
+                ));
+                continue;
+            }
+        }
+        if ft.is_dir() && !ft.is_symlink() {
+            if matches!(
+                lower.as_str(),
+                ".git" | "target" | ".lake" | ".klaw-bin" | ".klaw-isolated"
+            ) {
+                continue;
+            }
+            scan_stray_lake_configs(&p, root, errs);
+        }
+    }
+}
+
+fn unescape_rust_string(lit: &str) -> Result<String, String> {
+    if let Some(after_r) = lit.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let rest = &after_r[hashes..];
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix(&suffix)) else {
+            return Err("닫히지 않은 Rust 원시 문자열 리터럴".to_string());
+        };
+        return Ok(inner.to_string());
+    }
+    let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err("Rust 문자열 리터럴이 큰따옴표로 감싸져 있지 않음".to_string());
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('0') => out.push('\0'),
+            Some('\n') => {
+                while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+            }
+            Some('\r') => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+            }
+            Some('x') => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    let Some(h) = chars.next() else {
+                        return Err("불완전한 \\x 이스케이프".to_string());
+                    };
+                    hex.push(h);
+                }
+                let byte = u8::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("잘못된 \\x 이스케이프: \\x{hex}"))?;
+                if byte > 0x7f {
+                    return Err(format!("비 ASCII \\x 이스케이프: \\x{hex}"));
+                }
+                out.push(byte as char);
+            }
+            Some('u') => {
+                if chars.next() != Some('{') {
+                    return Err("\\u 뒤에 `{` 가 없음".to_string());
+                }
+                let mut hex = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    if c != '_' {
+                        hex.push(c);
+                    }
+                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("잘못된 \\u 이스케이프: {hex}"))?;
+                let Some(decoded) = char::from_u32(code) else {
+                    return Err(format!("유효하지 않은 유니코드 스칼라: {code:#x}"));
+                };
+                out.push(decoded);
+            }
+            Some(other) => return Err(format!("지원하지 않는 Rust 문자열 이스케이프: \\{other}")),
+            None => return Err("문자열 끝의 미완성 이스케이프".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+enum RustTok {
+    Ident(String),
+    StrLit(String),
+    Pound,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Colon,
+    Amp,
+    Eq,
+    Semi,
+    Other,
+}
+
+fn tokenize_rust_top_level(src: &str) -> Result<Vec<RustTok>, String> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err("닫히지 않은 Rust 블록 주석".to_string());
+            }
+            continue;
+        }
+        // Raw string literal r"..." or r#"..."# (not r#ident raw identifier)
+        if b == b'r' {
+            let mut j = i + 1;
+            while bytes.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                let hashes = j - (i + 1);
+                let start = i;
+                j += 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && bytes.get(j + 1 + k) == Some(&b'#') {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j += 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err("닫히지 않은 Rust 원시 문자열".to_string());
+                }
+                toks.push(RustTok::StrLit(src[start..j].to_string()));
+                i = j;
+                continue;
+            }
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("닫히지 않은 Rust 문자열 리터럴".to_string());
+            }
+            toks.push(RustTok::StrLit(src[start..i].to_string()));
+            continue;
+        }
+        // Character literal vs lifetime ('a, '_)
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'\'') {
+                    i = j + 1;
+                    toks.push(RustTok::Other);
+                    continue;
+                }
+            } else if let Some(rest) = src.get(i + 1..) {
+                let mut chs = rest.chars();
+                if let Some(c1) = chs.next() {
+                    if c1 != '\'' && c1 != '\n' && c1 != '\r' && chs.next() == Some('\'') {
+                        i += 1 + c1.len_utf8() + 1;
+                        toks.push(RustTok::Other);
+                        continue;
+                    }
+                }
+            }
+            // Lifetime token: consume ' and optional identifier
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RustTok::Other);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RustTok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        let tok = match b {
+            b'#' => RustTok::Pound,
+            b'[' => RustTok::LBracket,
+            b']' => RustTok::RBracket,
+            b'(' => RustTok::LParen,
+            b')' => RustTok::RParen,
+            b'{' => RustTok::LBrace,
+            b'}' => RustTok::RBrace,
+            b':' => RustTok::Colon,
+            b'&' => RustTok::Amp,
+            b'=' => RustTok::Eq,
+            b';' => RustTok::Semi,
+            _ => RustTok::Other,
+        };
+        toks.push(tok);
+        i += 1;
+    }
+    Ok(toks)
+}
+
+/// `#[cfg(test)]` 항목과 함수/모듈 중괄호 내부를 제외한 최상위 `const <NAME>: &str = "...";` 값을 추출한다.
+fn extract_top_level_rust_str_const(src: &str, target_name: &str) -> Result<String, String> {
+    let toks = tokenize_rust_top_level(src)?;
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut skip_next_item = false;
+    let mut found: Vec<String> = Vec::new();
+    while i < toks.len() {
+        // Track #[cfg(test)] at top level
+        if brace_depth == 0
+            && matches!(toks.get(i), Some(RustTok::Pound))
+            && matches!(toks.get(i + 1), Some(RustTok::LBracket))
+        {
+            let mut j = i + 2;
+            let mut bdepth = 1usize;
+            let mut is_cfg_test = false;
+            let mut attr_idents: Vec<&str> = Vec::new();
+            while j < toks.len() && bdepth > 0 {
+                match &toks[j] {
+                    RustTok::LBracket => bdepth += 1,
+                    RustTok::RBracket => bdepth -= 1,
+                    RustTok::Ident(id) => attr_idents.push(id.as_str()),
+                    _ => {}
+                }
+                j += 1;
+            }
+            if attr_idents.first().copied() == Some("cfg") && attr_idents.contains(&"test") {
+                is_cfg_test = true;
+            }
+            if is_cfg_test {
+                skip_next_item = true;
+            }
+            i = j;
+            continue;
+        }
+        if skip_next_item && brace_depth == 0 {
+            // Skip attributes chained onto the cfg(test) item
+            if matches!(toks.get(i), Some(RustTok::Pound))
+                && matches!(toks.get(i + 1), Some(RustTok::LBracket))
+            {
+                continue;
+            }
+            // Advance until the item's `;` or `{ ... }` finishes at top level
+            while i < toks.len() {
+                match &toks[i] {
+                    RustTok::LBrace => {
+                        brace_depth += 1;
+                        i += 1;
+                        while i < toks.len() && brace_depth > 0 {
+                            match &toks[i] {
+                                RustTok::LBrace => brace_depth += 1,
+                                RustTok::RBrace => brace_depth -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        break;
+                    }
+                    RustTok::Semi if brace_depth == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            skip_next_item = false;
+            continue;
+        }
+        match &toks[i] {
+            RustTok::LBrace => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            RustTok::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            RustTok::Ident(kw) if kw == "const" && brace_depth == 0 => {
+                if let Some(RustTok::Ident(name)) = toks.get(i + 1) {
+                    if name == target_name {
+                        // Advance to `=` before `;`
+                        let mut j = i + 2;
+                        while j < toks.len() && !matches!(toks[j], RustTok::Eq | RustTok::Semi) {
+                            j += 1;
+                        }
+                        if !matches!(toks.get(j), Some(RustTok::Eq)) {
+                            return Err(format!("`const {target_name}` 선언에 `=` 가 없음"));
+                        }
+                        let Some(RustTok::StrLit(raw_lit)) = toks.get(j + 1) else {
+                            return Err(format!(
+                                "`const {target_name}` 값이 단일 문자열 리터럴이 아님"
+                            ));
+                        };
+                        if !matches!(toks.get(j + 2), Some(RustTok::Semi)) {
+                            return Err(format!(
+                                "`const {target_name}` 문자열 리터럴 뒤에 `;` 가 없음 (연산/매크로 우회 금지)"
+                            ));
+                        }
+                        found.push(unescape_rust_string(raw_lit)?);
+                        i = j + 3;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match found.len() {
+        1 => Ok(found.into_iter().next().unwrap()),
+        0 => Err(format!("최상위 `const {target_name}` 상수를 찾지 못함")),
+        n => Err(format!("최상위 `const {target_name}` 상수가 {n}번 중복 선언됨")),
+    }
+}
+
+fn read_regular_non_symlink_utf8(
+    root: &Path,
+    path: &Path,
+    errs: &mut Vec<String>,
+) -> Option<String> {
+    let rel = rel_path(root, path);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            errs.push(format!("{rel} 이 없음 (#921)"));
+            return None;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        errs.push(format!("{rel}: 심볼릭 링크는 허용되지 않음 (#921)"));
+        return None;
+    }
+    if !meta.is_file() {
+        errs.push(format!("{rel}: 일반 파일이 아님 (#921)"));
+        return None;
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{rel} 읽기 실패: {e} (#921)"));
+            return None;
+        }
+    };
+    if has_noncanonical_text_markers(&text) {
+        errs.push(format!(
+            "{rel}: BOM·NEL·단독 CR 등 비정준 줄바꿈/인코딩 표식은 허용되지 않음 (#921)"
+        ));
+    }
+    Some(text)
+}
+
+/// `lean/`·`pilot/` Lake 프로젝트 고정(`lean-toolchain`, `lake-manifest.json` `fixedToolchain: true`,
+/// `lakefile.toml`)과 `crates/klaw-emit` 생성 상수 3종의 정합을 검사한다 (#921).
+fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
+    scan_stray_lake_configs(root, root, errs);
+
+    const PROJECTS: &[(&str, &str, &str)] = &[
+        ("lean", "klawc", "KLawC"),
+        ("pilot", "klaw", "KLaw"),
+    ];
+
+    let mut toolchains: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut lean_manifest_raw: Option<String> = None;
+    let mut lean_lakefile_doc: Option<LakefileDoc> = None;
+
+    for &(dir_name, expected_pkg, expected_lib) in PROJECTS {
+        let proj_dir = root.join(dir_name);
+        match fs::symlink_metadata(&proj_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    errs.push(format!(
+                        "{dir_name}/ 디렉터리는 심볼릭 링크일 수 없음 (#921)"
+                    ));
+                    continue;
+                }
+                if !meta.is_dir() {
+                    errs.push(format!("{dir_name}/ 가 디렉터리가 아님 (#921)"));
+                    continue;
+                }
+            }
+            Err(_) => {
+                errs.push(format!(
+                    "{dir_name}/ Lake 프로젝트 디렉터리가 없음 (삭제는 공급망 검사를 끌 수 없음, #921)"
+                ));
+                continue;
+            }
+        }
+
+        // 1. lean-toolchain
+        if let Some(tc_raw) =
+            read_regular_non_symlink_utf8(root, &proj_dir.join("lean-toolchain"), errs)
+        {
+            let line = tc_raw
+                .strip_suffix("\r\n")
+                .or_else(|| tc_raw.strip_suffix('\n'))
+                .unwrap_or(&tc_raw);
+            if !is_pinned_lean_toolchain(line) {
+                errs.push(format!(
+                    "{dir_name}/lean-toolchain: `leanprover/lean4:vX.Y.Z` 정확 릴리스 태그 1줄로 고정되어야 함 (현재: {line:?}, #921)"
+                ));
+            } else {
+                toolchains.insert(dir_name, line.to_string());
+            }
+        }
+
+        // 2. lakefile.toml
+        let mut required_names: BTreeSet<String> = BTreeSet::new();
+        if let Some(lf_raw) =
+            read_regular_non_symlink_utf8(root, &proj_dir.join("lakefile.toml"), errs)
+        {
+            match parse_lakefile_toml(&lf_raw) {
+                Ok(doc) => {
+                    match doc.top.get("name").and_then(val_str) {
+                        Some(n) if n == expected_pkg => {}
+                        other => errs.push(format!(
+                            "{dir_name}/lakefile.toml: 최상위 `name` 은 `{expected_pkg}` 여야 함 (현재: {other:?}, #921)"
+                        )),
+                    }
+                    let targets_ok = matches!(
+                        doc.top.get("defaultTargets"),
+                        Some(TomlVal::Array(items))
+                            if items.len() == 1 && val_str(&items[0]) == Some(expected_lib)
+                    );
+                    if !targets_ok {
+                        errs.push(format!(
+                            "{dir_name}/lakefile.toml: `defaultTargets = [\"{expected_lib}\"]` 로 고정되어야 함 (#921)"
+                        ));
+                    }
+                    match doc.arrays.get("lean_lib") {
+                        Some(libs) if libs.len() == 1 => {
+                            if libs[0].get("name").and_then(val_str) != Some(expected_lib) {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[lean_lib]]` 의 `name` 은 `{expected_lib}` 여야 함 (#921)"
+                                ));
+                            }
+                        }
+                        _ => errs.push(format!(
+                            "{dir_name}/lakefile.toml: `[[lean_lib]]` 선언이 정확히 1개 있어야 함 (#921)"
+                        )),
+                    }
+                    if doc.tables.contains_key("require") {
+                        errs.push(format!(
+                            "{dir_name}/lakefile.toml: `[require]` 단일 표는 허용되지 않음 (`[[require]]` 배열 표제 사용, #921)"
+                        ));
+                    }
+                    if let Some(reqs) = doc.arrays.get("require") {
+                        for (idx, req) in reqs.iter().enumerate() {
+                            let rname = match req.get("name").and_then(val_str) {
+                                Some(n) if !n.trim().is_empty() => n.to_string(),
+                                _ => {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml: `[[require]]` #{idx} 에 `name` 이 없음 (#921)"
+                                    ));
+                                    continue;
+                                }
+                            };
+                            if !required_names.insert(rname.clone()) {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: 중복된 `[[require]]` `{rname}` (#921)"
+                                ));
+                            }
+                            if req.contains_key("path") {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[require]]` `{rname}` 에 로컬/외부 `path` 의존성은 허용되지 않음 (#921)"
+                                ));
+                            }
+                            if req.contains_key("branch") {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[require]]` `{rname}` 에 가변 `branch` 는 허용되지 않음 (#921)"
+                                ));
+                            }
+                            match req.get("git").and_then(val_str) {
+                                Some(u) if is_valid_https_git_url(u) => {}
+                                _ => errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[require]]` `{rname}` 은 유효한 `https://` `git` URL 이 필요함 (#921)"
+                                )),
+                            }
+                            let rev_ok = req.get("rev").and_then(val_str).is_some_and(|r| {
+                                is_lower_hex_n(r, 40)
+                                    || r.strip_prefix('v').is_some_and(is_strict_semver_xyz)
+                            });
+                            if !rev_ok {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[require]]` `{rname}` 의 `rev` 는 40자 소문자 커밋 SHA 또는 `vX.Y.Z` 태그여야 함 (#921)"
+                                ));
+                            }
+                        }
+                    }
+                    if dir_name == "lean" {
+                        lean_lakefile_doc = Some(doc);
+                    }
+                }
+                Err(e) => errs.push(format!("{dir_name}/lakefile.toml 파싱 실패: {e} (#921)")),
+            }
+        }
+
+        // 3. lake-manifest.json
+        if let Some(mf_raw) =
+            read_regular_non_symlink_utf8(root, &proj_dir.join("lake-manifest.json"), errs)
+        {
+            match find_json_duplicate_key(&mf_raw) {
+                Ok(Some(dup)) => errs.push(format!(
+                    "{dir_name}/lake-manifest.json: JSON 중복 키 `{dup}` 는 허용되지 않음 (#921)"
+                )),
+                Ok(None) => {}
+                Err(e) => errs.push(format!(
+                    "{dir_name}/lake-manifest.json 파싱 실패: {e} (#921)"
+                )),
+            }
+            match serde_json::from_str::<Value>(&mf_raw) {
+                Ok(Value::Object(obj)) => {
+                    const ALLOWED_MANIFEST_KEYS: &[&str] = &[
+                        "version",
+                        "packagesDir",
+                        "packages",
+                        "name",
+                        "lakeDir",
+                        "fixedToolchain",
+                    ];
+                    for k in obj.keys() {
+                        if !ALLOWED_MANIFEST_KEYS.contains(&k.as_str()) {
+                            errs.push(format!(
+                                "{dir_name}/lake-manifest.json: 허용되지 않은 최상위 키 `{k}` (#921)"
+                            ));
+                        }
+                    }
+                    match obj.get("version").and_then(Value::as_str) {
+                        Some(v) if !v.trim().is_empty() => {}
+                        _ => errs.push(format!(
+                            "{dir_name}/lake-manifest.json: 비어 있지 않은 문자열 `version` 이 필요함 (#921)"
+                        )),
+                    }
+                    match obj.get("name").and_then(Value::as_str) {
+                        Some(n) if n == expected_pkg => {}
+                        other => errs.push(format!(
+                            "{dir_name}/lake-manifest.json: `name` 은 `{expected_pkg}` 여야 함 (현재: {other:?}, #921)"
+                        )),
+                    }
+                    if obj.get("lakeDir").and_then(Value::as_str) != Some(".lake") {
+                        errs.push(format!(
+                            "{dir_name}/lake-manifest.json: `lakeDir` 은 `\".lake\"` 로 고정되어야 함 (#921)"
+                        ));
+                    }
+                    if obj.get("packagesDir").and_then(Value::as_str) != Some(".lake/packages") {
+                        errs.push(format!(
+                            "{dir_name}/lake-manifest.json: `packagesDir` 은 `\".lake/packages\"` 로 고정되어야 함 (#921)"
+                        ));
+                    }
+                    if obj.get("fixedToolchain") != Some(&Value::Bool(true)) {
+                        errs.push(format!(
+                            "{dir_name}/lake-manifest.json: `fixedToolchain` 이 불리언 `true` 로 고정되어야 함 (#921)"
+                        ));
+                    }
+                    match obj.get("packages") {
+                        Some(Value::Array(pkgs)) => {
+                            let mut locked_names = BTreeSet::new();
+                            for (idx, pkg) in pkgs.iter().enumerate() {
+                                let Some(pobj) = pkg.as_object() else {
+                                    errs.push(format!(
+                                        "{dir_name}/lake-manifest.json: `packages[{idx}]` 가 JSON 객체가 아님 (#921)"
+                                    ));
+                                    continue;
+                                };
+                                let pname = match pobj.get("name").and_then(Value::as_str) {
+                                    Some(n) if !n.trim().is_empty() => n.to_string(),
+                                    _ => {
+                                        errs.push(format!(
+                                            "{dir_name}/lake-manifest.json: `packages[{idx}]` 에 `name` 이 없음 (#921)"
+                                        ));
+                                        continue;
+                                    }
+                                };
+                                if !locked_names.insert(pname.clone()) {
+                                    errs.push(format!(
+                                        "{dir_name}/lake-manifest.json: `packages` 에 중복된 패키지 `{pname}` (#921)"
+                                    ));
+                                }
+                                if pobj.get("type").and_then(Value::as_str) != Some("git") {
+                                    errs.push(format!(
+                                        "{dir_name}/lake-manifest.json: 패키지 `{pname}` 의 `type` 은 `\"git\"` 이어야 함 (`path` 등 미고정 출처 금지, #921)"
+                                    ));
+                                }
+                                match pobj.get("url").and_then(Value::as_str) {
+                                    Some(u) if is_valid_https_git_url(u) => {}
+                                    _ => errs.push(format!(
+                                        "{dir_name}/lake-manifest.json: 패키지 `{pname}` 의 `url` 은 유효한 `https://` 주소여야 함 (#921)"
+                                    )),
+                                }
+                                match pobj.get("rev").and_then(Value::as_str) {
+                                    Some(r) if is_lower_hex_n(r, 40) => {}
+                                    other => errs.push(format!(
+                                        "{dir_name}/lake-manifest.json: 패키지 `{pname}` 의 `rev` 는 40자 소문자 커밋 SHA 여야 함 (현재: {other:?}, #921)"
+                                    )),
+                                }
+                                if let Some(ir_val) = pobj.get("inputRev") {
+                                    if !ir_val.is_null() {
+                                        let ir_ok = ir_val.as_str().is_some_and(|ir| {
+                                            is_lower_hex_n(ir, 40)
+                                                || ir
+                                                    .strip_prefix('v')
+                                                    .is_some_and(is_strict_semver_xyz)
+                                        });
+                                        if !ir_ok {
+                                            errs.push(format!(
+                                                "{dir_name}/lake-manifest.json: 패키지 `{pname}` 의 `inputRev` 는 가변 브랜치일 수 없으며 40자 커밋 SHA 또는 `vX.Y.Z` 태그여야 함 (#921)"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(sd_val) = pobj.get("subDir") {
+                                    if !sd_val.is_null()
+                                        && !sd_val.as_str().is_some_and(is_safe_rel_subdir)
+                                    {
+                                        errs.push(format!(
+                                            "{dir_name}/lake-manifest.json: 패키지 `{pname}` 의 `subDir` 경로가 안전하지 않음 (#921)"
+                                        ));
+                                    }
+                                }
+                            }
+                            if required_names.is_empty() && !pkgs.is_empty() {
+                                errs.push(format!(
+                                    "{dir_name}/lake-manifest.json: `{dir_name}/lakefile.toml` 에 `[[require]]` 가 없는데 `packages` 가 비어 있지 않음 (#921)"
+                                ));
+                            }
+                            for req_name in &required_names {
+                                if !locked_names.contains(req_name) {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml 의 `[[require]]` `{req_name}` 이 `{dir_name}/lake-manifest.json` `packages` 에 고정되지 않음 (#921)"
+                                    ));
+                                }
+                            }
+                        }
+                        _ => errs.push(format!(
+                            "{dir_name}/lake-manifest.json: `packages` 배열이 없음 (#921)"
+                        )),
+                    }
+                    if dir_name == "lean" {
+                        lean_manifest_raw = Some(mf_raw);
+                    }
+                }
+                Ok(_) => errs.push(format!(
+                    "{dir_name}/lake-manifest.json: 최상위 값이 JSON 객체가 아님 (#921)"
+                )),
+                Err(e) => errs.push(format!(
+                    "{dir_name}/lake-manifest.json JSON 파싱 실패: {e} (#921)"
+                )),
+            }
+        }
+    }
+
+    if let (Some(lean_tc), Some(pilot_tc)) = (toolchains.get("lean"), toolchains.get("pilot")) {
+        if lean_tc != pilot_tc {
+            errs.push(format!(
+                "lean/lean-toolchain ({lean_tc}) 과 pilot/lean-toolchain ({pilot_tc}) 의 Lean 툴체인 태그가 다름 (#921)"
+            ));
+        }
+    }
+
+    // 4. crates/klaw-emit/src/lib.rs 생성 프로젝트 상수(TOOLCHAIN·LAKE_MANIFEST·LAKEFILE) 3중 정합.
+    let emit_crate_dir = root.join("crates/klaw-emit");
+    if fs::symlink_metadata(&emit_crate_dir).is_ok() {
+        let emit_src_dir = emit_crate_dir.join("src");
+        if let Ok(meta) = fs::symlink_metadata(&emit_src_dir) {
+            if meta.file_type().is_symlink() {
+                errs.push("crates/klaw-emit/src: 심볼릭 링크는 허용되지 않음 (#921)".to_string());
+                return;
+            }
+        }
+        let emit_lib = emit_src_dir.join("lib.rs");
+        let Some(emit_src) = read_regular_non_symlink_utf8(root, &emit_lib, errs) else {
+            return;
+        };
+
+        match extract_top_level_rust_str_const(&emit_src, "TOOLCHAIN") {
+            Ok(emit_tc) => {
+                if !emit_tc.ends_with('\n') {
+                    errs.push(
+                        "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수는 줄바꿈(`\\n`)으로 끝나야 함 (#921)"
+                            .to_string(),
+                    );
+                }
+                let emit_line = emit_tc.strip_suffix('\n').unwrap_or(&emit_tc);
+                if !is_pinned_lean_toolchain(emit_line) {
+                    errs.push(format!(
+                        "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수가 유효한 `leanprover/lean4:vX.Y.Z` 태그가 아님 ({emit_line:?}, #921)"
+                    ));
+                } else if let Some(lean_tc) = toolchains.get("lean") {
+                    if emit_line != lean_tc {
+                        errs.push(format!(
+                            "crates/klaw-emit/src/lib.rs 의 `TOOLCHAIN` ({emit_line}) 이 lean/lean-toolchain ({lean_tc}) 과 다름 (#921)"
+                        ));
+                    }
+                }
+            }
+            Err(e) => errs.push(format!(
+                "crates/klaw-emit/src/lib.rs: `TOOLCHAIN` 상수 확인 실패: {e} (#921)"
+            )),
+        }
+
+        match extract_top_level_rust_str_const(&emit_src, "LAKE_MANIFEST") {
+            Ok(emit_mf) => {
+                if let Ok(Some(dup)) = find_json_duplicate_key(&emit_mf) {
+                    errs.push(format!(
+                        "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 에 JSON 중복 키 `{dup}` 가 있음 (#921)"
+                    ));
+                }
+                if let Some(lean_mf) = &lean_manifest_raw {
+                    if emit_mf.trim() != lean_mf.trim() {
+                        errs.push(
+                            "crates/klaw-emit/src/lib.rs 의 `LAKE_MANIFEST` 상수가 lean/lake-manifest.json 과 다름 (#921)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) => errs.push(format!(
+                "crates/klaw-emit/src/lib.rs: `LAKE_MANIFEST` 상수 확인 실패: {e} (#921)"
+            )),
+        }
+
+        match extract_top_level_rust_str_const(&emit_src, "LAKEFILE") {
+            Ok(emit_lf) => match parse_lakefile_toml(&emit_lf) {
+                Ok(emit_doc) => {
+                    if let Some(lean_doc) = &lean_lakefile_doc {
+                        if emit_doc.top != lean_doc.top || emit_doc.tables != lean_doc.tables {
+                            errs.push(
+                                "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` 최상위/표 설정이 lean/lakefile.toml 과 다름 (#921)"
+                                    .to_string(),
+                            );
+                        }
+                        let mut emit_arrays_norm = emit_doc.arrays.clone();
+                        let mut lean_arrays_norm = lean_doc.arrays.clone();
+                        let default_facets_ok = emit_arrays_norm
+                            .get_mut("lean_lib")
+                            .and_then(|libs| libs.first_mut())
+                            .map(|lib| {
+                                match lib.remove("defaultFacets") {
+                                    None => true,
+                                    Some(TomlVal::Array(items)) => {
+                                        items.len() == 1 && val_str(&items[0]) == Some("leanArts")
+                                    }
+                                    Some(_) => false,
+                                }
+                            })
+                            .unwrap_or(false);
+                        if let Some(lean_lib) = lean_arrays_norm
+                            .get_mut("lean_lib")
+                            .and_then(|libs| libs.first_mut())
+                        {
+                            if let Some(v) = lean_lib.remove("defaultFacets") {
+                                if !matches!(
+                                    v,
+                                    TomlVal::Array(ref items)
+                                        if items.len() == 1 && val_str(&items[0]) == Some("leanArts")
+                                ) {
+                                    errs.push(
+                                        "lean/lakefile.toml 의 `defaultFacets` 가 허용된 `[\"leanArts\"]` 와 다름 (#921)"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        if !default_facets_ok || emit_arrays_norm != lean_arrays_norm {
+                            errs.push(
+                                "crates/klaw-emit/src/lib.rs 의 `LAKEFILE` `[[lean_lib]]`/배열 설정이 lean/lakefile.toml 과 정합하지 않음 (`defaultFacets = [\"leanArts\"]` 외 발산 금지, #921)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => errs.push(format!(
+                    "crates/klaw-emit/src/lib.rs: `LAKEFILE` TOML 파싱 실패: {e} (#921)"
+                )),
+            },
+            Err(e) => errs.push(format!(
+                "crates/klaw-emit/src/lib.rs: `LAKEFILE` 상수 확인 실패: {e} (#921)"
+            )),
+        }
+    }
+}
+
 /// 저장소 루트 하나를 검사해 위반 사유 목록을 돌려준다(빈 목록이면 통과, 시스템 시계 미의존 `INV-06`).
 #[allow(dead_code)]
 pub fn check_root(root: &Path) -> Vec<String> {
@@ -5340,6 +6551,7 @@ pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
     check_license_notices_wiring(root, &mut errs);
     check_dependabot(root, &mut errs);
     check_cargo_config(root, &mut errs);
+    check_lake_projects(root, &mut errs);
 
     // 1. 루트 매니페스트와 워크스페이스 의존성.
     let root_doc = match fs::read_to_string(root.join("Cargo.toml")) {
@@ -6212,6 +7424,28 @@ mod tests {
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
         write(&root, "crates/a/Cargo.toml", &member_manifest("a", deps));
         write(&root, "crates/b/Cargo.toml", &member_manifest("b", deps));
+        write(&root, "lean/lean-toolchain", "leanprover/lean4:v4.35.0\n");
+        write(
+            &root,
+            "lean/lakefile.toml",
+            "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[[lean_lib]]\nname = \"KLawC\"\n",
+        );
+        write(
+            &root,
+            "lean/lake-manifest.json",
+            "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klawc\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n",
+        );
+        write(&root, "pilot/lean-toolchain", "leanprover/lean4:v4.35.0\n");
+        write(
+            &root,
+            "pilot/lakefile.toml",
+            "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n[[lean_lib]]\nname = \"KLaw\"\n",
+        );
+        write(
+            &root,
+            "pilot/lake-manifest.json",
+            "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klaw\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n",
+        );
         Tree { root }
     }
 
@@ -9102,5 +10336,226 @@ mod tests {
         );
         write(&tree.root, ".github/dependabot.yml", &helper_group);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    fn write_valid_emit_stub(root: &Path) {
+        let deps =
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
+        write(
+            root,
+            "crates/klaw-emit/Cargo.toml",
+            &member_manifest("klaw-emit", deps),
+        );
+        write(
+            root,
+            "crates/klaw-emit/src/lib.rs",
+            concat!(
+                "pub fn cow_lt<'a>(s: &'a str) -> std::borrow::Cow<'_, str> { s.into() }\n",
+                "const LAKEFILE: &str = \"name = \\\"klawc\\\"\\ndefaultTargets = [\\\"KLawC\\\"]\\n\\n[[lean_lib]]\\nname = \\\"KLawC\\\"\\ndefaultFacets = [\\\"leanArts\\\"]\\n\";\n",
+                "const TOOLCHAIN: &str = \"leanprover/lean4:v4.35.0\\n\";\n",
+                "const LAKE_MANIFEST: &str = \"{\\\"version\\\": \\\"1.3.0\\\",\\n \\\"packagesDir\\\": \\\".lake/packages\\\",\\n \\\"packages\\\": [],\\n \\\"name\\\": \\\"klawc\\\",\\n \\\"lakeDir\\\": \\\".lake\\\",\\n \\\"fixedToolchain\\\": true}\\n\";\n",
+                "#[cfg(test)]\nmod tests {\n    const TOOLCHAIN: &str = \"ignored-in-cfg-test\";\n}\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn inv10_issue921_lake_fixed_toolchain_and_duplicate_key_guards() {
+        let tree = valid_tree("lake_fixed_tc_921");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 1: fixedToolchain: false (기존 저장소 상태) 거부.
+        for proj in ["lean", "pilot"] {
+            let pkg = if proj == "lean" { "klawc" } else { "klaw" };
+            for bad_val in ["false", "\"true\"", "1", "null"] {
+                write(
+                    &tree.root,
+                    &format!("{proj}/lake-manifest.json"),
+                    &format!(
+                        "{{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"name\": \"{pkg}\", \"lakeDir\": \".lake\", \"fixedToolchain\": {bad_val}}}\n"
+                    ),
+                );
+                let errs = check_root(&tree.root);
+                assert!(
+                    has_err(&errs, &[&format!("{proj}/lake-manifest.json"), "fixedToolchain"]),
+                    "{proj} fixedToolchain={bad_val} must fail: {errs:?}"
+                );
+            }
+            // 음성 대조 2: JSON 중복 키 및 유니코드 이스케이프 중복 키(`fixed\u0054oolchain`) 우회 거부.
+            for dup_json in [
+                format!(
+                    "{{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"name\": \"{pkg}\", \"lakeDir\": \".lake\", \"fixedToolchain\": false, \"fixedToolchain\": true}}\n"
+                ),
+                format!(
+                    "{{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"name\": \"{pkg}\", \"lakeDir\": \".lake\", \"fixedToolchain\": false, \"fixed\\u0054oolchain\": true}}\n"
+                ),
+            ] {
+                write(&tree.root, &format!("{proj}/lake-manifest.json"), &dup_json);
+                let errs = check_root(&tree.root);
+                assert!(
+                    has_err(&errs, &[&format!("{proj}/lake-manifest.json"), "중복 키", "fixedToolchain"]),
+                    "{proj} duplicate fixedToolchain key must fail: {errs:?}"
+                );
+            }
+            // 양성 복원
+            write(
+                &tree.root,
+                &format!("{proj}/lake-manifest.json"),
+                &format!(
+                    "{{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"{pkg}\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}}\n"
+                ),
+            );
+            assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn inv10_issue921_lake_toolchain_tag_shadow_and_packages_pinning() {
+        let tree = valid_tree("lake_tc_pkgs_921");
+
+        // 음성 대조 1: 가변 채널·접두사 누락·프리릴리스·다중 줄 툴체인 거부.
+        for bad_tc in [
+            "v4.35.0\n",
+            "leanprover/lean4:stable\n",
+            "leanprover/lean4:nightly-2026-01-01\n",
+            "leanprover/lean4:v4.35.0-rc1\n",
+            "leanprover/lean4:4.35.0\n",
+            "leanprover/lean4:v04.35.0\n",
+            "leanprover/lean4:v4.35.0\n\n",
+            " leanprover/lean4:v4.35.0\n",
+        ] {
+            write(&tree.root, "pilot/lean-toolchain", bad_tc);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["pilot/lean-toolchain"]),
+                "bad toolchain {bad_tc:?} must fail: {errs:?}"
+            );
+        }
+
+        // 음성 대조 2: lean/ 과 pilot/ 의 버전 불일치 거부.
+        write(&tree.root, "pilot/lean-toolchain", "leanprover/lean4:v4.34.0\n");
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["lean/lean-toolchain", "pilot/lean-toolchain", "다름"]),
+            "divergent lean vs pilot toolchain must fail: {errs:?}"
+        );
+        write(&tree.root, "pilot/lean-toolchain", "leanprover/lean4:v4.35.0\n");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 3: 그늘 설정(lakefile.lean) 및 여분 루트 lean-toolchain 거부.
+        write(&tree.root, "lean/lakefile.lean", "-- shadow\n");
+        assert!(has_err(&check_root(&tree.root), &["lean/lakefile.lean", "그늘"]));
+        fs::remove_file(tree.root.join("lean/lakefile.lean")).unwrap();
+
+        write(&tree.root, "lean-toolchain", "leanprover/lean4:v4.35.0\n");
+        assert!(has_err(&check_root(&tree.root), &["lean-toolchain", "허용되지 않은 위치"]));
+        fs::remove_file(tree.root.join("lean-toolchain")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 4: packages 의 path 출처·비-40자 rev·가변 inputRev·미선언 패키지 거부,
+        // 양성 대조: [[require]] 와 40자 소문자 커밋 SHA 로 잠긴 git 패키지는 통과.
+        let sha40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &format!(
+                "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n[[lean_lib]]\nname = \"KLaw\"\n\n[[require]]\nname = \"std\"\ngit = \"https://github.com/leanprover/std4\"\nrev = \"{sha40}\"\n"
+            ),
+        );
+        // 잠금 누락(빈 packages) 거부
+        assert!(has_err(
+            &check_root(&tree.root),
+            &["pilot/lakefile.toml", "std", "packages"]
+        ));
+        // path 타입 거부
+        write(
+            &tree.root,
+            "pilot/lake-manifest.json",
+            "{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [{\"type\": \"path\", \"name\": \"std\", \"dir\": \"../std\"}], \"name\": \"klaw\", \"lakeDir\": \".lake\", \"fixedToolchain\": true}\n",
+        );
+        assert!(has_err(&check_root(&tree.root), &["pilot/lake-manifest.json", "std", "\"git\""]));
+        // 짧은 rev 및 가변 브랜치 inputRev 거부
+        write(
+            &tree.root,
+            "pilot/lake-manifest.json",
+            "{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [{\"type\": \"git\", \"name\": \"std\", \"url\": \"https://github.com/leanprover/std4\", \"rev\": \"a1b2c3d\", \"inputRev\": \"main\"}], \"name\": \"klaw\", \"lakeDir\": \".lake\", \"fixedToolchain\": true}\n",
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["pilot/lake-manifest.json", "40자 소문자 커밋 SHA"]));
+        assert!(has_err(&errs, &["pilot/lake-manifest.json", "inputRev"]));
+
+        // 양성 대조: 40자 소문자 SHA + 태그 inputRev 고정 시 통과
+        write(
+            &tree.root,
+            "pilot/lake-manifest.json",
+            &format!(
+                "{{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [{{\"type\": \"git\", \"name\": \"std\", \"url\": \"https://github.com/leanprover/std4\", \"rev\": \"{sha40}\", \"inputRev\": \"v4.35.0\"}}], \"name\": \"klaw\", \"lakeDir\": \".lake\", \"fixedToolchain\": true}}\n"
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue921_emit_constants_parity_and_symlink_fail_closed() {
+        let tree = valid_tree("lake_emit_parity_921");
+        write_valid_emit_stub(&tree.root);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 1: klaw-emit LAKE_MANIFEST 의 fixedToolchain: false 발산 거부.
+        let orig_emit = fs::read_to_string(tree.root.join("crates/klaw-emit/src/lib.rs")).unwrap();
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &orig_emit.replace("\\\"fixedToolchain\\\": true", "\\\"fixedToolchain\\\": false"),
+        );
+        assert!(has_err(
+            &check_root(&tree.root),
+            &["crates/klaw-emit/src/lib.rs", "LAKE_MANIFEST"]
+        ));
+
+        // 음성 대조 2: klaw-emit TOOLCHAIN 발산 거부.
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &orig_emit.replace("v4.35.0", "v4.34.0"),
+        );
+        assert!(has_err(
+            &check_root(&tree.root),
+            &["crates/klaw-emit/src/lib.rs", "TOOLCHAIN"]
+        ));
+
+        // 음성 대조 3: klaw-emit LAKEFILE 의 허용되지 않은 타깃 발산 거부.
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &orig_emit.replace("leanArts", "o"),
+        );
+        assert!(has_err(
+            &check_root(&tree.root),
+            &["crates/klaw-emit/src/lib.rs", "LAKEFILE"]
+        ));
+
+        // 양성 복원
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &orig_emit);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 4: lean/ 삭제는 검사를 끄지 못하고 fail-closed 로 거부.
+        fs::remove_dir_all(tree.root.join("pilot")).unwrap();
+        assert!(has_err(&check_root(&tree.root), &["pilot/", "없음"]));
+
+        #[cfg(unix)]
+        {
+            let tree2 = valid_tree("lake_symlink_921");
+            let ext = std::env::temp_dir().join(format!("klaw_ext_tc_{}", std::process::id()));
+            fs::write(&ext, "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::remove_file(tree2.root.join("lean/lean-toolchain")).unwrap();
+            std::os::unix::fs::symlink(&ext, tree2.root.join("lean/lean-toolchain")).unwrap();
+            let errs = check_root(&tree2.root);
+            let _ = fs::remove_file(&ext);
+            assert!(
+                has_err(&errs, &["lean/lean-toolchain", "심볼릭 링크"]),
+                "symlinked lean-toolchain must fail: {errs:?}"
+            );
+        }
     }
 }
