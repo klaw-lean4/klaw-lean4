@@ -652,69 +652,91 @@ fn dedup_warning_summary_counts_deleted_future_as_scheduled_deletion_not_future(
         "삭제예정 조 목록도 앞 8개만 적는다: {err}"
     );
 }
-
 #[test]
-fn false_proposition_fault_exclusions_without_future_use_their_own_reason_warning() {
-    // #840 nb-2: 시행 전 사본이 하나도 없어도 거짓 명제라 제외되는 결함 정리가 있다. 그 제외를
-    // "시행 전 조를 대상으로 하는 결함 정리" 로 세면 운영자가 시행 전 조를 찾게 된다.
+fn false_fault_theorems_without_future_are_emitted_loudly_not_excluded() {
+    // #840 후속 BLK-1 (INV-03 공허 통과 금지): 시행 전 사본이 없는 순수 현행 법령의 거짓 A등급
+    // 결함 정리는 제외하지 않고 그대로 theorem 으로 방출해 커널 검증에서 크게 실패하게 둔다.
+    // 제외는 그 조 코드에 시행 전 사본이 있을 때만 한다.
     let tmp = TmpDir::new("false-fault-live");
-    let law = law_with("000001", "시험법", "false", CUR);
+    let art = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let law = law_with("000001", "시험법", "false", art);
     let laws = format!("{law}\n");
-    let faults = concat!(
-        r#"{"grade":"A","kind":"danglingArticle","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"quote":"제1조","msg":"없다"}"#,
-        "\n",
-        r#"{"grade":"A","kind":"danglingPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":0,"quote":"제1조제1항","msg":"없다"}"#,
-        "\n"
-    );
-    let o = run_emit(tmp.path(), &laws, "", faults);
+    let f = |kind: &str, extra: &str| {
+        format!(
+            r#"{{"grade":"A","kind":"{kind}","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000{extra},"quote":"제1조","msg":"시험"}}"#
+        )
+    };
+    let p1 = r#","dst_para":1,"dst_item":0"#;
+    let i1 = r#","dst_para":1,"dst_item":1"#;
+    let m1 = r#","dst_para":1,"dst_item":1,"dst_mok":1"#;
+    let faults: Vec<String> = vec![
+        f("danglingArticle", ""),
+        f("addendumDangling", ""),
+        f("deletedArticle", ""),
+        f("danglingPara", p1),
+        f("deletedPara", p1),
+        f("danglingItem", i1),
+        f("deletedItem", i1),
+        f("danglingMok", m1),
+        f("deletedMok", m1),
+    ];
+    let o = run_emit(tmp.path(), &laws, "", &format!("{}\n", faults.join("\n")));
     assert!(o.status.success(), "{}", stderr(&o));
+    let refs_out = read_tree(tmp.path(), "Refs");
     assert_eq!(
-        read_tree(tmp.path(), "Refs").matches("_fault_").count(),
-        0,
-        "현행 사본과 어긋나는 거짓 결함 명제는 정리로 나오면 안 된다"
+        refs_out.matches("theorem L000001_fault_").count(),
+        9,
+        "순수 현행 법령의 거짓 A등급 결함 9종은 모두 정리로 방출돼야 한다: {refs_out}"
+    );
+    assert!(
+        refs_out.contains("L000001.has 1000 = false"),
+        "거짓 명제라도 그대로 방출해야 한다: {refs_out}"
     );
     let err = stderr(&o);
     assert!(
-        !err.contains("시행 전"),
-        "시행 전 사본이 없으면 시행 전 사유로 경고하면 안 된다: {err}"
-    );
-    assert!(
-        err.contains("현행 사본에서 명제가 거짓이 되는 결함 정리 2건"),
-        "거짓 명제 사유로 건수를 드러내야 한다: {err}"
+        !err.contains("제외했다") && !err.contains("시행 전"),
+        "시행 전 사본 없는 거짓 결함은 제외·경고 대상이 아니다: {err}"
     );
 
-    // 삭제 사본뿐인 조를 대상으로 한 deletedPara(hasPara 거짓)도 시행 전이 아니라 거짓 명제 사유다.
+    // 삭제 사본뿐인 조(시행 전 사본 아님)를 대상으로 한 deletedPara 도 제외하지 않는다.
     let tmp = TmpDir::new("false-fault-del");
     let law = law_with("000001", "시험법", "false", DEL);
     let laws = format!("{law}\n");
     let faults = r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":3000,"dst_para":1,"dst_item":0,"quote":"제3조제1항","msg":"삭제되었다"}"#;
     let o = run_emit(tmp.path(), &laws, "", &format!("{faults}\n"));
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(read_tree(tmp.path(), "Refs").matches("_fault_").count(), 0);
-    let err = stderr(&o);
-    assert!(!err.contains("시행 전"), "{err}");
-    assert!(
-        err.contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"),
-        "{err}"
+    let refs_out = read_tree(tmp.path(), "Refs");
+    assert_eq!(
+        refs_out.matches("theorem L000001_fault_").count(),
+        1,
+        "삭제 사본뿐인 조의 결함 정리는 시행 전 제외 대상이 아니다: {refs_out}"
     );
+    let err = stderr(&o);
+    assert!(!err.contains("제외했다") && !err.contains("시행 전"), "{err}");
 
-    // 대조: 시행 전 사본에만 있는 항을 가리키면 시행 전 사유 문구로만 드러난다.
-    let tmp = TmpDir::new("false-fault-future");
-    let livep1 = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[]}]}"#;
-    let futp12 = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[]},{"no":2,"deleted":false,"items":[]}]}"#;
+    // 대조(INV-10): 시행 전 사본이 있는 코드에서만 제외하고 사유별 문구를 가른다.
+    let tmp = TmpDir::new("false-fault-mixed");
+    let livep1 = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let futp12 = r#"{"code":1000,"deleted":false,"future":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1},{"no":2}]},{"no":2,"subs":[{"no":1}]}]}]}"#;
     let law = law_with("000001", "시험법", "false", &format!("{livep1},{futp12}"));
     let laws = format!("{law}\n");
-    let faults = r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":2,"dst_item":0,"quote":"제1조제2항","msg":"삭제되었다"}"#;
-    let o = run_emit(tmp.path(), &laws, "", &format!("{faults}\n"));
+    let faults = concat!(
+        r#"{"grade":"A","kind":"deletedPara","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":2,"dst_item":0,"quote":"제1조제2항","msg":"삭제되었다"}"#,
+        "\n",
+        r#"{"grade":"A","kind":"deletedMok","law":"000001","law_name":"시험법","art":1000,"para":0,"item":0,"dst":"000001","dst_name":"시험법","dst_art":1000,"dst_para":1,"dst_item":1,"dst_mok":1,"quote":"제1조제1항제1호가목","msg":"삭제되었다"}"#,
+        "\n"
+    );
+    let o = run_emit(tmp.path(), &laws, "", faults);
     assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read_tree(tmp.path(), "Refs").matches("_fault_").count(), 0);
     let err = stderr(&o);
     assert!(
         err.contains("시행 전 조를 대상으로 하는 결함 정리 1건"),
-        "{err}"
+        "대상이 현행 사본에 없고 시행 전 사본에만 있으면 시행 전 사유다: {err}"
     );
     assert!(
-        !err.contains("거짓이 되는"),
-        "시행 전 사본에만 있는 대상은 시행 전 사유로만 세야 한다: {err}"
+        err.contains("현행 사본에서 명제가 거짓이 되는 결함 정리 1건"),
+        "시행 전 사본이 있는 코드의 거짓 명제는 거짓 명제 사유로 따로 센다: {err}"
     );
 }
 

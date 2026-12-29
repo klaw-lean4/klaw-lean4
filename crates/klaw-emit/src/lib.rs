@@ -2478,11 +2478,15 @@ fn ref_chunk(
             "duplicateArticle" => Some(format!("{}.count {} ≥ 2", i_, g("art")?)),
             _ => None,
         };
-        // 결함 정리 제외 판정(#840 nb-1): 제외 사유를 둘로 가른다(#840 nb-2).
+        // 결함 정리 제외 판정(#840 nb-1, nb-2, 후속 BLK-1): 제외는 그 조 코드에 시행 전 사본이
+        // 있는(`has_future`) 경우에만 한다. 시행 전 사본이 없는 순수 현행 법령의 거짓 A등급 결함
+        // 정리는 제외하지 않고 그대로 방출해 `decide +kernel` 에서 크게 실패하게 둔다(INV-03
+        // 공허 통과 금지: 예전에는 거짓 결함이 주석으로 사라져 emit·빌드가 모두 통과했다).
+        // 제외 사유는 둘로 가른다(#840 nb-2).
         // - `Some(true)` 시행 전 사유: 대상 항·호·목이 현행 사본에 없고 그 코드에 시행 전 사본이 있다.
-        // - `Some(false)` 거짓 명제 사유: 방출될 명제가 방출될 `Laws` 값(=현행 사본 구조)에서 거짓이
-        //   된다(삭제 사본뿐인 조, 이미 현행 사본에 있는 항·호·목을 없다고 하는 결함 등).
-        //   시행 전 사본이 하나도 없어도 이 사유로 제외되므로 경고 문구를 시행 전과 섞지 않는다.
+        // - `Some(false)` 거짓 명제 사유: 시행 전 사본이 있는 코드인데 방출될 명제가 현행 사본
+        //   구조(=방출될 `Laws` 값)에서 거짓이 된다(이미 현행 사본에 있는 항·호·목을 없다고 하는
+        //   결함 등). 사유가 시행 전과 다르므로 경고 문구도 섞지 않는다.
         // 어느 쪽이든 정리로 내지 않고 주석으로 남기며 사유별로 건수를 센다. 결함 자체는 faults 입력과
         // findings 에 그대로 남는다.
         let canon0 = |k: &str| -> R<String> {
@@ -2505,7 +2509,7 @@ fn ref_chunk(
             let (p, i, m) = (canon0("dst_para")?, canon0("dst_item")?, canon0("dst_mok")?);
             if has_future && !fault_target_live(kind, live, &p, &i, &m) {
                 Some(true)
-            } else if fault_prop_false(kind, live, any, &p, &i, &m) {
+            } else if has_future && fault_prop_false(kind, live, any, &p, &i, &m) {
                 Some(false)
             } else {
                 None
