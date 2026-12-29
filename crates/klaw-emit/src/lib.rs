@@ -1584,9 +1584,10 @@ fn fault_target_live(kind: &str, live: &[ArtShape], p: &str, i: &str, m: &str) -
 /// `tests/repro_840.rs::future_omitted_para_or_deleted_parent_is_not_explained_boundary_pinned` 가
 /// 양성·음성 대조로 고정한다.
 ///
-/// `!future.is_empty()` 가 시행 전 사본 존재 확인의 단일 진리다(`has_future` 와 같은
-/// `art_temporal_bits` 원천이라 동치 — #1229 NB-2). 이 조건을 빼면 시행 전 사본이 없는 순수 현행
-/// 법령의 거짓 결함(예: 살아 있는 항을 없다고 하는 `danglingPara`)이 제외된다.
+/// `future.iter().any(...)` 가 시행 전 사본 존재 확인과 사본별 성립 판정의 단일 진리다(`has_future` 와
+/// 같은 `art_temporal_bits` 원천이라 빈 슬라이스면 `false` — #1229 NB-2, #1230 NB-1). 합산 슬라이스가
+/// 아니라 개별 시행 전 사본(`std::slice::from_ref(sh)`) 단위로 판정하므로, 단계별 시행 전 사본이 여럿일 때
+/// 다른 시행 전 사본의 생존 항·호·목이 유효한 설명을 가리지 않고 두 비설명 사본의 교차 전제 합성도 일어나지 않는다.
 fn fault_explained_by_future(
     kind: &str,
     future: &[ArtShape],
@@ -1595,7 +1596,9 @@ fn fault_explained_by_future(
     i: &str,
     m: &str,
 ) -> bool {
-    !future.is_empty() && !fault_prop_false(kind, future, any, p, i, m)
+    future
+        .iter()
+        .any(|sh| !fault_prop_false(kind, std::slice::from_ref(sh), any, p, i, m))
 }
 
 /// `Ref.sort_key` 한 칸(정규형 자연수 글자)을 Nat 글자로. 0 은 빈 글자로 들어 있다.
@@ -2517,7 +2520,7 @@ fn ref_chunk(
         // - `Some(false)` 거짓 명제 사유: 방출될 명제가 현행 사본 구조(=방출될 `Laws` 값)에서는
         //   거짓이지만 시행 전 사본을 현행으로 볼 때 명제 전체(양성 전제 포함)가 성립한다(시행 전
         //   사본에서 삭제되는 항·호·목을 가리키는 결함 등). 시행 전 사본 존재 확인은 여기서
-        //   `fault_explained_by_future` 의 `!future.is_empty()` 가 단일 진리로 맡는다 — `has_future`
+        //   `fault_explained_by_future` 의 `future.iter().any(...)`(빈 슬라이스면 `false`)가 사본별 판정과 함께 단일 진리로 맡는다 — `has_future`
         //   와 `future` 는 같은 `art_temporal_bits` 원천이라 동치이고, 두 곳에 가드를 겹쳐 두면
         //   동등 변이가 살아남는다(#1229 NB-2). 시행 전 사본이 대상 항을 생략하거나 상위 호·항을
         //   `deleted:true` 로 삭제해 명제의 양성 전제까지 거짓이면 '설명됨'이 아니라 미설명으로 두고
