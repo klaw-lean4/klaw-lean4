@@ -1571,10 +1571,22 @@ fn fault_target_live(kind: &str, live: &[ArtShape], p: &str, i: &str, m: &str) -
 }
 
 /// 시행 전 사본(`future`, 삭제되지 않은 `future` 사본만 모은 구조)을 현행으로 볼 때 결함 명제가
-/// 성립해 혼합 사본 차이로 결함이 설명되는가(#840 후속 NB-3, INV-03).
+/// 성립해 혼합 사본 차이로 결함이 설명되는가(#840 후속 NB-3, #1229 NB-1·NB-2, INV-03).
 /// 현행 사본(`live`)과 시행 전 사본(`future`) 어디에서도 성립하지 않는 거짓 A등급 결함(예: 양쪽
 /// 사본 모두에 살아 있는 항·호·목을 없다거나 삭제됐다고 하는 결함)은 혼합 사본 탓이 아니므로
 /// 제외하지 않고 그대로 방출해 커널(`decide +kernel`)에서 실패하게 둔다.
+///
+/// 경계는 보수적이다(#1229 NB-1): 여기서 '성립'은 방출될 정리의 명제 전체(양성 전제인
+/// `hasPara`·`livePara`·`hasItem`·`hasMok` 까지)가 시행 전 사본을 현행으로 볼 때 참이라는 뜻이다.
+/// 따라서 시행 전 사본이 대상을 목록에서 생략하거나(예: `deletedPara` 의 `hasPara` 전제) 상위
+/// 호·항을 `deleted:true` 로 삭제해(예: `deletedMok` 의 `hasItem` 전제) 명제가 시행 전 사본에서도
+/// 거짓이면 설명되지 않는 것으로 보고 제외하지 않는다. 이 경계는 `crates/klaw-emit/README.md` 와
+/// `tests/repro_840.rs::future_omitted_para_or_deleted_parent_is_not_explained_boundary_pinned` 가
+/// 양성·음성 대조로 고정한다.
+///
+/// `!future.is_empty()` 가 시행 전 사본 존재 확인의 단일 진리다(`has_future` 와 같은
+/// `art_temporal_bits` 원천이라 동치 — #1229 NB-2). 이 조건을 빼면 시행 전 사본이 없는 순수 현행
+/// 법령의 거짓 결함(예: 살아 있는 항을 없다고 하는 `danglingPara`)이 제외된다.
 fn fault_explained_by_future(
     kind: &str,
     future: &[ArtShape],
@@ -2494,17 +2506,23 @@ fn ref_chunk(
             "duplicateArticle" => Some(format!("{}.count {} ≥ 2", i_, g("art")?)),
             _ => None,
         };
-        // 결함 정리 제외 판정(#840 nb-1, nb-2, 후속 BLK-1·NB-3): 제외는 그 조 코드에 시행 전 사본이
-        // 있는(`has_future`) 경우에만 한다. 시행 전 사본이 없는 순수 현행 법령의 거짓 A등급 결함
-        // 정리는 물론, 혼합 사본 코드라도 현행 사본과 시행 전 사본 어디에서도 성립하지 않는 거짓
+        // 결함 정리 제외 판정(#840 nb-1, nb-2, 후속 BLK-1·NB-3, #1229 NB-1·NB-2): 제외는 그 조
+        // 코드에 시행 전 사본이 있는 경우에만 한다. 시행 전 사본이 없는 순수 현행 법령의 거짓 A등급
+        // 결함 정리는 물론, 혼합 사본 코드라도 현행 사본과 시행 전 사본 어디에서도 성립하지 않는 거짓
         // A등급 결함 정리는 제외하지 않고 그대로 방출해 `decide +kernel` 에서 크게 실패하게 둔다
         // (INV-03 공허 통과 금지).
         // 제외 사유는 둘로 가른다(#840 nb-2).
-        // - `Some(true)` 시행 전 사유: 대상 항·호·목이 현행 사본에 없고 그 코드에 시행 전 사본이 있다.
-        // - `Some(false)` 거짓 명제 사유: 시행 전 사본이 있는 코드에서 방출될 명제가 현행 사본
-        //   구조(=방출될 `Laws` 값)에서는 거짓이지만 시행 전 사본을 현행으로 보면 성립한다(시행 전
-        //   사본에서 삭제되는 항·호·목을 가리키는 결함 등). 사유가 시행 전 전용 대상과 다르므로 경고
-        //   문구도 섞지 않는다.
+        // - `Some(true)` 시행 전 사유: 대상 항·호·목이 현행 사본에 없고 그 코드에 시행 전 사본이
+        //   있다(`has_future`).
+        // - `Some(false)` 거짓 명제 사유: 방출될 명제가 현행 사본 구조(=방출될 `Laws` 값)에서는
+        //   거짓이지만 시행 전 사본을 현행으로 볼 때 명제 전체(양성 전제 포함)가 성립한다(시행 전
+        //   사본에서 삭제되는 항·호·목을 가리키는 결함 등). 시행 전 사본 존재 확인은 여기서
+        //   `fault_explained_by_future` 의 `!future.is_empty()` 가 단일 진리로 맡는다 — `has_future`
+        //   와 `future` 는 같은 `art_temporal_bits` 원천이라 동치이고, 두 곳에 가드를 겹쳐 두면
+        //   동등 변이가 살아남는다(#1229 NB-2). 시행 전 사본이 대상 항을 생략하거나 상위 호·항을
+        //   `deleted:true` 로 삭제해 명제의 양성 전제까지 거짓이면 '설명됨'이 아니라 미설명으로 두고
+        //   방출한다(#1229 NB-1 보수적 경계). 사유가 시행 전 전용 대상과 다르므로 경고 문구도 섞지
+        //   않는다.
         // 어느 쪽이든 정리로 내지 않고 주석으로 남기며 사유별로 건수를 센다. 결함 자체는 faults 입력과
         // findings 에 그대로 남는다.
         let canon0 = |k: &str| -> R<String> {
@@ -2528,8 +2546,7 @@ fn ref_chunk(
             let (p, i, m) = (canon0("dst_para")?, canon0("dst_item")?, canon0("dst_mok")?);
             if has_future && !fault_target_live(kind, live, &p, &i, &m) {
                 Some(true)
-            } else if has_future
-                && fault_prop_false(kind, live, any, &p, &i, &m)
+            } else if fault_prop_false(kind, live, any, &p, &i, &m)
                 && fault_explained_by_future(kind, future, any, &p, &i, &m)
             {
                 Some(false)
