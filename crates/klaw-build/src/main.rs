@@ -615,6 +615,13 @@ fn parse_args(argv: &[String]) -> Args {
     if !a.doc.is_empty() && !a.part.is_empty() {
         usage_exit("argument --part: --doc 과 함께 쓸 수 없습니다");
     }
+    // klaw-verify#20: `full` 은 문서군별 기본값(default_no_sem)으로 보조 문서의
+    // 의미 단계를 끄는데, 단일 `all --doc KIND` 는 그 기본값을 적용하지 않아 같은
+    // 코퍼스가 실행 방식에 따라 다른 산출물을 냈다. 단일 실행도 같은 기본값을
+    // 적용해 두 진입점의 no_sem 판정(과 args_sig)을 일치시킨다.
+    if !a.doc.is_empty() && klaw_xml::kdocs::default_no_sem(&a.doc) {
+        a.no_sem = true;
+    }
     a.raw = raw.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --raw"));
     a.out = out.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --out"));
     if a.out.contains(',') {
@@ -14130,6 +14137,40 @@ mod tests {
         assert!(a2.parse_cache_readonly);
         assert_eq!(a1.raw, a2.raw);
         assert_eq!(a1.out, a2.out);
+    }
+
+    #[test]
+    fn issue_20_single_doc_build_applies_default_no_sem() {
+        // klaw-verify#20: full applies default_no_sem(kind) per doc group, but a
+        // single `all --doc KIND` run used to keep sem on for aux kinds, so the
+        // same corpus produced different outputs depending on the entry point.
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(), "tests/samples/sample".into(),
+                "--out".into(), "/tmp/o20".into(),
+            ];
+            argv.extend(extra.iter().map(|v| v.to_string()));
+            parse_args(&argv)
+        };
+        // Positive: every default_no_sem category (aux kinds + eflaw_history)
+        // must turn sem off without an explicit --no-sem, in any arg order.
+        for kind in ["elaw", "oldAndNew", "thdCmp_cite", "lstrm", "delHst", "eflaw_history"] {
+            assert!(klaw_xml::kdocs::default_no_sem(kind), "{kind} fixture must be default_no_sem");
+            assert!(parse(&["--doc", kind]).no_sem, "single --doc {kind} must default to no_sem");
+            assert!(
+                parse(&["--no-sem", "--doc", kind]).no_sem,
+                "explicit --no-sem before --doc {kind} must stay no_sem"
+            );
+        }
+        // Negative: kinds the full build keeps sem on for, and plain law builds,
+        // must not be turned off by the doc default.
+        for kind in ["prec", "detc", "trty", "licbyl", "eflaw_current"] {
+            assert!(!klaw_xml::kdocs::default_no_sem(kind), "{kind} fixture must keep sem");
+            assert!(!parse(&["--doc", kind]).no_sem, "single --doc {kind} must keep sem");
+        }
+        assert!(!parse(&[]).no_sem, "plain law build must keep sem");
+        assert!(parse(&["--no-sem"]).no_sem, "explicit --no-sem must still work");
     }
 
     #[test]
