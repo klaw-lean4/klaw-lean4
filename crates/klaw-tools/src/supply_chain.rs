@@ -6528,14 +6528,11 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
                     let default_facets_ok = emit_arrays_norm
                         .get_mut("lean_lib")
                         .and_then(|libs| libs.first_mut())
-                        .map(|lib| {
-                            match lib.remove("defaultFacets") {
-                                None => true,
-                                Some(TomlVal::Array(items)) => {
-                                    items.len() == 1 && val_str(&items[0]) == Some("leanArts")
-                                }
-                                Some(_) => false,
+                        .map(|lib| match lib.remove("defaultFacets") {
+                            Some(TomlVal::Array(items)) => {
+                                items.len() == 1 && val_str(&items[0]) == Some("leanArts")
                             }
+                            None | Some(_) => false,
                         })
                         .unwrap_or(false);
                     if let Some(lean_lib) = lean_arrays_norm
@@ -10451,24 +10448,73 @@ mod tests {
     fn inv10_issue921_lake_toolchain_tag_shadow_and_packages_pinning() {
         let tree = valid_tree("lake_tc_pkgs_921");
 
-        // 음성 대조 1: 가변 채널·접두사 누락·프리릴리스·다중 줄 툴체인 거부.
+        // 음성 대조 1: 가변 채널·접두사 누락·프리릴리스·2/4분절·빈 분절·선행 0·다중 줄 툴체인은
+        // parity 비교로 우회 통과하지 못하고 태그 형식 검증 자체("정확 릴리스 태그 1줄")에서 거부되어야 한다.
+        for pos_tc in [
+            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v0.0.0",
+            "leanprover/lean4:v10.20.300",
+        ] {
+            assert!(
+                is_pinned_lean_toolchain(pos_tc),
+                "valid pinned toolchain {pos_tc:?} must be accepted"
+            );
+        }
         for bad_tc in [
             "v4.35.0\n",
             "leanprover/lean4:stable\n",
             "leanprover/lean4:nightly-2026-01-01\n",
             "leanprover/lean4:v4.35.0-rc1\n",
             "leanprover/lean4:4.35.0\n",
+            "leanprover/lean4:v4.35\n",
+            "leanprover/lean4:v4.35.0.1\n",
+            "leanprover/lean4:v4..0\n",
+            "leanprover/lean4:v.35.0\n",
+            "leanprover/lean4:v4.35.\n",
             "leanprover/lean4:v04.35.0\n",
+            "leanprover/lean4:v4.035.0\n",
+            "leanprover/lean4:v4.35.00\n",
             "leanprover/lean4:v4.35.0\n\n",
             " leanprover/lean4:v4.35.0\n",
         ] {
             write(&tree.root, "pilot/lean-toolchain", bad_tc);
             let errs = check_root(&tree.root);
             assert!(
-                has_err(&errs, &["pilot/lean-toolchain"]),
-                "bad toolchain {bad_tc:?} must fail: {errs:?}"
+                has_err(&errs, &["pilot/lean-toolchain", "정확 릴리스 태그 1줄"]),
+                "bad toolchain {bad_tc:?} must fail pinned-tag validation: {errs:?}"
             );
         }
+        // 세 곳(lean/, pilot/, klaw-emit TOOLCHAIN)이 동시에 잘못된 태그(v04.35.0, v4.35, v4..0)여도 거부해야 한다.
+        let orig_emit_tc =
+            fs::read_to_string(tree.root.join("crates/klaw-emit/src/lib.rs")).unwrap();
+        for bad_ver in ["v04.35.0", "v4.35", "v4..0"] {
+            let tc_line = format!("leanprover/lean4:{bad_ver}\n");
+            write(&tree.root, "lean/lean-toolchain", &tc_line);
+            write(&tree.root, "pilot/lean-toolchain", &tc_line);
+            write(
+                &tree.root,
+                "crates/klaw-emit/src/lib.rs",
+                &orig_emit_tc.replace("v4.35.0", bad_ver),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["lean/lean-toolchain", "정확 릴리스 태그 1줄"])
+                    && has_err(&errs, &["pilot/lean-toolchain", "정확 릴리스 태그 1줄"]),
+                "3-way simultaneous bad semver {bad_ver:?} must still fail: {errs:?}"
+            );
+        }
+        write(
+            &tree.root,
+            "lean/lean-toolchain",
+            "leanprover/lean4:v4.35.0\n",
+        );
+        write(
+            &tree.root,
+            "pilot/lean-toolchain",
+            "leanprover/lean4:v4.35.0\n",
+        );
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &orig_emit_tc);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
         // 음성 대조 2: lean/ 과 pilot/ 의 버전 불일치 거부.
         write(&tree.root, "pilot/lean-toolchain", "leanprover/lean4:v4.34.0\n");
@@ -10561,7 +10607,7 @@ mod tests {
             &["crates/klaw-emit/src/lib.rs", "TOOLCHAIN"]
         ));
 
-        // 음성 대조 3: klaw-emit LAKEFILE 의 허용되지 않은 타깃 발산 거부.
+        // 음성 대조 3: klaw-emit LAKEFILE 의 허용되지 않은 타깃 발산 및 defaultFacets 누락 거부.
         write(
             &tree.root,
             "crates/klaw-emit/src/lib.rs",
@@ -10571,9 +10617,31 @@ mod tests {
             &check_root(&tree.root),
             &["crates/klaw-emit/src/lib.rs", "LAKEFILE"]
         ));
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &orig_emit.replace("\\ndefaultFacets = [\\\"leanArts\\\"]", ""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs,
+                &["crates/klaw-emit/src/lib.rs", "LAKEFILE", "defaultFacets"]
+            ),
+            "emit LAKEFILE missing defaultFacets must fail: {errs:?}"
+        );
 
-        // 양성 복원
+        // 양성 복원 + lean/lakefile.toml 의 선택적 defaultFacets = ["leanArts"] 양성 대조
         write(&tree.root, "crates/klaw-emit/src/lib.rs", &orig_emit);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        let orig_lean_lf = fs::read_to_string(tree.root.join("lean/lakefile.toml")).unwrap();
+        write(
+            &tree.root,
+            "lean/lakefile.toml",
+            &format!("{orig_lean_lf}defaultFacets = [\"leanArts\"]\n"),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        write(&tree.root, "lean/lakefile.toml", &orig_lean_lf);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
 
         // 음성 대조 4: 필수 디렉터리(crates/klaw-emit/, crates/klaw-emit/src, pilot/) 삭제·이름 변경·비디렉터리 치환은
