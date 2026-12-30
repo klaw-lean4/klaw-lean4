@@ -4843,11 +4843,15 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                                 errs.push(format!(
                                     ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{ut}` 은 허용되지 않음 (allowlist: minor, patch; major 금지)"
                                 ));
-                            } else {
-                                ent.group_update_types
-                                    .entry(gname.clone())
-                                    .or_default()
-                                    .insert(ut.to_string());
+                            } else if !ent
+                                .group_update_types
+                                .entry(gname.clone())
+                                .or_default()
+                                .insert(ut.to_string())
+                            {
+                                errs.push(format!(
+                                    ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{ut}` 은 중복 허용되지 않음"
+                                ));
                             }
                         }
                         Err(e) => errs.push(format!(
@@ -4882,6 +4886,10 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                                         if !DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES.contains(&name) {
                                             errs.push(format!(
                                                 ".github/dependabot.yml:{line_no}: `ignore.dependency-name` 값 `{name}` 은 허용되지 않음 (allowlist: klaw-*, ksem-*)"
+                                            ));
+                                        } else if ent.ignore_dependencies.iter().any(|d| d == name) {
+                                            errs.push(format!(
+                                                ".github/dependabot.yml:{line_no}: `ignore.dependency-name` 값 `{name}` 은 중복 허용되지 않음"
                                             ));
                                         } else {
                                             ent.ignore_dependencies.push(name.to_string());
@@ -5143,8 +5151,10 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                                         errs.push(format!(
                                             ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{item}` 은 허용되지 않음 (allowlist: minor, patch; major 금지)"
                                         ));
-                                    } else {
-                                        set.insert(item);
+                                    } else if !set.insert(item.clone()) {
+                                        errs.push(format!(
+                                            ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{item}` 은 중복 허용되지 않음"
+                                        ));
                                     }
                                 }
                             }
@@ -9306,6 +9316,24 @@ mod tests {
                 ),
                 "중복 키 `day`",
             ),
+            (
+                "duplicate block update-types item",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types:\n          - \"minor\"\n          - \"minor\"\n",
+                    1,
+                ),
+                "update-types` 값 `minor` 은 중복",
+            ),
+            (
+                "duplicate flow update-types item",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types: [\"minor\", \"minor\"]\n",
+                    1,
+                ),
+                "update-types` 값 `minor` 은 중복",
+            ),
         ];
         for (label, mutated, needle) in bad_cases {
             assert_ne!(mutated.as_str(), extended, "allowlist NEG `{label}` no-op");
@@ -9319,6 +9347,57 @@ mod tests {
 
         write(&tree.root, ".github/dependabot.yml", extended);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_spec45_dependabot_ignore_duplicate_rejected() {
+        let tree = valid_tree("dep_ignore_dup_spec45");
+        let extended: &str = concat!(
+            "version: 2\n",
+            "updates:\n",
+            "  - package-ecosystem: \"cargo\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n",
+            "    groups:\n",
+            "      rustcrypto-digest:\n",
+            "        patterns:\n",
+            "          - \"sha2\"\n",
+            "          - \"md-5\"\n",
+            "    ignore:\n",
+            "      - dependency-name: \"klaw-*\"\n",
+            "      - dependency-name: \"klaw-*\"\n",
+            "  - package-ecosystem: \"github-actions\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"ci(deps)\"\n",
+            "    groups:\n",
+            "      codeql-action:\n",
+            "        patterns:\n",
+            "          - \"github/codeql-action/*\"\n",
+            "  - package-ecosystem: \"docker\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n"
+        );
+        write(&tree.root, ".github/dependabot.yml", extended);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["ignore.dependency-name", "klaw-*", "중복"]),
+            "duplicate ignore.dependency-name must fail closed: {errs:?}"
+        );
     }
 
     #[test]
