@@ -4596,6 +4596,33 @@ fn check_workflows_and_dockerfiles(root: &Path, errs: &mut Vec<String>) {
     }
 }
 
+// klaw-spec#45 allowlist extension (parity with klaw-gov supply-chain-check).
+const DEPENDABOT_ALLOWED_DAYS: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+const DEPENDABOT_ALLOWED_UPDATE_TYPES: &[&str] = &["minor", "patch"];
+const DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES: &[&str] = &["klaw-*", "ksem-*"];
+const DEPENDABOT_ALLOWED_TIMEZONES: &[&str] = &["Asia/Seoul"];
+
+fn is_valid_schedule_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return false;
+    }
+    if !b[..2].iter().all(u8::is_ascii_digit) || !b[3..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let hh = u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0');
+    let mm = u32::from(b[3] - b'0') * 10 + u32::from(b[4] - b'0');
+    hh <= 23 && mm <= 59
+}
+
 #[derive(Default)]
 struct DependabotEntry {
     ecosystem: String,
@@ -4606,6 +4633,8 @@ struct DependabotEntry {
     seen_schedule_keys: BTreeSet<String>,
     seen_commit_msg_keys: BTreeSet<String>,
     groups: BTreeMap<String, BTreeSet<String>>,
+    group_update_types: BTreeMap<String, BTreeSet<String>>,
+    ignore_dependencies: Vec<String>,
     seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -4665,6 +4694,10 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
     let mut cur_group: Option<(String, usize)> = None;
     let mut in_patterns = false;
     let mut patterns_indent = 0usize;
+    let mut in_update_types = false;
+    let mut update_types_indent = 0usize;
+    let mut in_ignore = false;
+    let mut ignore_indent = 0usize;
     let mut entry_dash_indent: Option<usize> = None;
     let mut in_commit_message = false;
     let mut commit_message_indent = 0usize;
@@ -4710,6 +4743,8 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             in_groups = false;
             cur_group = None;
             in_patterns = false;
+            in_update_types = false;
+            in_ignore = false;
             in_commit_message = false;
             entry_dash_indent = None;
             let Some((k, v)) = split_yaml_kv(trimmed) else {
@@ -4799,6 +4834,80 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                 }
                 continue;
             }
+            if in_update_types && indent >= update_types_indent {
+                if let (Some(ent), Some((gname, _))) = (entries.last_mut(), cur_group.as_ref()) {
+                    match unquote_yaml_scalar(item) {
+                        Ok(ut) => {
+                            let ut = ut.trim();
+                            if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&ut) {
+                                errs.push(format!(
+                                    ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{ut}` 은 허용되지 않음 (allowlist: minor, patch; major 금지)"
+                                ));
+                            } else if !ent
+                                .group_update_types
+                                .entry(gname.clone())
+                                .or_default()
+                                .insert(ut.to_string())
+                            {
+                                errs.push(format!(
+                                    ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{ut}` 은 중복 허용되지 않음"
+                                ));
+                            }
+                        }
+                        Err(e) => errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `update-types` 항목 파싱 실패: {e}"
+                        )),
+                    }
+                }
+                continue;
+            }
+            if in_ignore && indent > ignore_indent {
+                if let Some(ent) = entries.last_mut() {
+                    match split_yaml_kv(item) {
+                        Some((k, v)) => {
+                            let key = match unquote_yaml_scalar(k) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    errs.push(format!(
+                                        ".github/dependabot.yml:{line_no}: 키 파싱 실패: {e}"
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let key = key.trim();
+                            if key != "dependency-name" {
+                                errs.push(format!(
+                                    ".github/dependabot.yml:{line_no}: `ignore` 항목에 허용되지 않은 키 `{key}` (allowlist: dependency-name)"
+                                ));
+                            } else {
+                                match unquote_yaml_scalar(v) {
+                                    Ok(name) => {
+                                        let name = name.trim();
+                                        if !DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES.contains(&name) {
+                                            errs.push(format!(
+                                                ".github/dependabot.yml:{line_no}: `ignore.dependency-name` 값 `{name}` 은 허용되지 않음 (allowlist: klaw-*, ksem-*)"
+                                            ));
+                                        } else if ent.ignore_dependencies.iter().any(|d| d == name) {
+                                            errs.push(format!(
+                                                ".github/dependabot.yml:{line_no}: `ignore.dependency-name` 값 `{name}` 은 중복 허용되지 않음"
+                                            ));
+                                        } else {
+                                            ent.ignore_dependencies.push(name.to_string());
+                                        }
+                                    }
+                                    Err(e) => errs.push(format!(
+                                        ".github/dependabot.yml:{line_no}: 값 파싱 실패: {e}"
+                                    )),
+                                }
+                            }
+                        }
+                        None => errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `ignore` 항목은 `- dependency-name: ...` 형식이어야 함: `{trimmed}`"
+                        )),
+                    }
+                }
+                continue;
+            }
             if let Some((k, v)) = split_yaml_kv(item) {
                 let key = match unquote_yaml_scalar(k) {
                     Ok(s) => s,
@@ -4831,6 +4940,8 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     in_groups = false;
                     cur_group = None;
                     in_patterns = false;
+                    in_update_types = false;
+                    in_ignore = false;
                     in_commit_message = false;
                     continue;
                 }
@@ -4843,6 +4954,9 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
 
         if in_patterns && indent <= patterns_indent {
             in_patterns = false;
+        }
+        if in_update_types && indent <= update_types_indent {
+            in_update_types = false;
         }
         if let Some((_, g_indent)) = cur_group {
             if indent <= g_indent {
@@ -4857,6 +4971,17 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
         }
         if in_commit_message && indent <= commit_message_indent {
             in_commit_message = false;
+        }
+        if in_ignore && indent <= ignore_indent {
+            in_ignore = false;
+        }
+        if in_ignore && indent > ignore_indent {
+            // `ignore` 목록 항목에 이어지는 추가 키(예: `versions`, `update-types`)는
+            // 공급망 핀 고정을 약화하므로 `dependency-name` 외의 키를 전부 거부한다.
+            errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `ignore` 항목에는 `- dependency-name: ...` 단일 키만 허용됨(추가 키 거부): `{trimmed}`"
+            ));
+            continue;
         }
 
         let Some(ent) = entries.last_mut() else {
@@ -4905,10 +5030,32 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     continue;
                 }
             };
+            let val = val.trim().to_string();
             match key {
-                "interval" => ent.interval = val.trim().to_string(),
+                "interval" => ent.interval = val,
+                "day" => {
+                    if !DEPENDABOT_ALLOWED_DAYS.contains(&val.as_str()) {
+                        errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `schedule.day` 값 `{val}` 은 허용되지 않음 (allowlist: monday, tuesday, wednesday, thursday, friday, saturday, sunday)"
+                        ));
+                    }
+                }
+                "time" => {
+                    if !is_valid_schedule_time(&val) {
+                        errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `schedule.time` 값 `{val}` 은 24시간 `HH:MM` 형식이어야 함 (00:00~23:59, 정확히 2자리:2자리)"
+                        ));
+                    }
+                }
+                "timezone" => {
+                    if !DEPENDABOT_ALLOWED_TIMEZONES.contains(&val.as_str()) {
+                        errs.push(format!(
+                            ".github/dependabot.yml:{line_no}: `schedule.timezone` 값 `{val}` 은 허용되지 않음 (allowlist: Asia/Seoul)"
+                        ));
+                    }
+                }
                 other => errs.push(format!(
-                    ".github/dependabot.yml:{line_no}: `schedule` 에 허용되지 않은 키 `{other}` (allowlist: interval)"
+                    ".github/dependabot.yml:{line_no}: `schedule` 에 허용되지 않은 키 `{other}` (allowlist: interval, day, time, timezone)"
                 )),
             }
             continue;
@@ -4991,9 +5138,37 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                             )),
                         }
                     }
+                } else if key == "update-types" {
+                    if val_raw.is_empty() {
+                        in_update_types = true;
+                        update_types_indent = indent;
+                    } else {
+                        match parse_yaml_flow_sequence(val_raw) {
+                            Ok(items) if !items.is_empty() => {
+                                let set = ent.group_update_types.entry(gname.clone()).or_default();
+                                for item in items {
+                                    if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&item.as_str()) {
+                                        errs.push(format!(
+                                            ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{item}` 은 허용되지 않음 (allowlist: minor, patch; major 금지)"
+                                        ));
+                                    } else if !set.insert(item.clone()) {
+                                        errs.push(format!(
+                                            ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 값 `{item}` 은 중복 허용되지 않음"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(_) => errs.push(format!(
+                                ".github/dependabot.yml:{line_no}: `groups.{gname}.update-types` 흐름 시퀀스가 비어 있음"
+                            )),
+                            Err(e) => errs.push(format!(
+                                ".github/dependabot.yml:{line_no}: `update-types` 흐름 시퀀스 파싱 실패: {e}"
+                            )),
+                        }
+                    }
                 } else {
                     errs.push(format!(
-                        ".github/dependabot.yml:{line_no}: `groups.{gname}` 에 허용되지 않은 키 `{key}` (allowlist: patterns)"
+                        ".github/dependabot.yml:{line_no}: `groups.{gname}` 에 허용되지 않은 키 `{key}` (allowlist: patterns, update-types)"
                     ));
                 }
             }
@@ -5044,6 +5219,13 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             "commit-message" => errs.push(format!(
                 ".github/dependabot.yml:{line_no}: `commit-message:` 는 블록 매핑이어야 함 (`{val_raw}`)"
             )),
+            "ignore" if val_raw.is_empty() => {
+                in_ignore = true;
+                ignore_indent = indent;
+            }
+            "ignore" => errs.push(format!(
+                ".github/dependabot.yml:{line_no}: `ignore:` 는 블록 목록이어야 함 (`{val_raw}`)"
+            )),
             "open-pull-requests-limit" => {
                 if val.is_empty() || !matches!(val.parse::<u32>(), Ok(1..=10)) {
                     errs.push(format!(
@@ -5052,7 +5234,7 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                 }
             }
             other => errs.push(format!(
-                ".github/dependabot.yml:{line_no}: updates 항목에 허용되지 않은 키 `{other}` (allowlist: package-ecosystem, directory, target-branch, schedule, open-pull-requests-limit, commit-message, groups)"
+                ".github/dependabot.yml:{line_no}: updates 항목에 허용되지 않은 키 `{other}` (allowlist: package-ecosystem, directory, target-branch, schedule, open-pull-requests-limit, commit-message, groups, ignore)"
             )),
         }
     }
@@ -5102,6 +5284,16 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     ".github/dependabot.yml `{}` 항목의 그룹 `{gname}` 에 비어 있지 않은 `patterns` 가 없음",
                     ent.ecosystem
                 ));
+            }
+        }
+        for (gname, uts) in &ent.group_update_types {
+            for ut in uts {
+                if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&ut.as_str()) {
+                    errs.push(format!(
+                        ".github/dependabot.yml `{}` 항목의 그룹 `{gname}` update-types 값 `{ut}` 은 허용되지 않음 (allowlist: minor, patch)",
+                        ent.ecosystem
+                    ));
+                }
             }
         }
         if ent.ecosystem == "cargo" {
@@ -8904,7 +9096,7 @@ mod tests {
                 "schedule unknown key",
                 base_dep.replacen(
                     "      interval: \"weekly\"\n",
-                    "      interval: \"weekly\"\n      day: \"monday\"\n",
+                    "      interval: \"weekly\"\n      cron: \"* * * * *\"\n",
                     1,
                 ),
                 "`schedule` 에 허용되지 않은 키",
@@ -8922,10 +9114,10 @@ mod tests {
                 "groups unknown key",
                 base_dep.replacen(
                     "        patterns:\n          - \"sha2\"\n",
-                    "        update-types:\n          - \"minor\"\n        patterns:\n          - \"sha2\"\n",
+                    "        exclude-patterns:\n          - \"foo\"\n        patterns:\n          - \"sha2\"\n",
                     1,
                 ),
-                "허용되지 않은 키 `update-types`",
+                "허용되지 않은 키 `exclude-patterns`",
             ),
             (
                 "duplicate target-branch key",
@@ -8965,6 +9157,247 @@ mod tests {
 
         write(&tree.root, ".github/dependabot.yml", base_dep);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_spec45_dependabot_allowlist_extension() {
+        let tree = valid_tree("dep_allowlist_spec45");
+        let extended: &str = concat!(
+            "version: 2\n",
+            "updates:\n",
+            "  - package-ecosystem: \"cargo\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "      day: \"wednesday\"\n",
+            "      time: \"09:00\"\n",
+            "      timezone: \"Asia/Seoul\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n",
+            "    groups:\n",
+            "      rustcrypto-digest:\n",
+            "        patterns:\n",
+            "          - \"sha2\"\n",
+            "          - \"md-5\"\n",
+            "      minor-and-patch:\n",
+            "        patterns:\n",
+            "          - \"*\"\n",
+            "        update-types:\n",
+            "          - \"minor\"\n",
+            "          - \"patch\"\n",
+            "    ignore:\n",
+            "      - dependency-name: \"klaw-*\"\n",
+            "      - dependency-name: \"ksem-*\"\n",
+            "  - package-ecosystem: \"github-actions\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "      day: \"wednesday\"\n",
+            "      time: \"09:00\"\n",
+            "      timezone: \"Asia/Seoul\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"ci(deps)\"\n",
+            "    groups:\n",
+            "      codeql-action:\n",
+            "        patterns:\n",
+            "          - \"github/codeql-action/*\"\n",
+            "      minor-and-patch:\n",
+            "        patterns:\n",
+            "          - \"*\"\n",
+            "        update-types:\n",
+            "          - \"minor\"\n",
+            "          - \"patch\"\n",
+            "  - package-ecosystem: \"docker\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "      day: \"wednesday\"\n",
+            "      time: \"09:00\"\n",
+            "      timezone: \"Asia/Seoul\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n"
+        );
+        write(&tree.root, ".github/dependabot.yml", extended);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // Positive control: flow-sequence update-types is accepted
+        let flow_ok = extended.replace(
+            "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+            "        update-types: [\"minor\", \"patch\"]\n",
+        );
+        assert_ne!(flow_ok, extended);
+        write(&tree.root, ".github/dependabot.yml", &flow_ok);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        let ignore_block = "    ignore:\n      - dependency-name: \"klaw-*\"\n      - dependency-name: \"ksem-*\"\n";
+        let bad_cases: Vec<(&str, String, &str)> = vec![
+            (
+                "update-types major",
+                extended.replacen("- \"minor\"", "- \"major\"", 1),
+                "update-types` 값 `major`",
+            ),
+            (
+                "flow update-types major",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types: [\"minor\", \"major\"]\n",
+                    1,
+                ),
+                "update-types` 값 `major`",
+            ),
+            (
+                "timezone UTC",
+                extended.replacen("timezone: \"Asia/Seoul\"", "timezone: \"UTC\"", 1),
+                "schedule.timezone",
+            ),
+            (
+                "time not two digit",
+                extended.replacen("time: \"09:00\"", "time: \"9:00\"", 1),
+                "schedule.time",
+            ),
+            (
+                "day uppercase",
+                extended.replacen("day: \"wednesday\"", "day: \"Wednesday\"", 1),
+                "schedule.day",
+            ),
+            (
+                "ignore bad dependency",
+                extended.replacen(
+                    "dependency-name: \"klaw-*\"",
+                    "dependency-name: \"other-*\"",
+                    1,
+                ),
+                "ignore.dependency-name",
+            ),
+            (
+                "ignore extra key",
+                extended.replacen(
+                    "      - dependency-name: \"klaw-*\"\n",
+                    "      - dependency-name: \"klaw-*\"\n        versions: \">=1\"\n",
+                    1,
+                ),
+                "단일 키만 허용됨",
+            ),
+            (
+                "ignore scalar",
+                extended.replacen(ignore_block, "    ignore: \"klaw-*\"\n", 1),
+                "`ignore:` 는 블록 목록",
+            ),
+            (
+                "unknown schedule key",
+                extended.replacen(
+                    "      timezone: \"Asia/Seoul\"\n",
+                    "      timezone: \"Asia/Seoul\"\n      cron: \"* * * * *\"\n",
+                    1,
+                ),
+                "`schedule` 에 허용되지 않은 키 `cron`",
+            ),
+            (
+                "unknown group key",
+                extended.replacen(
+                    "      minor-and-patch:\n",
+                    "      minor-and-patch:\n        exclude-patterns:\n          - \"foo\"\n",
+                    1,
+                ),
+                "허용되지 않은 키 `exclude-patterns`",
+            ),
+            (
+                "duplicate schedule day",
+                extended.replacen(
+                    "      day: \"wednesday\"\n",
+                    "      day: \"wednesday\"\n      day: \"monday\"\n",
+                    1,
+                ),
+                "중복 키 `day`",
+            ),
+            (
+                "duplicate block update-types item",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types:\n          - \"minor\"\n          - \"minor\"\n",
+                    1,
+                ),
+                "update-types` 값 `minor` 은 중복",
+            ),
+            (
+                "duplicate flow update-types item",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types: [\"minor\", \"minor\"]\n",
+                    1,
+                ),
+                "update-types` 값 `minor` 은 중복",
+            ),
+        ];
+        for (label, mutated, needle) in bad_cases {
+            assert_ne!(mutated.as_str(), extended, "allowlist NEG `{label}` no-op");
+            write(&tree.root, ".github/dependabot.yml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[needle]),
+                "allowlist probe `{label}` must fail with `{needle}`: {errs:?}"
+            );
+        }
+
+        write(&tree.root, ".github/dependabot.yml", extended);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_spec45_dependabot_ignore_duplicate_rejected() {
+        let tree = valid_tree("dep_ignore_dup_spec45");
+        let extended: &str = concat!(
+            "version: 2\n",
+            "updates:\n",
+            "  - package-ecosystem: \"cargo\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n",
+            "    groups:\n",
+            "      rustcrypto-digest:\n",
+            "        patterns:\n",
+            "          - \"sha2\"\n",
+            "          - \"md-5\"\n",
+            "    ignore:\n",
+            "      - dependency-name: \"klaw-*\"\n",
+            "      - dependency-name: \"klaw-*\"\n",
+            "  - package-ecosystem: \"github-actions\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"ci(deps)\"\n",
+            "    groups:\n",
+            "      codeql-action:\n",
+            "        patterns:\n",
+            "          - \"github/codeql-action/*\"\n",
+            "  - package-ecosystem: \"docker\"\n",
+            "    directory: \"/\"\n",
+            "    target-branch: \"develop\"\n",
+            "    schedule:\n",
+            "      interval: \"weekly\"\n",
+            "    open-pull-requests-limit: 3\n",
+            "    commit-message:\n",
+            "      prefix: \"chore(deps)\"\n"
+        );
+        write(&tree.root, ".github/dependabot.yml", extended);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["ignore.dependency-name", "klaw-*", "중복"]),
+            "duplicate ignore.dependency-name must fail closed: {errs:?}"
+        );
     }
 
     #[test]
