@@ -344,7 +344,7 @@ dependencies = [
  "flate2",
  "indexmap",
  "klaw-pack",
- "klaw-xml",
+ "klaw-xml 0.1.0 (git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1)",
  "rayon",
  "serde",
  "serde_json",
@@ -357,8 +357,8 @@ name = "klaw-emit"
 version = "0.1.0"
 dependencies = [
  "klaw-norm",
- "klaw-xml",
- "md-5",
+ "klaw-xml 0.1.0 (git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1)",
+ "md-5 0.11.0",
  "rayon",
  "regex",
  "sha2 0.11.3",
@@ -369,7 +369,7 @@ name = "klaw-norm"
 version = "0.1.0"
 source = "git+https://github.com/klaw-lean4/klaw-verify?tag=v0.1.4#f8fb7c6a48e40676f8d0e87fb49cf43138aabe1f"
 dependencies = [
- "klaw-xml",
+ "klaw-xml 0.1.0 (git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.2)",
  "num-bigint 0.5.1",
  "num-integer",
  "num-rational",
@@ -386,7 +386,7 @@ name = "klaw-pack"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "klaw-xml",
+ "klaw-xml 0.1.0 (git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1)",
  "rayon",
  "serde",
  "serde_json",
@@ -411,7 +411,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "klaw-pack",
- "klaw-xml",
+ "klaw-xml 0.1.0 (git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1)",
  "ksem-front",
  "rayon",
  "regex",
@@ -423,15 +423,32 @@ dependencies = [
 [[package]]
 name = "klaw-xml"
 version = "0.1.0"
+source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1#a7d80a264507d6d41f9cc3a501ed2f58f3a134d3"
+dependencies = [
+ "encoding_rs",
+ "klaw-spec",
+ "md-5 0.10.6",
+ "quick-xml 0.37.5",
+ "rayon",
+ "regex",
+ "roxmltree 0.20.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "klaw-xml"
+version = "0.1.0"
 source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.2#56ebb41eae952d42adcde595e48136a0c34a7a93"
 dependencies = [
  "encoding_rs",
  "klaw-spec",
- "md-5",
- "quick-xml",
+ "md-5 0.11.0",
+ "quick-xml 0.42.0",
  "rayon",
  "regex",
- "roxmltree",
+ "roxmltree 0.21.3",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -465,6 +482,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "md-5"
@@ -576,6 +603,15 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
@@ -646,6 +682,12 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "roxmltree"
