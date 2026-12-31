@@ -1,7 +1,7 @@
 {
   "snapshot_date": "2026-12-18",
   "build_status": "completed",
-  "updated_at": "2026-12-28",
+  "updated_at": "2026-12-31",
   "documents": [
     {
       "label": "법령·행정규칙 (law)",
@@ -13,18 +13,18 @@
       "label": "자치법규 (ordin)",
       "count": 168111,
       "coverage": 0.9993,
-      "note": "2026-12-18 스냅샷 확정치"
+      "note": "2026-12-18 스냅샷 확정치 · 최신 빌드 건수 재확인 중"
     },
     {
-      "label": "판례",
+      "label": "판례 (포털 연결)",
       "count": 176102,
-      "note": "포털 배포 세대 기준"
+      "note": "포털 배포 세대 기준 · 판례 메타데이터 138,896건과는 다른 집계"
     }
   ],
   "problems_by_type": [
     {
       "label": "itemJump",
-      "count": 5671
+      "count": 5694
     },
     {
       "label": "danglingArticle",
@@ -40,7 +40,7 @@
     },
     {
       "label": "danglingPara",
-      "count": 3200
+      "count": 3199
     },
     {
       "label": "delegationUnreceived",
@@ -52,7 +52,7 @@
     },
     {
       "label": "deletedArticle",
-      "count": 1407
+      "count": 1408
     },
     {
       "label": "paraJump",
@@ -64,7 +64,7 @@
     },
     {
       "label": "deletedPara",
-      "count": 513
+      "count": 514
     },
     {
       "label": "addendumDangling",
@@ -132,16 +132,16 @@
       "finding": "시행령 제49조 제3호 라목을 인용하지만 제49조 제3호에는 목이 없음"
     }
   ],
-  "source_note": "법제처 공식 원문 스냅샷(2026-12-18) 집계. 빌드 완료·승격 시 structural findings를 자동 집계한다.",
+  "source_note": "법제처 공식 원문 스냅샷(2026-12-18) 집계. 2026-12-31 빌드 완료·포털 승격 완료 기준이며, 자치법규 건수는 재확인 중이라 기존 확정치를 유지한다.",
   "findings_summary": {
-    "total": 27185,
-    "laws_with_findings": 7167,
+    "total": 27209,
+    "laws_with_findings": 7177,
     "by_grade": {
-      "A": 17999,
-      "M": 9186
+      "A": 18000,
+      "M": 9209
     },
-    "dangling_total": 15018,
-    "deleted_total": 2487,
+    "dangling_total": 15017,
+    "deleted_total": 2489,
     "caveat": "탐지 단위 기준 집계다. 범위 인용은 단위별로 펼쳐져 건수가 부풀 수 있고, 구법·부칙 경과규정 인용처럼 맥락상 정상인 인용도 포함될 수 있다. 법률적 판단이 아니라 탐지 결과의 집계다.",
     "citation_edges": 2414
   },
