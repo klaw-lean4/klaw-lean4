@@ -181,7 +181,7 @@ fn parse_front_matter(text: &str) -> Result<Option<(HashMap<String, FmVal>, Stri
 
 fn valid_date(s: &str) -> bool {
     Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap().is_match(s)
-        && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+        && crate::datetime::parse_date(s).is_some()
 }
 
 fn valid_basis_commit(s: &str) -> bool {

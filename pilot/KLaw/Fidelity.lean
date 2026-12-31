@@ -118,9 +118,18 @@ open Text
 #guard phrasesIn (impeach .replacesAll .byOffice .president) c65_2
 #guard phrasesIn (impeach .replacesAll .byOffice .actingMinister) c65_2
 #guard phrasesIn (impeach .replacesAll .asPresident .actingMinister) c65_2
+#guard phrasesIn (impeach .replacesAll .byOffice .actingPrimeMinister) c65_2
+#guard phrasesIn (impeach .replacesAll .asPresident .actingPrimeMinister) c65_2
 -- 제65조 제2항 본문(일반)과 단서(대통령)의 대상-정족수 짝 확인
 #guard phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .other) c65_2
 #guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .president) c65_2
+-- 권한대행(총리·국무위원)의 두 해석도 본문·단서 짝으로 고정한다
+#guard phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .actingPrimeMinister) c65_2
+#guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .asPresident .actingPrimeMinister) c65_2
+#guard phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .actingMinister) c65_2
+#guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .asPresident .actingMinister) c65_2
+#guard !phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .actingPrimeMinister) c65_2
+#guard !phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .asPresident .actingMinister) c65_2
 
 -- 일부러 틀린 형식화는 걸러진다 (검사가 실제로 무언가를 잡는지 확인하는 음성 대조군)
 #guard !phrasesIn ⟨none, ⟨Frac.majority, .enrolled⟩⟩ c64_3          -- 제명을 과반수로 잘못 옮김

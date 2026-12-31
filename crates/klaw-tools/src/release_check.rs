@@ -1355,7 +1355,7 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
 
 /// 릴리스 날짜의 "오늘"은 실행 환경 시간대와 무관하게 UTC 날짜로 정한다 (#878).
 fn today_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::datetime::format_date(crate::datetime::today_utc())
 }
 
 fn usage() {
@@ -2582,7 +2582,7 @@ mod tests_878 {
         assert!(readme_snapshot(&only_fence).is_err());
         let _ = ok;
         let today = today_iso();
-        assert_eq!(today, chrono::Utc::now().format("%Y-%m-%d").to_string());
+        assert_eq!(today, crate::datetime::format_date(crate::datetime::today_utc()));
     }
 
 

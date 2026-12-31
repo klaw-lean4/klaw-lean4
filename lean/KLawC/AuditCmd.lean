@@ -30,6 +30,16 @@ private def onlyCommentsOrWs : List Char → Bool → Nat → Bool
   | c :: cs, false, 0 => c.isWhitespace && onlyCommentsOrWs cs false 0
   | _ :: cs, _, depth + 1 => onlyCommentsOrWs cs false (depth + 1)
 
+/-- 라이브러리 디렉터리의 실제 경로 접두사. 없으면 `none`. -/
+private def realLibPrefix (lib : System.FilePath) : IO (Option String) := do
+  try
+    let p ← IO.FS.realPath lib
+    let s := p.toString
+    let sep := System.FilePath.pathSeparator.toString
+    pure <| some (if s.endsWith sep then s else s ++ sep)
+  catch _ =>
+    pure none
+
 elab tk:"#audit_axioms" : command => do
   let fm ← getFileMap
   match tk.getPos?, tk.getTailPos? with
@@ -47,14 +57,33 @@ elab tk:"#audit_axioms" : command => do
   -- `Init/Prelude.lean` 같은 그림자 모듈을 두어 접두사를 프로젝트 빌드 디렉터리로 바꿀 수 있고,
   -- 그러면 프로젝트 모듈이 감사에서 빠진다 (#607).
   let sysLibPrefix? : Option String ← do
-    try
-      let lib ← getLibDir (← findSysroot)
-      let p ← IO.FS.realPath lib
-      let s := p.toString
-      let sep := System.FilePath.pathSeparator.toString
-      pure <| some (if s.endsWith sep then s else s ++ sep)
-    catch _ =>
-      pure none
+    -- 지금 실행 중인 컴파일러(`IO.appPath`, 심볼릭 링크 해소 후 `.../bin/lean`) 위치에서
+    -- 툴체인 라이브러리를 먼저 복원한다. 서브프로세스 호출이 없어 `PATH`·`LEAN_SYSROOT`
+    -- 환경에 흔들리지 않고, 그림자 모듈로 접두사를 바꿀 수 없어 위 주석의 보호가 유지된다.
+    let fromApp : IO (Option String) := do
+      try
+        let app ← IO.FS.realPath (← IO.appPath)
+        match app.parent with
+        | some binDir =>
+          match binDir.parent with
+          | some root => realLibPrefix (root / "lib" / "lean")
+          | none => pure none
+        | none => pure none
+      catch _ =>
+        pure none
+    match ← fromApp with
+    | some pfx => pure (some pfx)
+    | none =>
+      -- 실행 파일이 프록시(elan 등)라 라이브러리를 못 찾으면 `findSysroot` 로 폴백한다.
+      -- `findSysroot` 는 `PATH` 의 `lean` 서브프로세스를 실행할 수 있어 예외까지 감싼다.
+      try
+        realLibPrefix (← getLibDir (← findSysroot))
+      catch _ =>
+        pure none
+  -- 접두사를 못 찾으면 표준 모듈을 프로젝트 모듈로 오인해 감사 전체가 거짓 실패한다.
+  -- 조용히 진행하지 않고 원인을 밝혀 실패한다.
+  let some sysLibPrefix := sysLibPrefix?
+    | throwError "axiom audit FAILED: cannot locate toolchain library directory"
   let env ← getEnv
   let allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
   let mut n : Nat := 0
@@ -65,14 +94,11 @@ elab tk:"#audit_axioms" : command => do
     let modName := env.header.moduleNames[i]
     let root := modName.getRoot
     let isStdMod ← if root == `Init || root == `Std || root == `Lean then do
-      match sysLibPrefix? with
-      | none => pure false
-      | some pfx =>
-        try
-          let pMod ← IO.FS.realPath (← Lean.findOLean modName)
-          pure (pMod.toString.startsWith pfx)
-        catch _ =>
-          pure false
+      try
+        let pMod ← IO.FS.realPath (← Lean.findOLean modName)
+        pure (pMod.toString.startsWith sysLibPrefix)
+      catch _ =>
+        pure false
     else
       pure false
     if !isStdMod then

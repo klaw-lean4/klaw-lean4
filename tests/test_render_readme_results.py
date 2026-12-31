@@ -819,17 +819,44 @@ def test_consistency_snapshot_pairs():
             and "old" not in text,
         )
 
-    # (2) completed: 날짜 불일치 → 실패, 두 날짜 병기, README 그대로(음성)
+    # (2) completed: AUTO_KPI보다 새 스냅샷 → 통과(양성, #1203).
+    # 각 구간이 기준일을 명시하므로 수치 차이는 스냅샷 차이로 설명된다.
     with tempfile.TemporaryDirectory() as td:
-        bad = {**DONE_MATCH, "snapshot_date": "2026-12-10"}
+        newer = {
+            **DONE_MATCH,
+            "snapshot_date": "2026-12-18",
+            "documents": RUNNING_DOCS,
+        }
+        r, text = _run_render_with_kpi(Path(td), newer)
+        check(
+            "consistency-completed-newer-snapshot-accepted",
+            r.returncode == 0
+            and "2026-12-18" in text
+            and "| 법령·행정규칙 (law) | 21 |" in text
+            and "old" not in text,
+        )
+
+    # (2b) completed: AUTO_KPI보다 오래된 스냅샷 → 실패, 두 날짜 병기, README 그대로(음성)
+    with tempfile.TemporaryDirectory() as td:
+        bad = {**DONE_MATCH, "snapshot_date": "2026-12-08"}
         r, text = _run_render_with_kpi(Path(td), bad)
         check(
-            "consistency-completed-date-mismatch-rejected",
+            "consistency-completed-stale-snapshot-rejected",
             r.returncode != 0
-            and "2026-12-10" in r.stderr
+            and "2026-12-08" in r.stderr
             and "2026-12-09" in r.stderr,
         )
-        check("consistency-completed-date-mismatch-untouched", "old" in text)
+        check("consistency-completed-stale-snapshot-untouched", "old" in text)
+
+    # (2c) completed: 새 스냅샷이어도 AUTO_KPI 법령 수 HTML이 깨지면 거부(음성, INV-03)
+    with tempfile.TemporaryDirectory() as td:
+        broken = KPI_README.replace("법령·행정규칙 20 + 자치법규 10", "법령 수 미상")
+        newer = {**DONE_MATCH, "snapshot_date": "2026-12-18", "documents": RUNNING_DOCS}
+        r, text = _run_render_text(Path(td), broken, newer)
+        check(
+            "consistency-completed-newer-broken-kpi-rejected",
+            r.returncode != 0 and "old" in text,
+        )
 
     # (3) completed: law 수치 불일치 → 실패(음성)
     with tempfile.TemporaryDirectory() as td:
@@ -1136,6 +1163,19 @@ def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_mark
         )
 
 
+
+def test_findings_summary_renders_grade_and_citation_edges():
+    m = {**BASE, "findings_summary": {"total": 27185, "laws_with_findings": 7167,
+        "dangling_total": 15018, "deleted_total": 2487,
+        "by_grade": {"M": 9186, "A": 17999}, "citation_edges": 2414}}
+    out = render_mod.render(m)
+    check("summary-grade-rendered", "grade A 17,999건, grade M 9,186건" in out)
+    check("summary-citation-edges-rendered", "인용 간선 2,414건" in out)
+    m2 = {**BASE, "findings_summary": {"total": 1, "laws_with_findings": 1,
+        "dangling_total": 0, "deleted_total": 0}}
+    out2 = render_mod.render(m2)
+    check("summary-no-grade-no-fabrication", "grade" not in out2 and "인용 간선" not in out2)
+
 if __name__ == "__main__":
     test_render_tables()
     test_idempotent_and_outside_unchanged()
@@ -1149,6 +1189,7 @@ if __name__ == "__main__":
     test_workflow_pr_create_fail_closed_guard_mutations()
     test_consistency_snapshot_pairs()
     test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers()
+    test_findings_summary_renders_grade_and_citation_edges()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)

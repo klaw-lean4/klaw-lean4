@@ -134,8 +134,10 @@ def Basis.isNational : Basis → Bool
   | .enrolled | .present => false
 
 /-- 집계가 말이 되는가 — 규칙 `r` 이 참조하는 기준으로 판정한다:
-항상 `찬성 ≤ 출석(투표자)` 이며, 국민투표 기준(`.electorate`/`.voters`)을 쓰면 `투표자 ≤ 선거권자`,
-국회 기준(`.enrolled`/`.present`)을 쓰면 `출석 ≤ 재적` 을 요구한다.
+항상 `찬성 ≤ 투표자` 이며, 국민투표 기준(`.electorate`/`.voters`)을 쓰면 `투표자 ≤ 선거권자`,
+국회 기준(`.enrolled`/`.present`)을 쓰면 `투표자 ≤ 출석 ≤ 재적` 을 요구한다.
+순수 국민투표 규칙에서는 재석 `present` 가 의미 없는 자리이므로 검사하지 않는다
+(국민투표 집계를 `present = 0, voters? = some 투표자` 로 적어도 된다).
 국회 표결에 선거권자 값이 잘못 들어가도 규칙이 쓰지 않는 기준이므로 재적 검사는 그대로 남는다. -/
 def VoteRule.saneFor (r : VoteRule) (t : Tally) : Bool :=
   let usesNat := r.approve.basis.isNational ||
@@ -143,7 +145,7 @@ def VoteRule.saneFor (r : VoteRule) (t : Tally) : Bool :=
   let usesEnr := !r.approve.basis.isNational ||
     match r.attend with | some a => !a.basis.isNational | none => false
   decide (t.yes ≤ t.voters) &&
-  decide (t.voters ≤ t.present) &&
+  (!usesEnr || decide (t.voters ≤ t.present)) &&
   (!usesNat || decide (t.voters ≤ t.electorate)) &&
   (!usesEnr || decide (t.present ≤ t.enrolled))
 
@@ -184,6 +186,7 @@ inductive Outcome where
   | passed     -- 가결
   | rejected   -- 부결
   | void       -- (투표) 불성립
+  | invalid    -- 불가능한 집계(찬성 > 투표자 등): 부결·불성립 어느 쪽도 아니다
   deriving DecidableEq, Repr
 
 /-- 가결되지 않은 표결을 무엇으로 볼 것인가: 텍스트가 정하지 않은 부분이라 해석으로 남긴다. -/
@@ -198,6 +201,7 @@ inductive FailReading where
   deriving DecidableEq, Repr
 
 def outcome (rd : FailReading) (r : VoteRule) (t : Tally) : Outcome :=
+  if !r.saneFor t then .invalid else
   if r.passes t then .passed else
   match rd with
   | .allRejected => .rejected
@@ -208,9 +212,11 @@ def outcome (rd : FailReading) (r : VoteRule) (t : Tally) : Outcome :=
 theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
     outcome .attendVoid r t = .void → outcome .needVoid r t = .void := by
   unfold outcome
-  by_cases hp : r.passes t
-  · simp [hp]
-  · by_cases ha : r.attendOk t <;> simp [hp, ha]
+  by_cases hs : r.saneFor t
+  · by_cases hp : r.passes t
+    · simp [hs, hp]
+    · by_cases ha : r.attendOk t <;> simp [hs, hp, ha]
+  · simp [hs]
 
 -- 경계 검증: 불가능한 집계는 가결되지 않으며, 규칙이 쓰는 기준(`saneFor`)으로 정합성을 판정한다
 #guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0, none⟩
@@ -242,5 +248,14 @@ theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
 #guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100, some 50⟩
 -- 불가능한 투표 수(투표 210 > 재석 200)는 가결되지 않음
 #guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 200, 101, 0, some 210⟩
+-- 국민투표 집계의 자연스러운 인코딩: 재석 자리는 0, 투표자는 `voters?` 에 적는다
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 0, 50, 100, some 80⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 0, 50, 100, some 40⟩
+-- 불가능한 집계(찬성 150 > 투표 140)는 부결이 아니라 `invalid` 다. 일사부재의 같은 후속 판단이
+-- 불가능한 집계를 실제 부결로 오인하지 않게 한다
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 150, 0, some 140⟩ == .invalid
+#guard outcome .allRejected ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 150, 0, some 140⟩ == .invalid
+-- 대조: 가능한 집계의 부결은 그대로 부결이다
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 90, 0, some 140⟩ == .rejected
 
 end KLaw

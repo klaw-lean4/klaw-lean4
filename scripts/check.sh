@@ -310,6 +310,8 @@ echo "[check] 4f. python3 tests/test_repos_bump.py"
 python3 tests/test_repos_bump.py
 echo "[check] 4g. python3 tests/test_aggregate_findings.py"
 python3 tests/test_aggregate_findings.py
+echo "[check] 4h. python3 scripts/test_remote_build_worker.py"
+python3 scripts/test_remote_build_worker.py
 
 echo "[check] 5. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
@@ -329,6 +331,20 @@ fi
 
 echo "[check] 7. supply-chain-check (매니페스트·잠금 고정, #921)"
 cargo run --locked --quiet --bin klaw-tools -- supply-chain-check --root .
+
+echo "[check] 7b. license-notices (크레이트 라이선스 고지 생성, #921)"
+notices_tmp="$(mktemp)"
+if [ -z "$notices_tmp" ] || [ ! -f "$notices_tmp" ]; then
+  echo "ERROR: license-notices 임시 파일 생성 실패" >&2
+  exit 1
+fi
+cargo run --locked --quiet --bin klaw-tools -- license-notices --root . --out "$notices_tmp"
+if [ ! -s "$notices_tmp" ] || ! grep -q '^| 패키지 | 버전 | 라이선스 | 출처 |' "$notices_tmp"; then
+  echo "ERROR: license-notices 생성 결과가 비어 있거나 표 형식이 아님" >&2
+  rm -f -- "$notices_tmp"
+  exit 1
+fi
+rm -f -- "$notices_tmp"
 
 echo "[check] 8. bash tests/test_install_pin.sh"
 bash tests/test_install_pin.sh

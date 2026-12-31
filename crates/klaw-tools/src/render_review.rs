@@ -90,9 +90,48 @@ fn md_inline(s: &str) -> String {
 }
 
 fn is_shard_dir(dir: &Path) -> bool {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let b = name.as_bytes();
-    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::ir_metrics::shard_index)
+        .is_some()
+}
+
+/// 같은 부모 아래 같은 번호의 샤드 별칭(`p00`·`p000`) 중 수집에서 뺄 폴더.
+/// 함께 수집하면 같은 발견이 카드로 두 번 나온다 (#870, INV-02).
+fn shard_alias_drops(dirs: &[PathBuf], warnings: &mut Vec<String>) -> HashSet<PathBuf> {
+    let mut by_index: std::collections::BTreeMap<u64, Vec<PathBuf>> = Default::default();
+    for d in dirs {
+        if let Some(idx) = d
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::ir_metrics::shard_index)
+        {
+            by_index.entry(idx).or_default().push(d.clone());
+        }
+    }
+    let mut drops = HashSet::new();
+    for (idx, mut group) in by_index {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort();
+        let canon = crate::ir_metrics::canonical_shard_name(idx);
+        let kept = group
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(canon.as_str()))
+            .cloned();
+        for p in &group {
+            if Some(p) != kept.as_ref() {
+                warnings.push(format!(
+                    "{}번 샤드 별칭 폴더를 수집에서 뺌: {}",
+                    idx,
+                    p.display()
+                ));
+                drops.insert(p.clone());
+            }
+        }
+    }
+    drops
 }
 
 /// 부모 폴더의 `summary.json` 이 샤드 빌드라고 말할 때만 `p00..` 샤드를 수집한다.
@@ -167,15 +206,31 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
     let mut queue: Vec<(PathBuf, usize)> = Vec::new();
     match fs::read_dir(root) {
         Ok(rd) => {
-            for ent in rd.flatten() {
-                let p = ent.path();
+            let top_dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            // 비활성 샤드(상위 summary가 샤드 빌드가 아님을 말함)의 잔재는 어차피 수집하지
+            // 않으므로 별칭 중복 경고도 남기지 않는다 (#870).
+            let shards_on =
+                !top_dirs.iter().any(|p| is_shard_dir(p)) || shards_active(root, warnings);
+            let drops = if shards_on {
+                shard_alias_drops(&top_dirs, warnings)
+            } else {
+                HashSet::new()
+            };
+            for p in top_dirs {
+                if drops.contains(&p) {
+                    continue;
+                }
                 if p.is_dir() {
                     // 최상위에도 하위와 같은 제외 규칙을 적용한다 (#870).
                     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     if name.starts_with('.') || SKIP_DIRS.contains(&name) {
                         continue;
                     }
-                    if is_shard_dir(&p) && !shards_active(root, warnings) {
+                    if is_shard_dir(&p) && !shards_on {
                         continue;
                     }
                     queue.push((p, 1));
@@ -211,7 +266,18 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
         };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
+        let sub_dirs: Vec<PathBuf> = entries.iter().filter(|p| p.is_dir()).cloned().collect();
+        // 비활성 샤드 잔재에서는 어차피 수집하지 않으므로 별칭 중복 경고를 남기지 않는다 (#870).
+        let shards_on = !sub_dirs.iter().any(|p| is_shard_dir(p)) || shards_active(&dir, warnings);
+        let drops = if shards_on {
+            shard_alias_drops(&sub_dirs, warnings)
+        } else {
+            HashSet::new()
+        };
         for p in entries {
+            if drops.contains(&p) {
+                continue;
+            }
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -219,7 +285,7 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
                 if name.starts_with('.') || SKIP_DIRS.contains(&name) {
                     continue;
                 }
-                if is_shard_dir(&p) && !shards_active(&dir, warnings) {
+                if is_shard_dir(&p) && !shards_on {
                     continue;
                 }
                 queue.push((p, depth + 1));
@@ -1189,6 +1255,135 @@ mod tests {
             "{:?}",
             rels(&dir)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn alias_shard_dirs_are_not_collected_twice_870() {
+        let dir = tmp("alias870");
+        let ordin = dir.join("ordin");
+        for shard in ["p00", "p000", "p01"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("faults.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(
+            ordin.join("summary.json"),
+            "{\"shards\": [\"p00\", \"p01\"]}",
+        )
+        .unwrap();
+        let rels: Vec<String> = candidate_files(&dir).into_iter().map(|(r, _)| r).collect();
+        assert!(rels.iter().any(|r| r.contains("p00")), "{rels:?}");
+        assert!(rels.iter().any(|r| r.contains("p01")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("p000")), "{rels:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_shard_dirs_are_excluded_at_root_and_without_canonical_870() {
+        // 루트 단계 별칭 제외: candidate_files 루트 바로 아래의 p00·p000·p01 (#870 NB-1).
+        let root = tmp("alias_root_870");
+        for shard in ["p00", "p000", "p01"] {
+            fs::create_dir_all(root.join(shard)).unwrap();
+            fs::write(root.join(shard).join("faults.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(root.join("summary.json"), r#"{"shards": ["p00", "p01"]}"#).unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&root, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(rels.iter().any(|r| r.starts_with("p00/")), "{rels:?}");
+        assert!(rels.iter().any(|r| r.starts_with("p01/")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("p000")), "{rels:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("p000"), "{warnings:?}");
+        // 루트 단계 비활성 샤드 잔재(`shards: []`, #1219 NB-2): 루트 바로 아래에서도 수집하지 않고
+        // 별칭 경고도 남기지 않으며, 루트 자신의 산출물만 수집한다.
+        fs::write(root.join("summary.json"), r#"{"shards": []}"#).unwrap();
+        fs::write(root.join("faults.jsonl"), "{}
+").unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&root, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(rels, vec!["faults.jsonl".to_string()], "{rels:?}");
+        assert!(
+            warnings.is_empty(),
+            "root-stage inactive shard leftovers must not emit alias warnings: {warnings:?}"
+        );
+        // 루트 단계 비활성 + 정규 표기 없는 별칭만(`p0` + `p000`)일 때도 경고가 0건이어야 한다.
+        fs::remove_dir_all(root.join("p00")).unwrap();
+        fs::remove_dir_all(root.join("p01")).unwrap();
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(root.join("p0/faults.jsonl"), "{}
+").unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&root, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(rels, vec!["faults.jsonl".to_string()], "{rels:?}");
+        assert!(
+            warnings.is_empty(),
+            "root-stage inactive ambiguous aliases must not emit alias warnings: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // 정규 표기 없는 별칭 중복(p0·p000)은 둘 다 제외하고 p01만 남긴다 (#870 NB-2).
+        let dir = tmp("alias_nocanon_870");
+        let ordin = dir.join("ordin");
+        for shard in ["p0", "p000", "p01"] {
+            fs::create_dir_all(ordin.join(shard)).unwrap();
+            fs::write(ordin.join(shard).join("faults.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(
+            ordin.join("summary.json"),
+            r#"{"shards": ["p0", "p000", "p01"]}"#,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&dir, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(rels.iter().any(|r| r.starts_with("ordin/p01/")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.starts_with("ordin/p0/")), "{rels:?}");
+        assert!(
+            !rels.iter().any(|r| r.starts_with("ordin/p000/")),
+            "{rels:?}"
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.ends_with("ordin/p0"))
+                && warnings.iter().any(|w| w.ends_with("ordin/p000")),
+            "{warnings:?}"
+        );
+        // 양성 대조: 별칭이 하나만 남으면(p000 단독) 그 샤드는 수집한다.
+        fs::remove_dir_all(ordin.join("p0")).unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&dir, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(
+            rels.iter().any(|r| r.starts_with("ordin/p000/")),
+            "{rels:?}"
+        );
+        assert!(rels.iter().any(|r| r.starts_with("ordin/p01/")), "{rels:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // 비활성 샤드 잔재(shards: [])에서는 수집하지도, 별칭 경고를 남기지도 않는다 (#870 nit).
+        fs::write(ordin.join("summary.json"), r#"{"shards": []}"#).unwrap();
+        fs::create_dir_all(ordin.join("p00")).unwrap();
+        fs::write(ordin.join("p00/faults.jsonl"), "{}\n").unwrap();
+        let mut warnings = Vec::new();
+        let rels: Vec<String> = candidate_files_warn(&dir, &mut warnings)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(!rels.iter().any(|r| r.contains("/p00/")), "{rels:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

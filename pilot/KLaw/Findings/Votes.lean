@@ -84,9 +84,11 @@ theorem acting_minister_depends :
 /-- 해석이 무엇이든 가결 여부는 같다. -/
 theorem fail_readings_agree_on_pass (rd₁ rd₂ : FailReading) (r : VoteRule) (t : Tally) :
     (outcome rd₁ r t = .passed) ↔ (outcome rd₂ r t = .passed) := by
-  unfold outcome
-  by_cases h : r.passes t <;> simp [h] <;> cases rd₁ <;> cases rd₂ <;> simp <;> split <;> simp <;>
-    split <;> simp
+  by_cases hs : r.saneFor t
+  · by_cases h : r.passes t
+    · simp [outcome, hs, h]
+    · cases rd₁ <;> cases rd₂ <;> by_cases ha : r.attendOk t <;> simp [outcome, hs, h, ha] <;> split <;> simp
+  · simp [outcome, hs]
 
 /-- 국회법 제92조: 같은 회기에 다시 낼 수 없는가. -/
 def barredSameSession : Outcome → Bool

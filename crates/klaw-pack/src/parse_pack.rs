@@ -2623,7 +2623,7 @@ fn ascii_decimal_digits(s: &str) -> String {
         .collect()
 }
 
-/// 동적 필드(file, 조문별 future)를 제거해 원문 결정적 바이트만 남긴다.
+/// 동적 필드(file, 조문별 future, 기준일 파생 expired)를 제거해 원문 결정적 바이트만 남긴다.
 fn remove_key_preserve_order(map: &mut Map<String, Value>, target: &str) {
     if !map.contains_key(target) {
         return;
@@ -2644,6 +2644,8 @@ pub fn strip_dynamic_fields(law: &Value) -> Value {
         // serde_json(preserve_order) 의 Map::remove 는 swap_remove 라 마지막 키를 앞으로 끌어오므로
         // 순서 보존 필터로 제거해야 콜드 파싱과 바이트 0-Diff 가 유지된다.
         remove_key_preserve_order(obj, "file");
+        // expired 는 expiry+기준일 파생이라 팩에 남기면 옛 기준일 판정이 재사용된다 (#20).
+        remove_key_preserve_order(obj, "expired");
         if let Some(arts) = obj.get_mut("articles").and_then(|x| x.as_array_mut()) {
             for art in arts.iter_mut() {
                 if let Some(am) = art.as_object_mut() {
@@ -2655,6 +2657,69 @@ pub fn strip_dynamic_fields(law: &Value) -> Value {
     v
 }
 
+/// `YYYYMMDD` 가 실제 달력 날짜인지 본다 (윤년 포함, INV-06).
+fn valid_ymd8(d: &str) -> bool {
+    if d.len() != 8 || !d.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let y: i64 = d[0..4].parse().unwrap_or(0);
+    let m: u32 = d[4..6].parse().unwrap_or(0);
+    let day: u32 = d[6..8].parse().unwrap_or(0);
+    if y < 1 || !(1..=12).contains(&m) || day < 1 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        [(m - 1) as usize];
+    day <= dim
+}
+
+/// 시행일 값에서 판정에 쓸 `YYYYMMDD` 를 뽑는다. 실제 날짜가 아니거나
+/// `9999` 자리표시(모름)면 None 이다: 문자열 비교만으로 시행 전이라 단정하면
+/// 없는 날짜·자리표시 조가 분석에서 통째로 빠진다 (klaw-verify#20).
+fn effective_ymd8(v: Option<&Value>) -> Option<String> {
+    let d = ascii_decimal_digits(v.and_then(|x| x.as_str()).unwrap_or(""));
+    if valid_ymd8(&d) && !d.starts_with("9999") {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+/// 시행 전 조에 `future` 표시를 달고, 요약 합산 대상 수(문맥 법령은 0)를 돌려준다.
+///
+/// 조 시행일이 유효하면 그 값이 우선한다(공포일부터 시행되는 조를 법령 일반
+/// 시행일로 덮지 않는다). 조 시행일이 없거나 무효·자리표시면 법령 시행일을
+/// 전파한다: 시행 전 법령 전체가 현행으로 분석되는 누수를 막기 위해서다.
+/// 둘 다 판정 불가면 표시하지 않는다(모름을 시행 전으로 단정 금지).
+/// 기준일이 비었거나 무효면 옛 표시를 모두 지운다(재투입된 stale 표시 제거).
+pub fn mark_future_articles(law: &mut Value, eff_date: &str, is_ctx: bool) -> i64 {
+    // 기준일도 시행일과 같은 정규화(구분자·전각 숫자)를 거친다. 정규화 없이
+    // 판정하면 비정규 기준일이 침묵 all-clear 가 된다 (PR #1218 NB-1).
+    let basis_digits = ascii_decimal_digits(eff_date);
+    let basis = if valid_ymd8(&basis_digits) { Some(basis_digits.as_str()) } else { None };
+    let law_eff = effective_ymd8(law.get("effective"));
+    let mut n_future = 0i64;
+    if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
+        for art in arts.iter_mut() {
+            let eff = effective_ymd8(art.get("effective")).or_else(|| law_eff.clone());
+            let future = match (basis, eff.as_deref()) {
+                (Some(b), Some(e)) => e > b,
+                _ => false,
+            };
+            if let Some(am) = art.as_object_mut() {
+                if future {
+                    am.insert("future".into(), Value::Bool(true));
+                    n_future += 1;
+                } else {
+                    remove_key_preserve_order(am, "future");
+                }
+            }
+        }
+    }
+    if is_ctx { 0 } else { n_future }
+}
+
 /// 캐시 히트 시 file(klaw_xml::Law 의 첫 필드 위치 보존)과 기준일(eff_date) 기반 future 플래그를 동적으로 주입한다.
 /// eff_date 가 빈 문자열("")이면 모든 조문의 future 표시를 제거한다.
 pub fn inject_file_and_future_flags(
@@ -2663,7 +2728,6 @@ pub fn inject_file_and_future_flags(
     eff_date: &str,
     is_ctx: bool,
 ) -> (Value, i64) {
-    let mut n_future = 0i64;
     if let Some(obj) = law.as_object_mut() {
         let old = std::mem::take(obj);
         let mut rebuilt = Map::with_capacity(old.len() + 1);
@@ -2674,24 +2738,9 @@ pub fn inject_file_and_future_flags(
             }
         }
         *obj = rebuilt;
-
-        if let Some(arts) = obj.get_mut("articles").and_then(|x| x.as_array_mut()) {
-            for art in arts.iter_mut() {
-                let eff = ascii_decimal_digits(
-                    art.get("effective").and_then(|x| x.as_str()).unwrap_or(""),
-                );
-                if let Some(am) = art.as_object_mut() {
-                    if !eff_date.is_empty() && eff.len() == 8 && eff.as_str() > eff_date {
-                        am.insert("future".into(), Value::Bool(true));
-                        n_future += 1;
-                    } else {
-                        remove_key_preserve_order(am, "future");
-                    }
-                }
-            }
-        }
     }
-    (law, if is_ctx { 0 } else { n_future })
+    let n_future = mark_future_articles(&mut law, eff_date, is_ctx);
+    (law, n_future)
 }
 
 #[cfg(test)]
@@ -2753,6 +2802,49 @@ mod tests {
         assert_eq!(n3, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_flags_reject_placeholder_and_invalid_dates_and_inherit_law_effective() {
+        // klaw-verify#20: 9999 자리표시·없는 날짜는 시행 전이 아니고, 조 시행일이
+        // 없거나 무효면 법령 시행일을 전파한다. 조 시행일이 유효하면 그 값이 우선한다.
+        let law = json!({
+            "id": "001", "name": "시험법", "effective": "20270101",
+            "articles": [
+                {"no": "1", "effective": "99991231", "future": true},
+                {"no": "2", "effective": "20261340"},
+                {"no": "3"},
+                {"no": "4", "effective": "20260101"},
+                {"no": "5", "effective": "20280229"},
+                {"no": "6", "effective": "20230229"}
+            ]
+        });
+        let (out, n) = inject_file_and_future_flags(law, "x.xml", "20260601", false);
+        let fut: Vec<bool> = out["articles"].as_array().unwrap().iter()
+            .map(|a| a.get("future").is_some()).collect();
+        assert_eq!(fut, vec![true, true, true, false, true, true], "{out}");
+        assert_eq!(n, 5);
+        // 법령 시행일도 자리표시면 전파하지 않는다(모름을 시행 전으로 단정 금지).
+        let law2 = json!({
+            "id": "002", "name": "자리표시법", "effective": "99991231",
+            "articles": [{"no": "1", "effective": "99991231"}, {"no": "2"}]
+        });
+        let (out2, n2) = inject_file_and_future_flags(law2, "y.xml", "20260601", false);
+        assert!(out2["articles"].as_array().unwrap().iter().all(|a| a.get("future").is_none()), "{out2}");
+        assert_eq!(n2, 0);
+        // 비정규 기준일(구분자·전각)도 시행일과 같은 정규화로 판정한다 (NB-1).
+        for basis in ["2026-06-01", "２０２６０６０１"] {
+            let law_b = json!({
+                "id": "004", "effective": "20260101",
+                "articles": [{"no": "1", "effective": "20270101"}]
+            });
+            let (out_b, n_b) = inject_file_and_future_flags(law_b, "z.xml", basis, false);
+            assert_eq!(out_b["articles"][0]["future"], true, "basis={basis}");
+            assert_eq!(n_b, 1);
+        }
+        // expired 는 기준일 파생 동적 필드라 팩에 남기지 않는다.
+        let law3 = json!({"id": "003", "expired": [[1000, 0, 0, [2020, 1, 1], true]], "articles": []});
+        assert!(strip_dynamic_fields(&law3).get("expired").is_none());
     }
 
     #[test]

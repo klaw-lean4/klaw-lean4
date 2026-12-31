@@ -323,7 +323,7 @@ fn which_exists(name: &str) -> bool {
 
 /// 만든 날은 실행 환경 시간대와 무관하게 UTC 날짜로 정한다 (#878).
 fn today_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::datetime::format_date(crate::datetime::today_utc())
 }
 
 // ---------------------------------------------------------------------------
@@ -3579,7 +3579,7 @@ mod tests_722 {
         let today = today_iso();
         assert_ne!(today, "1970-01-01");
         assert_eq!(today.len(), 10, "{today}");
-        assert_eq!(today, chrono::Utc::now().format("%Y-%m-%d").to_string());
+        assert_eq!(today, crate::datetime::format_date(crate::datetime::today_utc()));
     }
 
     #[test]

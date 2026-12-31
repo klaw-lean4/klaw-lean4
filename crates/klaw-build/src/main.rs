@@ -615,6 +615,13 @@ fn parse_args(argv: &[String]) -> Args {
     if !a.doc.is_empty() && !a.part.is_empty() {
         usage_exit("argument --part: --doc 과 함께 쓸 수 없습니다");
     }
+    // klaw-verify#20: `full` 은 문서군별 기본값(default_no_sem)으로 보조 문서의
+    // 의미 단계를 끄는데, 단일 `all --doc KIND` 는 그 기본값을 적용하지 않아 같은
+    // 코퍼스가 실행 방식에 따라 다른 산출물을 냈다. 단일 실행도 같은 기본값을
+    // 적용해 두 진입점의 no_sem 판정(과 args_sig)을 일치시킨다.
+    if !a.doc.is_empty() && klaw_xml::kdocs::default_no_sem(&a.doc) {
+        a.no_sem = true;
+    }
     a.raw = raw.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --raw"));
     a.out = out.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --out"));
     if a.out.contains(',') {
@@ -629,7 +636,49 @@ fn parse_args(argv: &[String]) -> Args {
     if a.store.as_ref().is_some_and(|s| s.contains(',')) {
         usage_exit("argument --store: 쉼표(,)가 들어간 경로는 쓸 수 없습니다");
     }
+    if let Err(msg) = validate_comma_list_paths(&a) {
+        usage_exit(&msg);
+    }
     a
+}
+
+/// 쉼표 구분 목록 인자(`--raw D[,D…]` 등)에서 값 전체가 쉼표 든 단일 경로로도
+/// 실재하면 목록 해석과 단일 경로 해석이 갈린다 (#865 잔여).
+/// 단일 경로(`--out`·`--cache-dir`·`--store`, 그리고 `full`의 `--snap`·`--nts-prec`)는 이미 쉼표를 거부하므로,
+/// 목록 인자도 모호한 경우만 명시 오류로 막는다. 전체 경로가 실재하지 않는 정상
+/// 목록(`a,b` 두 디렉터리)은 그대로 통과한다. 전체만 실재하고 조각이 없으면
+/// 종전에는 조각 부재 오류나 표 무시로 엉뚱하게 실패했고, 둘 다 실재하면 조용히
+/// 목록 쪽 코퍼스로 빌드됐다. 하위 명령도 쉼표 목록 계약이라 이스케이프로는
+/// 풀 수 없어, 이름을 바꾸거나 심볼릭 링크 경유로 지정하게 한다.
+fn reject_ambiguous_comma_list_path(flag: &str, value: &str, want_dir: bool) -> R<()> {
+    if !value.contains(',') {
+        return Ok(());
+    }
+    let whole = Path::new(value);
+    let whole_exists = if want_dir { whole.is_dir() } else { whole.is_file() };
+    if whole_exists {
+        return Err(format!(
+            "argument {flag}: 쉼표(,)가 든 단일 경로 '{value}' 는 쉼표 구분 목록과 구분할 수 없어 쓸 수 없습니다. 경로 이름을 바꾸거나 심볼릭 링크 경유로 지정하세요"
+        ));
+    }
+    Ok(())
+}
+
+/// 쉼표 구분 목록으로 해석되는 모든 경로 인자의 모호성을 검사한다 (#865).
+fn validate_comma_list_paths(a: &Args) -> R<()> {
+    reject_ambiguous_comma_list_path("--raw", &a.raw, true)?;
+    reject_ambiguous_comma_list_path("--context", &a.context, true)?;
+    reject_ambiguous_comma_list_path("--detc", &a.detc, true)?;
+    reject_ambiguous_comma_list_path("--prec", &a.prec, true)?;
+    reject_ambiguous_comma_list_path("--trty", &a.trty, true)?;
+    reject_ambiguous_comma_list_path("--ordinance-delegations", &a.ordinance_delegations, false)?;
+    if let Some(v) = &a.files_sha {
+        reject_ambiguous_comma_list_path("--files-sha", v, false)?;
+    }
+    if let Some(v) = &a.parse_cache {
+        reject_ambiguous_comma_list_path("--parse-cache", v, false)?;
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────── 경로·실행 파일
@@ -3373,14 +3422,33 @@ fn files_meta_rows<'a>(
 }
 
 /// --files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다 (klawc._load_files_sha).
-/// state.json(files_sha256)과 {경로: sha256} 을 모두 받으며, 쉼표(,)로 구분된 복수 경로를 순서대로 병합한다 (#545).
-fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, String>> {
+/// 쉼표(,)로 구분된 복수 state.json 경로를 순서대로 병합한다 (#545).
+/// 해시는 표의 files_meta 5축(size·mtime_ns·ctime_ns·ino·dev)이 실제 파일과
+/// 모두 일치할 때만 재사용한다(#865, #1016). files_meta 행이 없는 항목
+/// (구 형식 {경로: sha256} 표 포함)은 대조 근거가 없어 재사용하지 않고
+/// 호출자가 다시 해시하게 둔다(fail-closed, 과소 무효화 0).
+/// 복수 표가 같은 파일에 서로 다른 해시를 주장하면 어느 쪽이 실제 파일과
+/// 맞는지는 메타 대조만으로 가릴 수 없으므로, 먼저 값을 고르지 않고 그
+/// 파일 항목을 버려 다시 해시한다(#865 잔여: 표 간 충돌 시 과잉 무효화).
+/// --verify-input-sha 를 지정하면 표를 아예 재사용하지 않는다. 명시적
+/// 바이트 검증 요청이 메타 가드 재사용으로 조용히 약해지면 안 된다.
+fn load_files_sha(
+    path: &str,
+    wanted: &[String],
+    verify_input_sha: bool,
+) -> Option<HashMap<String, String>> {
     if wanted.is_empty() {
+        return None;
+    }
+    if verify_input_sha {
+        eprintln!("[주의] --verify-input-sha 지정으로 --files-sha 표를 재사용하지 않고 원문을 다시 해시합니다");
         return None;
     }
     let norm_key = |p: &str| normpath(p).join("/");
     let want: HashMap<String, String> = wanted.iter().map(|x| (norm_key(x), x.clone())).collect();
     let mut out: HashMap<String, String> = HashMap::new();
+    // 표 간 해시 충돌이 확인된 파일은 뒤 표에서 다시 들어와도 재사용하지 않는다.
+    let mut conflicted: HashSet<String> = HashSet::new();
     for part in path.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let raw = match fs::read_to_string(part) {
             Ok(r) => r,
@@ -3401,7 +3469,15 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
             Some(_) => None,
             None => v.as_object(),
         };
-        // state.json 의 files_meta(#865): 표에 적힌 크기·수정 시각이 실제 파일과 같을 때만 해시를 재사용한다.
+        // state.json 의 files_meta(#865): 표에 적힌 메타가 실제 파일과 같을 때만 해시를 재사용한다.
+        // files_meta 가 있는데 객체도 null 도 아니면 손상된 표다. 키 누락과
+        // 같은 것으로 접으면 손상 표가 경고 없이 앞 표 결과에 섞인다.
+        if let Some(mv) = v.get("files_sha256").and_then(|_| v.get("files_meta")) {
+            if !mv.is_object() && !mv.is_null() {
+                eprintln!("[주의] --files-sha files_meta 꼴이 달라 대조표를 쓰지 않습니다 ({part})");
+                return None;
+            }
+        }
         let meta_map = v.get("files_sha256").and_then(|_| v.get("files_meta")).and_then(|m| m.as_object());
         let Some(data) = data else {
             eprintln!("[주의] --files-sha 파일 꼴이 달라 대조표를 쓰지 않습니다 ({part})");
@@ -3415,59 +3491,57 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
             };
             match meta_map.and_then(|m| m.get(k)) {
                 Some(mv) => {
-                    let (Some(sz), Some(mt)) = (
-                        mv.get("size").and_then(|x| x.as_u64()),
-                        mv.get("mtime_ns").and_then(|x| x.as_u64()),
+                    // 누락 축은 0 으로 두어 meta_guard_matches 가 거부하게 하고
+                    // (구 형식 행 와일드카드 금지, #1016 2차 B5), 있는데 타입이
+                    // 어긋난 축은 손상된 표로 보고 표 전체를 버린다.
+                    let axis = |name: &str| -> Option<u64> {
+                        match mv.get(name) {
+                            None => Some(0),
+                            Some(x) => x.as_u64(),
+                        }
+                    };
+                    let (Some(size), Some(mtime_ns), Some(ctime_ns), Some(ino), Some(dev)) = (
+                        axis("size"),
+                        axis("mtime_ns"),
+                        axis("ctime_ns"),
+                        axis("ino"),
+                        axis("dev"),
                     ) else {
                         eprintln!("[주의] --files-sha files_meta 꼴이 달라 대조표를 쓰지 않습니다 ({part}: {k})");
                         return None;
                     };
-                    let Ok(fm) = fs::metadata(orig) else { continue };
-                    let fm_time = fm
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos());
-                    if fm.len() != sz || fm_time != Some(mt as u128) {
-                        continue;
+                    if mv.get("size").is_none() || mv.get("mtime_ns").is_none() {
+                        eprintln!("[주의] --files-sha files_meta 꼴이 달라 대조표를 쓰지 않습니다 ({part}: {k})");
+                        return None;
                     }
-                    let saved_ct = mv.get("ctime_ns").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let saved_ino = mv.get("ino").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let saved_dev = mv.get("dev").and_then(|x| x.as_u64()).unwrap_or(0);
-                    // Unix/Windows 에서는 5축(size·mtime·ctime/ChangeTime·ino/file_index·dev/volume)이 모두 0 이 아니고
-                    // 현재 값과 일치할 때만 저장 해시를 재사용한다. 구 형식 행의 0·누락 축을
-                    // 와일드카드로 두면 같은 크기·mtime 보존 교체가 낡은 해시를 재사용하게 된다(#1016 2차, B5).
-                    if cfg!(any(unix, windows)) {
-                        if saved_ct == 0 || saved_ino == 0 || saved_dev == 0 {
-                            continue;
-                        }
-                        let Some(cur_g) = file_meta_guard(orig) else { continue };
-                        if cur_g.ctime_ns != saved_ct
-                            || cur_g.ino != saved_ino
-                            || cur_g.dev != saved_dev
-                        {
-                            continue;
-                        }
-                    } else if saved_ct > 0 || saved_ino > 0 || saved_dev > 0 {
-                        let Some(cur_g) = file_meta_guard(orig) else { continue };
-                        if (saved_ct > 0 && cur_g.ctime_ns != saved_ct)
-                            || (saved_ino > 0 && cur_g.ino != saved_ino)
-                            || (saved_dev > 0 && cur_g.dev != saved_dev)
-                        {
-                            continue;
-                        }
+                    let saved = FileMetaGuard { size, mtime_ns, ctime_ns, ino, dev };
+                    // 한 번의 stat 으로 5축을 모두 대조한다. 축마다 따로 재면
+                    // 그 사이 교체된 파일의 혼합 메타가 표와 맞는 것처럼 보일 수 있다.
+                    let Some(cur) = file_meta_guard(orig) else { continue };
+                    if !meta_guard_matches(&saved, &cur) {
+                        continue;
                     }
                 }
                 None => {
-                    // files_meta 행이 없는 원문은 크기·변경 시각을 대조할 근거가 없으므로 옛 해시를 쓰지 않고
+                    // files_meta 행이 없는 원문은 메타를 대조할 근거가 없으므로 옛 해시를 쓰지 않고
                     // 다시 해시한다(fail-closed, #1016 1차 B5: 크기가 달라진 파일에도 옛 해시가 통과하던 결함).
                     continue;
                 }
             }
+            // 충돌로 퇴거된 파일은 형식 검사를 마친 뒤에야 건너뛴다. 먼저
+            // 건너뛰면 뒤 표의 손상된 해시·메타가 표 거부 검사를 우회한다.
+            if conflicted.contains(orig) {
+                continue;
+            }
             let h = h.to_ascii_lowercase();
             match out.get(orig) {
                 Some(prev) if *prev != h => {
-                    eprintln!("[주의] --files-sha 중복 항목의 해시가 달라 먼저 값을 유지합니다 ({orig})");
+                    // 두 표 모두 메타 대조를 통과했는데 해시가 다르면 최소 하나는
+                    // 실제 파일과 다르다. 순서로 고르면 낡은 해시가 재사용될 수
+                    // 있으므로 항목을 버리고 다시 해시한다(#865).
+                    eprintln!("[주의] --files-sha 중복 항목의 해시가 서로 달라 재사용하지 않고 다시 해시합니다 ({orig})");
+                    out.remove(orig);
+                    conflicted.insert(orig.clone());
                 }
                 Some(_) => {}
                 None => {
@@ -3790,6 +3864,9 @@ fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
 
 impl Build {
     fn new(mut a: Args, env: Env) -> R<Build> {
+        // parse_args 가 이미 막지만, Args 를 직접 만드는 경로에서도 잠금·GC·
+        // 입력 수집 전에 같은 검사를 거친다 (#865).
+        validate_comma_list_paths(&a)?;
         let cache_dir_str = a
             .cache_dir
             .clone()
@@ -5128,22 +5205,10 @@ fn drain_sorted<K: Ord, V>(map: &mut HashMap<K, V>) -> Vec<(K, V)> {
 }
 
 /// 시행 전 조에 `future` 표시를 달고, 요약 합산 대상 수(문맥 법령은 0)를 돌려준다 (#865 #845 7절).
+/// 판정 본체는 팩 캐시 히트 경로와 갈리지 않도록 klaw-pack 한 곳에 둔다 (klaw-verify#20):
+/// 자리표시·없는 날짜 제외, 조 시행일 부재·무효 시 법령 시행일 전파, stale 표시 제거.
 fn count_future_articles(law: &mut Value, date: &str, is_ctx: bool) -> i64 {
-    let mut n = 0i64;
-    if !date.is_empty() {
-        if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
-            for art in arts.iter_mut() {
-                let eff = ascii_digits(art.get("effective").and_then(|x| x.as_str()).unwrap_or(""));
-                if eff.len() == 8 && eff.as_str() > date {
-                    if let Some(art_obj) = art.as_object_mut() {
-                        art_obj.insert("future".into(), Value::Bool(true));
-                        n += 1;
-                    }
-                }
-            }
-        }
-    }
-    if is_ctx { 0 } else { n }
+    klaw_pack::parse_pack::mark_future_articles(law, date, is_ctx)
 }
 
 /// Pack 기록 대기열이 코퍼스 전체 AST 를 메모리에 들고 있지 않도록 건수·바이트 상한을 둔다(#1016 2차).
@@ -5353,7 +5418,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         if !ro_pcs.is_empty() && !ctx_files.is_empty() {
             if b.cur_fsha_pre.is_none() {
                 if let Some(fp) = &b.a.files_sha {
-                    if let Some(m) = load_files_sha(fp, ctx_files) {
+                    if let Some(m) = load_files_sha(fp, ctx_files, b.a.verify_input_sha) {
                         println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), ctx_files.len());
                         b.cur_fsha_pre = Some(m);
                     }
@@ -5456,7 +5521,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if b.cur_fsha_pre.is_none() {
                 // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
                 if let Some(fp) = &b.a.files_sha {
-                    if let Some(m) = load_files_sha(fp, &all_files) {
+                    if let Some(m) = load_files_sha(fp, &all_files, b.a.verify_input_sha) {
                         println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
                         b.cur_fsha_pre = Some(m);
                     }
@@ -5721,7 +5786,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     &all_files[raw_len..]
                 };
                 if !target_slice.is_empty() {
-                    if let Some(m) = load_files_sha(fp, target_slice) {
+                    if let Some(m) = load_files_sha(fp, target_slice, b.a.verify_input_sha) {
                         println!(
                             "[1 parse] 원문 해시 재사용 {}/{} (--files-sha)",
                             m.len(),
@@ -9784,32 +9849,68 @@ fn edition_rank(law: &Value, file: &str, is_raw: bool, basis_date: &str) -> Edit
     edition_rank_parts_prom(is_raw, eff_raw, &prom8, file, basis_date)
 }
 
+/// 법령 객체에서 키를 순서 보존으로 지운다 (swap_remove 의 키 순서 오염 방지).
+fn remove_law_key_preserve_order(law: &mut Value, target: &str) {
+    if let Some(obj) = law.as_object_mut() {
+        if !obj.contains_key(target) {
+            return;
+        }
+        let old = std::mem::take(obj);
+        let mut rebuilt = Map::with_capacity(old.len());
+        for (k, v) in old {
+            if k != target {
+                rebuilt.insert(k, v);
+            }
+        }
+        *obj = rebuilt;
+    }
+}
+
 /// `expiry.targets` 모양을 검사하고, 기준일(`YYYYMMDD`)이 있으면 기한이 지난 대상을 `expired` 로 표시한다 (#214, #843).
 /// 리스트 모양은 기준일 유무와 상관없이 검증한다: 배열 아님·원소 비객체·`expires` 없음/비배열을 조용히 빈 결과로 접지 않는다.
+/// 좌표(art·para·item)도 생산자 계약대로 항상 있어야 한다: 누락을 0(전체)으로 접으면
+/// 만료 범위가 조·법령 전체로 넓어진다 (klaw-verify#20). 기준일이 있으면 검사 결과를
+/// `expired` 행으로 항상 남겨(지난 기한이 없으면 passed=false 행·빈 배열) 미검사와
+/// 구분하고, 기준일이 없거나 `expiry` 자체가 없으면 옛 `expired` 를 지워 미검사로 되돌린다.
 fn mark_expired(law: &mut Value, date: &str) -> R<()> {
-    let Some(exp) = law.get("expiry") else { return Ok(()) };
+    let basis = if date.is_empty() {
+        None
+    } else if valid_ymd(date) {
+        Some((
+            date[0..4].parse::<i64>().unwrap(),
+            date[4..6].parse::<i64>().unwrap(),
+            date[6..8].parse::<i64>().unwrap(),
+        ))
+    } else {
+        return Err(format!("기준일이 실제 날짜(YYYYMMDD)가 아니다: '{date}'"));
+    };
+    let Some(exp) = law.get("expiry").cloned() else {
+        remove_law_key_preserve_order(law, "expired");
+        return Ok(());
+    };
     if exp.is_null() {
+        remove_law_key_preserve_order(law, "expired");
         return Ok(());
     }
     let eobj = exp.as_object().ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
     let targets = match eobj.get("targets") {
-        Some(Value::Array(a)) => a,
+        Some(Value::Array(a)) => a.clone(),
         None => return Err("expiry.targets 가 없다".into()),
         Some(Value::Null) => return Err("expiry.targets 가 null 이다(목록이어야 한다)".into()),
         Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
     };
-    let basis = if date.len() == 8 {
-        match (date[0..4].parse::<i64>(), date[4..6].parse::<i64>(), date[6..8].parse::<i64>()) {
-            (Ok(y), Ok(m), Ok(d)) => Some((y, m, d)),
-            _ => None,
-        }
-    } else {
-        None
-    };
     let mut rows: Vec<Value> = Vec::new();
-    let mut any_passed = false;
-    for t in targets {
+    for t in &targets {
         let tobj = t.as_object().ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        let coord = |key: &str, min: i64| -> R<i64> {
+            match tobj.get(key).and_then(|x| x.as_i64()) {
+                Some(v) if v >= min => Ok(v),
+                _ => Err(format!("expiry.{key} 좌표가 {min} 이상 정수가 아니다: {t}")),
+            }
+        };
+        let art = coord("art", 1)?;
+        let para = coord("para", 0)?;
+        let item = coord("item", 0)?;
         let ea = tobj.get("expires").and_then(|x| x.as_array()).ok_or("expiry.expires 가 없다")?;
         if ea.len() != 3 {
             return Err("expiry.expires 길이는 3 이어야 한다".into());
@@ -9827,20 +9928,15 @@ fn mark_expired(law: &mut Value, date: &str) -> R<()> {
         }
         if let Some(basis) = basis {
             let passed = (ey, em, ed) < basis;
-            if passed {
-                any_passed = true;
-            }
-            rows.push(json!([
-                t.get("art").cloned().unwrap_or(json!(0)),
-                t.get("para").cloned().unwrap_or(json!(0)),
-                t.get("item").cloned().unwrap_or(json!(0)),
-                [ey, em, ed],
-                passed
-            ]));
+            rows.push(json!([art, para, item, [ey, em, ed], passed]));
         }
     }
-    if any_passed {
-        law.as_object_mut().unwrap().insert("expired".into(), Value::Array(rows));
+    if basis.is_some() {
+        law.as_object_mut()
+            .ok_or("법령이 객체가 아니다")?
+            .insert("expired".into(), Value::Array(rows));
+    } else {
+        remove_law_key_preserve_order(law, "expired");
     }
     Ok(())
 }
@@ -14044,6 +14140,40 @@ mod tests {
     }
 
     #[test]
+    fn issue_20_single_doc_build_applies_default_no_sem() {
+        // klaw-verify#20: full applies default_no_sem(kind) per doc group, but a
+        // single `all --doc KIND` run used to keep sem on for aux kinds, so the
+        // same corpus produced different outputs depending on the entry point.
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(), "tests/samples/sample".into(),
+                "--out".into(), "/tmp/o20".into(),
+            ];
+            argv.extend(extra.iter().map(|v| v.to_string()));
+            parse_args(&argv)
+        };
+        // Positive: every default_no_sem category (aux kinds + eflaw_history)
+        // must turn sem off without an explicit --no-sem, in any arg order.
+        for kind in ["elaw", "oldAndNew", "thdCmp_cite", "lstrm", "delHst", "eflaw_history"] {
+            assert!(klaw_xml::kdocs::default_no_sem(kind), "{kind} fixture must be default_no_sem");
+            assert!(parse(&["--doc", kind]).no_sem, "single --doc {kind} must default to no_sem");
+            assert!(
+                parse(&["--no-sem", "--doc", kind]).no_sem,
+                "explicit --no-sem before --doc {kind} must stay no_sem"
+            );
+        }
+        // Negative: kinds the full build keeps sem on for, and plain law builds,
+        // must not be turned off by the doc default.
+        for kind in ["prec", "detc", "trty", "licbyl", "eflaw_current"] {
+            assert!(!klaw_xml::kdocs::default_no_sem(kind), "{kind} fixture must keep sem");
+            assert!(!parse(&["--doc", kind]).no_sem, "single --doc {kind} must keep sem");
+        }
+        assert!(!parse(&[]).no_sem, "plain law build must keep sem");
+        assert!(parse(&["--no-sem"]).no_sem, "explicit --no-sem must still work");
+    }
+
+    #[test]
     fn pack_region_shards_splits_oversized_single_region() {
         let items = vec![
             ("a.xml".into(), "_other".into()),
@@ -15605,11 +15735,174 @@ mod tests {
             dir.join("missing.xml").to_string_lossy().into_owned(),
         ];
         let joined = format!("{},{}", s1.display(), s2.display());
-        let got = load_files_sha(&joined, &wanted).unwrap();
-        assert_eq!(got.len(), 3);
-        assert_eq!(got.get(&k_law).map(String::as_str), Some(h1.as_str()));
+        let got = load_files_sha(&joined, &wanted, false).unwrap();
+        // k_law 는 두 표가 서로 다른 해시(h1/h_dup)를 주장하므로 어느 쪽도
+        // 재사용하지 않는다(#865: 충돌 시 먼저 값 승리 금지, 다시 해시).
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.get(&k_law), None);
+        let _ = h1;
         assert_eq!(got.get(&k_adm).map(String::as_str), Some(h2.as_str()));
         assert_eq!(got.get(&k_ord).map(String::as_str), Some(h3.as_str()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_files_sha_conflict_and_verify_flag_fail_closed_865() {
+        let dir = std::env::temp_dir().join(format!("klaw_files_sha_865_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("law.xml");
+        fs::write(&f, b"<law id=\"1\"/>").unwrap();
+        let k = f.to_string_lossy().into_owned();
+        let row = meta_row_for_load_test(&f);
+        let h_good = "a".repeat(64);
+        let h_bad = "b".repeat(64);
+        let mk = |name: &str, h: &str| {
+            let sp = dir.join(name);
+            fs::write(
+                &sp,
+                serde_json::to_vec(&json!({
+                    "files_sha256": { k.clone(): h },
+                    "files_meta": { k.clone(): row.clone() }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            sp.to_string_lossy().into_owned()
+        };
+        let s_good = mk("good.json", &h_good);
+        let s_bad = mk("bad.json", &h_bad);
+        let wanted = vec![k.clone()];
+
+        // 양성: 단일 표·동일 해시 중복 표는 메타 대조를 통과해 재사용한다.
+        assert_eq!(
+            load_files_sha(&s_good, &wanted, false).unwrap().get(&k),
+            Some(&h_good)
+        );
+        assert_eq!(
+            load_files_sha(&format!("{s_good},{s_good}"), &wanted, false)
+                .unwrap()
+                .get(&k),
+            Some(&h_good)
+        );
+        // 음성: 서로 다른 해시를 주장하는 표가 섞이면 순서와 무관하게 버린다.
+        assert!(load_files_sha(&format!("{s_good},{s_bad}"), &wanted, false).is_none());
+        assert!(load_files_sha(&format!("{s_bad},{s_good}"), &wanted, false).is_none());
+        // 음성: 충돌 뒤 세 번째 표가 다시 주장해도 재사용하지 않는다.
+        assert!(
+            load_files_sha(&format!("{s_good},{s_bad},{s_good}"), &wanted, false).is_none()
+        );
+        // 음성: --verify-input-sha 면 메타가 맞아도 표를 재사용하지 않는다.
+        assert!(load_files_sha(&s_good, &wanted, true).is_none());
+        // 음성: 충돌로 퇴거된 키라도 뒤 표의 손상된 해시는 표 거부 검사를
+        // 우회하지 못한다(형식 검사가 충돌 건너뛰기보다 먼저다). 정상 형제
+        // 항목이 살아 있어야 "표 전체 거부"와 "충돌 키만 건너뜀"이 구분된다.
+        let fb = dir.join("sibling.xml");
+        fs::write(&fb, b"<law id=\"2\"/>").unwrap();
+        let kb = fb.to_string_lossy().into_owned();
+        let s_sibling = {
+            let sp = dir.join("sibling.json");
+            fs::write(
+                &sp,
+                serde_json::to_vec(&json!({
+                    "files_sha256": { kb.clone(): h_good.clone() },
+                    "files_meta": { kb.clone(): meta_row_for_load_test(&fb) }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            sp.to_string_lossy().into_owned()
+        };
+        let wanted2 = vec![k.clone(), kb.clone()];
+        // 양성 대조: 손상 표가 없으면 형제 항목은 살아남는다.
+        let alive = load_files_sha(
+            &format!("{s_sibling},{s_good},{s_bad}"),
+            &wanted2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(alive.get(&kb), Some(&h_good));
+        assert_eq!(alive.get(&k), None);
+        let s_malformed = mk("malformed.json", "not-64-hex");
+        assert!(load_files_sha(
+            &format!("{s_sibling},{s_good},{s_bad},{s_malformed}"),
+            &wanted2,
+            false
+        )
+        .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_files_sha_malformed_meta_axis_rejects_table_865() {
+        let dir = std::env::temp_dir().join(format!("klaw_files_sha_865b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("law.xml");
+        fs::write(&f, b"<law id=\"1\"/>").unwrap();
+        let k = f.to_string_lossy().into_owned();
+        let wanted = vec![k.clone()];
+        let h = "c".repeat(64);
+
+        // 음성: ctime_ns 가 문자열인 손상 행은 0 와일드카드로 접지 않고 표를 버린다.
+        // 정상 형제 항목을 함께 둬야 "항목만 건너뜀"과 "표 전체 거부"가 구분된다.
+        let fb = dir.join("sibling.xml");
+        fs::write(&fb, b"<law id=\"2\"/>").unwrap();
+        let kb = fb.to_string_lossy().into_owned();
+        let wanted2 = vec![k.clone(), kb.clone()];
+        let mut row = meta_row_for_load_test(&f);
+        row["ctime_ns"] = json!("not-a-number");
+        let sp = dir.join("bad_axis.json");
+        fs::write(
+            &sp,
+            serde_json::to_vec(&json!({
+                "files_sha256": { k.clone(): h.clone(), kb.clone(): h.clone() },
+                "files_meta": { k.clone(): row, kb.clone(): meta_row_for_load_test(&fb) }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(load_files_sha(&sp.to_string_lossy(), &wanted2, false).is_none());
+
+        // 음성: 최상위 files_meta 가 객체도 null 도 아니면 손상된 표로 버린다.
+        // 앞 표가 정상이어도 손상 표와 섞인 결과는 반환하지 않는다.
+        let good = dir.join("good.json");
+        fs::write(
+            &good,
+            serde_json::to_vec(&json!({
+                "files_sha256": { kb.clone(): h.clone() },
+                "files_meta": { kb.clone(): meta_row_for_load_test(&fb) }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let top_bad = dir.join("top_bad_meta.json");
+        fs::write(
+            &top_bad,
+            serde_json::to_vec(&json!({
+                "files_sha256": { k.clone(): h.clone() },
+                "files_meta": "not-an-object"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let joined = format!("{},{}", good.display(), top_bad.display());
+        assert!(load_files_sha(&joined, &wanted2, false).is_none());
+
+        // 음성: mtime_ns=0 행은 실제 파일 메타와 같을 수 없어 재사용하지 않는다.
+        let mut row0 = meta_row_for_load_test(&f);
+        row0["mtime_ns"] = json!(0);
+        let sp0 = dir.join("zero_mtime.json");
+        fs::write(
+            &sp0,
+            serde_json::to_vec(&json!({
+                "files_sha256": { k.clone(): h },
+                "files_meta": { k.clone(): row0 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(load_files_sha(&sp0.to_string_lossy(), &wanted, false).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -17245,12 +17538,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&xml_p, b"<updated/>").unwrap();
         let wanted = vec![xml_p.to_string_lossy().into_owned()];
-        assert!(load_files_sha(&tbl_p.to_string_lossy(), &wanted).is_none(), "수정된 파일의 옛 해시는 버려야 함");
+        assert!(load_files_sha(&tbl_p.to_string_lossy(), &wanted, false).is_none(), "수정된 파일의 옛 해시는 버려야 함");
         // 대조표와 수정 시각이 같은 파일의 옛 해시도 버린다 (#876)
         let tbl_mtime = fs::metadata(&tbl_p).unwrap().modified().unwrap();
         File::options().write(true).open(&xml_p).unwrap().set_modified(tbl_mtime).unwrap();
         assert!(
-            load_files_sha(&tbl_p.to_string_lossy(), &wanted).is_none(),
+            load_files_sha(&tbl_p.to_string_lossy(), &wanted, false).is_none(),
             "대조표와 수정 시각이 같은 파일의 옛 해시도 버려야 함"
         );
 
@@ -17966,6 +18259,67 @@ mod tests {
     }
 
     #[test]
+    fn future_boundary_placeholder_invalid_and_law_effective_20() {
+        // klaw-verify#20 생산자 경계: 자리표시·없는 날짜 조는 법령 시행일을 전파받고,
+        // 유효한 조 시행일이 있으면 그 값이 우선하며, 기준일이 없으면 옛 표시를 지운다.
+        let mut law = json!({
+            "effective": "20270101",
+            "articles": [
+                {"effective": "99991231", "future": true},
+                {"effective": "20261340"},
+                {},
+                {"effective": "20260101", "future": true},
+                {"effective": "20280229"}
+            ]
+        });
+        assert_eq!(count_future_articles(&mut law, "20260601", false), 4);
+        let fut: Vec<bool> = law["articles"].as_array().unwrap().iter()
+            .map(|a| a.get("future").is_some()).collect();
+        assert_eq!(fut, vec![true, true, true, false, true], "{law}");
+        assert_eq!(count_future_articles(&mut law, "", false), 0);
+        assert!(law["articles"].as_array().unwrap().iter().all(|a| a.get("future").is_none()), "{law}");
+    }
+
+    #[test]
+    fn mark_expired_boundary_coordinates_and_checked_empty_20() {
+        // 좌표 누락을 0(전체)으로 접으면 법령 전체 만료로 넓어진다: 명시 오류여야 한다.
+        for bad in [
+            json!({"expiry": {"targets": [{"para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 1000, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 0, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": -1000, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": "1000", "para": 0, "item": 0, "expires": [2020, 1, 1]}]}}),
+            json!({"expiry": {"targets": [{"art": 1000, "para": 1.5, "item": 0, "expires": [2020, 1, 1]}]}}),
+        ] {
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "20250101").is_err(), "{bad}");
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "").is_err(), "기준일 없음: {bad}");
+        }
+        // 검사했으나 지난 기한이 없으면 expired 행으로 남겨 미검사와 구분한다.
+        let mut none_passed = json!({
+            "expiry": {"targets": [
+                {"art": 1000, "para": 0, "item": 0, "expires": [2030, 1, 1]}
+            ], "skipped": []}
+        });
+        mark_expired(&mut none_passed, "20250101").unwrap();
+        assert_eq!(none_passed["expired"], json!([[1000, 0, 0, [2030, 1, 1], false]]));
+        let mut empty = json!({"expiry": {"targets": [], "skipped": []}});
+        mark_expired(&mut empty, "20250101").unwrap();
+        assert_eq!(empty["expired"], json!([]));
+        // 기준일이 없으면 옛 expired 를 남기지 않는다(미검사로 되돌린다).
+        let mut stale = json!({
+            "expired": [[1000, 0, 0, [2020, 1, 1], true]],
+            "expiry": {"targets": [{"art": 1000, "para": 0, "item": 0, "expires": [2020, 1, 1]}]}
+        });
+        mark_expired(&mut stale, "").unwrap();
+        assert!(stale.get("expired").is_none(), "{stale}");
+        // 무효 기준일은 침묵 미검사가 아니라 오류다.
+        let mut v = json!({"expiry": {"targets": []}});
+        assert!(mark_expired(&mut v, "20261340").is_err());
+    }
+
+    #[test]
     fn load_files_sha_verifies_size_and_mtime_metadata() {
         let dir = mk_temp_dir("files_sha_meta");
         let xml = dir.join("law.xml");
@@ -17989,13 +18343,13 @@ mod tests {
         )
         .unwrap();
         let wanted = vec![xml_key.clone()];
-        let got = load_files_sha(&st.to_string_lossy(), &wanted).unwrap();
+        let got = load_files_sha(&st.to_string_lossy(), &wanted, false).unwrap();
         assert_eq!(got.get(&wanted[0]), Some(&good_hash));
 
         // 크기가 달라지면 표의 해시를 쓰지 않는다(같은 mtime 이어도).
         fs::write(&xml, b"<law>changed</law>").unwrap();
         File::options().write(true).open(&xml).unwrap().set_modified(md.modified().unwrap()).unwrap();
-        assert!(load_files_sha(&st.to_string_lossy(), &wanted).is_none(), "크기 불일치 해시는 버려야 함");
+        assert!(load_files_sha(&st.to_string_lossy(), &wanted, false).is_none(), "크기 불일치 해시는 버려야 함");
 
         // mtime 이 달라지면(같은 크기여도) 표의 해시를 쓰지 않는다.
         fs::write(&xml, b"<law/>").unwrap();
@@ -18012,7 +18366,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert!(load_files_sha(&st2.to_string_lossy(), &wanted).is_none(), "mtime 불일치 해시는 버려야 함");
+        assert!(load_files_sha(&st2.to_string_lossy(), &wanted, false).is_none(), "mtime 불일치 해시는 버려야 함");
 
         // 손상된 files_meta 꼴은 침묵 무시하지 않고 대조표를 쓰지 않는다.
         let st3 = dir.join("state3.json");
@@ -18025,7 +18379,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert!(load_files_sha(&st3.to_string_lossy(), &wanted).is_none());
+        assert!(load_files_sha(&st3.to_string_lossy(), &wanted, false).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -18056,6 +18410,139 @@ mod tests {
             ]),
             2
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const COMMA_LIST_FLAGS: [&str; 8] = [
+        "--raw",
+        "--context",
+        "--detc",
+        "--prec",
+        "--trty",
+        "--ordinance-delegations",
+        "--files-sha",
+        "--parse-cache",
+    ];
+
+    /// 목록 인자 8개 중 i번째 자리에 `value` 를 넣은 `Args` (#865 시험 공용).
+    fn args_with_list_value(i: usize, value: &str) -> Args {
+        let mut a = Args::default();
+        match i {
+            0 => a.raw = value.to_string(),
+            1 => a.context = value.to_string(),
+            2 => a.detc = value.to_string(),
+            3 => a.prec = value.to_string(),
+            4 => a.trty = value.to_string(),
+            5 => a.ordinance_delegations = value.to_string(),
+            6 => a.files_sha = Some(value.to_string()),
+            _ => a.parse_cache = Some(value.to_string()),
+        }
+        a
+    }
+
+    #[test]
+    fn issue_865_comma_list_path_ambiguity_rejected() {
+        let dir = mk_temp_dir("865_comma_list");
+        // 쉼표 든 단일 디렉터리와, 목록으로 해석될 조각 디렉터리를 함께 둔다.
+        let comma_dir = dir.join("a,b");
+        fs::create_dir_all(&comma_dir).unwrap();
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let comma_dir_s = comma_dir.to_string_lossy().into_owned();
+
+        // 음성: 전체가 실재하는 쉼표 경로는 목록과 구분할 수 없어 거부한다.
+        let err = reject_ambiguous_comma_list_path("--raw", &comma_dir_s, true).unwrap_err();
+        assert!(err.contains("--raw") && err.contains("쉼표"), "{err}");
+
+        // 양성: 전체 경로가 실재하지 않는 정상 목록은 그대로 통과한다.
+        let list = format!("{},{}", dir.join("a").display(), dir.join("b").display());
+        assert!(reject_ambiguous_comma_list_path("--raw", &list, true).is_ok());
+        // 양성: 쉼표 없는 단일 경로와 빈 값은 통과한다.
+        assert!(reject_ambiguous_comma_list_path("--raw", &dir.join("a").to_string_lossy(), true).is_ok());
+        assert!(reject_ambiguous_comma_list_path("--raw", "", true).is_ok());
+
+        // 파일 목록 인자도 같은 규칙이다.
+        let comma_file = dir.join("t,1.json");
+        fs::write(&comma_file, b"{}").unwrap();
+        let comma_file_s = comma_file.to_string_lossy().into_owned();
+        let err = reject_ambiguous_comma_list_path("--files-sha", &comma_file_s, false).unwrap_err();
+        assert!(err.contains("--files-sha") && err.contains("쉼표"), "{err}");
+        // 양성 대조(종류 불일치): 디렉터리 인자에 파일 전체 경로는 모호하지 않다(조각 해석만 남음).
+        assert!(reject_ambiguous_comma_list_path("--raw", &comma_file_s, true).is_ok());
+        // 양성 대조(종류 불일치): 파일 인자에 디렉터리 전체 경로도 모호하지 않다.
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &comma_dir_s, false).is_ok());
+        let f1 = dir.join("t1.json");
+        let f2 = dir.join("t2.json");
+        fs::write(&f1, b"{}").unwrap();
+        fs::write(&f2, b"{}").unwrap();
+        let file_list = format!("{},{}", f1.display(), f2.display());
+        assert!(reject_ambiguous_comma_list_path("--files-sha", &file_list, false).is_ok());
+
+        // validate_comma_list_paths 가 목록 인자 8개 전부를 검사하고, 오류 메시지에 해당 flag 이름을 담는다.
+        for (i, flag) in COMMA_LIST_FLAGS.iter().enumerate() {
+            // 음성: 종류가 맞는 쉼표 든 단일 경로(디렉터리 인자는 디렉터리, 파일 인자는 파일)는 거절한다.
+            let matching_kind = if i < 5 { &comma_dir_s } else { &comma_file_s };
+            let err = validate_comma_list_paths(&args_with_list_value(i, matching_kind))
+                .expect_err("목록 인자 검사를 통과했다");
+            assert!(
+                err.contains(flag),
+                "목록 인자 {i} 오류 메시지에 flag 이름 {flag} 가 없다: {err}"
+            );
+            // 양성 대조(종류 불일치): 디렉터리 인자에 쉼표 든 파일 경로, 파일 인자에 쉼표 든 디렉터리 경로는 통과한다.
+            let other_kind = if i < 5 { &comma_file_s } else { &comma_dir_s };
+            assert!(
+                validate_comma_list_paths(&args_with_list_value(i, other_kind)).is_ok(),
+                "목록 인자 {i}({flag}) 가 종류 불일치 경로를 거절했다"
+            );
+        }
+        // 양성: 정상 목록 조합은 통과한다.
+        let mut ok = Args::default();
+        ok.raw = list.clone();
+        ok.context = list;
+        ok.files_sha = Some(file_list.clone());
+        ok.parse_cache = Some(file_list);
+        assert!(validate_comma_list_paths(&ok).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_865_build_new_rejects_ambiguous_comma_list_paths() {
+        // NB-1: parse_args 호출부는 자식 프로세스 통합 시험(tests/issue865_comma_list_followup.rs)이,
+        // Build::new 호출부는 이 시험이 고정한다 — 호출을 지우면 뮤테이션 M13 이 KILLED 된다.
+        let _env_guard = ENV_CACHE_DIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = mk_temp_dir("865_build_new_comma");
+        let comma_dir = dir.join("a,b");
+        fs::create_dir_all(&comma_dir).unwrap();
+        let comma_dir_s = comma_dir.to_string_lossy().into_owned();
+        let comma_file = dir.join("t,1.json");
+        fs::write(&comma_file, b"{}").unwrap();
+        let comma_file_s = comma_file.to_string_lossy().into_owned();
+        let mk_env = || Env { rust_root: dir.join("root"), bins: HashMap::new(), probe: Value::Null };
+        for (i, flag) in COMMA_LIST_FLAGS.iter().enumerate() {
+            let value = if i < 5 { &comma_dir_s } else { &comma_file_s };
+            let mut a = Args {
+                out: dir.join(format!("out_{i}")).to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            match i {
+                0 => a.raw = value.clone(),
+                1 => a.context = value.clone(),
+                2 => a.detc = value.clone(),
+                3 => a.prec = value.clone(),
+                4 => a.trty = value.clone(),
+                5 => a.ordinance_delegations = value.clone(),
+                6 => a.files_sha = Some(value.clone()),
+                _ => a.parse_cache = Some(value.clone()),
+            }
+            let err = Build::new(a, mk_env())
+                .err()
+                .unwrap_or_else(|| panic!("목록 인자 {i}({flag}) 가 Build::new 를 통과했다"));
+            assert!(
+                err.contains(flag) && err.contains("쉼표"),
+                "목록 인자 {i}({flag}) 가 Build::new 에서 모호성 오류가 아닌 다른 오류로 실패했다: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -19302,6 +19789,7 @@ mod tests {
         let mut exp_2026 = base_law.clone();
         exp_2026["file"] = Value::String("010203.xml".into());
         count_future_articles(&mut exp_2026, "20261219", false);
+        mark_expired(&mut exp_2026, "20261219").unwrap();
         assert_eq!(laws_2026, std_line(&exp_2026));
 
         // 2. 양성(기준일 변경 0-Diff): --date 20280101 로 재실행해도 동일 raw_pack 엔트리를 재사용하여 future 가 사라진 바이트 0-Diff 산출.
@@ -19321,6 +19809,7 @@ mod tests {
         let mut exp_2028 = base_law.clone();
         exp_2028["file"] = Value::String("010203.xml".into());
         count_future_articles(&mut exp_2028, "20280101", false);
+        mark_expired(&mut exp_2028, "20280101").unwrap();
         assert_eq!(laws_2028, std_line(&exp_2028));
 
         // 3. 음성(--doc 격리): --doc prec 빌드는 전체 AST raw_pack 을 절대 재사용하지 않고 klaw-xml(미스 경로)로 떨어져야 한다.
@@ -20814,7 +21303,7 @@ fn main() {
         fs::rename(&replacement, &xml).unwrap();
         #[cfg(any(unix, windows))]
         assert!(
-            load_files_sha(&st.to_string_lossy(), &wanted).is_none(),
+            load_files_sha(&st.to_string_lossy(), &wanted, false).is_none(),
             "legacy files_meta row without ctime_ns/ino must NOT reuse a stale hash after same-size/mtime replacement"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -28557,17 +29046,17 @@ fn fixture() {}
         // 양성: 5축(size·mtime·ctime·ino·dev)이 모두 현재와 같으면 재사용한다.
         let ok_state = dir.join("ok.json");
         fs::write(&ok_state, json!({"files_sha256": { key.clone(): good.clone() }, "files_meta": { key.clone(): row.clone() }}).to_string()).unwrap();
-        assert_eq!(load_files_sha(&ok_state.to_string_lossy(), &wanted).unwrap().get(&key), Some(&good));
+        assert_eq!(load_files_sha(&ok_state.to_string_lossy(), &wanted, false).unwrap().get(&key), Some(&good));
         // 음성: files_meta 행이 없는 대조표는 크기·변경 시각 대조 근거가 없어 재사용을 거부한다(B5 무메타 오적중).
         let no_meta = dir.join("nometa.json");
         fs::write(&no_meta, json!({"files_sha256": { key.clone(): good.clone() }}).to_string()).unwrap();
-        assert!(load_files_sha(&no_meta.to_string_lossy(), &wanted).is_none(), "meta-less table must not reuse stale hash");
+        assert!(load_files_sha(&no_meta.to_string_lossy(), &wanted, false).is_none(), "meta-less table must not reuse stale hash");
         // 음성: dev 축이 0/누락인 구형 행도 재사용을 거부한다.
         let no_dev = dir.join("nodev.json");
         let mut row_no_dev = row.clone();
         row_no_dev.as_object_mut().unwrap().remove("dev");
         fs::write(&no_dev, json!({"files_sha256": { key.clone(): good.clone() }, "files_meta": { key.clone(): row_no_dev }}).to_string()).unwrap();
-        assert!(load_files_sha(&no_dev.to_string_lossy(), &wanted).is_none(), "legacy meta row without dev must not reuse");
+        assert!(load_files_sha(&no_dev.to_string_lossy(), &wanted, false).is_none(), "legacy meta row without dev must not reuse");
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

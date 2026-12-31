@@ -9,17 +9,20 @@
 //! - `guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]`
 //! - `compare-build OLD_OUT NEW_OUT`
 //! - `supply-chain-check [--root <dir>]`
+//! - `license-notices [--root <dir>] [--out <file>]`
 //! - `pr-check --event <file> | --self-test`
 
 mod child_group;
 mod commit_authors;
 mod compare_build;
+mod datetime;
 mod filelock;
 mod guide_build;
 mod guide_check;
 mod ir_findings;
 mod ir_metrics;
 mod ir_report;
+mod license_notices;
 mod make_brand;
 mod migrate_cache;
 mod pr_check;
@@ -53,6 +56,7 @@ fn usage_text() -> &'static str {
        ir-report <github|apply|render|guard|comment> [options]\n\
        propose-norm-rules <propose|gate> --build DIR --work DIR [options]\n\
        supply-chain-check [--root DIR]\n\
+       license-notices [--root DIR] [--out FILE]\n\
        pr-check (--event FILE | --self-test)\n\
      "
 }
@@ -97,6 +101,7 @@ fn dispatch(args: &[String]) -> i32 {
         "ir-report" => ir_report::run(rest),
         "propose-norm-rules" => propose_norm_rules::run(rest),
         "supply-chain-check" => supply_chain::run(rest),
+        "license-notices" => license_notices::run(rest),
         "pr-check" => pr_check::run(rest),
         "-h" | "--help" => {
             // 최상위 디스패처도 -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
@@ -159,7 +164,7 @@ mod tests {
             !help.contains("mention-audit"),
             "removed mention-audit must not appear in klaw-tools usage: {help}"
         );
-        for active in ["commit-authors", "guide-check", "supply-chain-check", "pr-check"] {
+        for active in ["commit-authors", "guide-check", "supply-chain-check", "license-notices", "pr-check"] {
             assert!(help.contains(active), "active subcommand {active} missing from usage");
         }
     }
