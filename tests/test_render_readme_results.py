@@ -20,6 +20,11 @@ import extract_corpus_metrics as extract  # noqa: E402
 import render_readme_results as render_mod  # noqa: E402
 from render_readme_results import apply_to_readme, esc, render, scan_sensitive  # noqa: E402
 
+def ADJ(tp, fp=10, ind=3):
+    return {"adjudication": "adjudicated", "true_positives": tp,
+            "false_positives": fp, "indeterminate": ind}
+
+
 FIXTURE = {
     "snapshot_date": "2026-12-18",
     "build_status": "running",
@@ -28,6 +33,7 @@ FIXTURE = {
         {"label": "법령·행정규칙 (law)", "count": 29546, "coverage": 0.9981, "note": "1차 확정치"}
     ],
     "problems_by_type": [{"label": "인용 단절", "count": 123}],
+    "findings_summary": ADJ(123),
     "confirmed_cases": [
         {"law": "주류제조관리사에 관한 규칙", "article": "제5조", "finding": "없는 항 인용"}
     ],
@@ -86,15 +92,22 @@ def test_bool_coverage_count_rejected():
         documents=[{"label": "법률", "count": True, "coverage": True, "note": ""}],
         problems_by_type=[{"label": "p", "count": False}],
     )
-    out = render(m)
+    # bool 정탐 건수는 합계 대조에서 거부된다(0으로 통과 금지).
+    try:
+        render(m)
+        raise AssertionError("bool problem count must be rejected")
+    except ValueError:
+        pass
+    docs_only = dict(m, problems_by_type=[])
+    out = render(docs_only)
     assert "| 법률 | — | — |" in out
-    assert "| p | — |" in out
     assert "1.0000" not in out
     # 대조군: 실제 int 1 / float 1.0은 그대로 표시된다.
     ctrl = dict(
         FIXTURE,
         documents=[{"label": "법률", "count": 1, "coverage": 1.0, "note": ""}],
         problems_by_type=[{"label": "p", "count": 1}],
+        findings_summary=ADJ(1),
     )
     assert "| 법률 | 1 | 1.0000 |" in render(ctrl)
 
@@ -123,6 +136,7 @@ def test_backslash_sequences_preserved_verbatim():
             }
         ],
         problems_by_type=[{"label": r"유형 \g<0>", "count": 2}],
+        findings_summary=ADJ(2),
         confirmed_cases=[
             {"law": r"법\1", "article": r"제5조\n아님", "finding": r"참조 \g<0> \\ 끝"}
         ],
@@ -196,6 +210,7 @@ def test_pre_escaped_pipes_and_backslashes_do_not_split_cells():
             {"label": r"문제\|유형", "count": 3},
             {"label": r"이중\\|파이프\\", "count": 4},
         ],
+        findings_summary=ADJ(7),
         confirmed_cases=[
             {"law": r"법\|명\\", "article": r"제1조\|제2항", "finding": r"사례\|내용\\|끝"}
         ],
@@ -206,7 +221,7 @@ def test_pre_escaped_pipes_and_backslashes_do_not_split_cells():
     for line in out.splitlines():
         if line.startswith("### 문서 종류별 건수"):
             section_cols = 4
-        elif line.startswith("### 탐지된 문제 통계"):
+        elif line.startswith("### 오탐 판정 후 정탐 통계"):
             section_cols = 2
         elif line.startswith("### 원문 대조로 확인된 대표 사례"):
             section_cols = 3
@@ -251,6 +266,7 @@ BASE = {
     "updated_at": "2026-12-25",
     "documents": [{"label": "법률", "count": 1234, "coverage": 0.99, "note": ""}],
     "problems_by_type": [{"label": "인용오류", "count": 45}],
+    "findings_summary": ADJ(45),
     "confirmed_cases": [],
     "source_note": "법제처 공식 원문 스냅샷 집계",
 }
@@ -268,6 +284,7 @@ evil = {
          "note": "<!-- klaw-results:end -->"},
     ],
     "problems_by_type": [{"label": "x|y", "count": 2}],
+    "findings_summary": ADJ(2),
     "confirmed_cases": [
         {"law": "법|률", "article": "제1조\n제2조", "finding": "f|g"},
     ],
@@ -342,6 +359,7 @@ with tempfile.TemporaryDirectory() as td:
     summary.write_text(json.dumps({
         "documents": [{"label": "법률", "count": 3, "coverage": 1.0,
                        "note": "n", "internal_path": "/data/x/", "extra": 1}],
+        "adjudication": "adjudicated",
         "problems_by_type": [{"label": "p", "count": 2, "debug": "y"}],
     }, ensure_ascii=False), encoding="utf-8")
     findings = td / "findings.jsonl"
@@ -1164,17 +1182,64 @@ def test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_mark
 
 
 
-def test_findings_summary_renders_grade_and_citation_edges():
-    m = {**BASE, "findings_summary": {"total": 27185, "laws_with_findings": 7167,
-        "dangling_total": 15018, "deleted_total": 2487,
-        "by_grade": {"M": 9186, "A": 17999}, "citation_edges": 2414}}
+def test_findings_summary_adjudicated_only():
+    # 양성: 판정 완료 수치만 정탐/오탐/판정불가/오탐률로 렌더된다.
+    m = {**BASE, "problems_by_type": [{"label": "danglingArticle", "count": 7262}],
+         "findings_summary": {**ADJ(7262, 17166, 2781),
+             "audit_sample_size": 455, "audit_weighted_error_rate_pct": 8.9,
+             "audit_ci_low_pct": 6.2, "audit_ci_high_pct": 11.5}}
     out = render_mod.render(m)
-    check("summary-grade-rendered", "grade A 17,999건, grade M 9,186건" in out)
-    check("summary-citation-edges-rendered", "인용 간선 2,414건" in out)
-    m2 = {**BASE, "findings_summary": {"total": 1, "laws_with_findings": 1,
-        "dangling_total": 0, "deleted_total": 0}}
-    out2 = render_mod.render(m2)
-    check("summary-no-grade-no-fabrication", "grade" not in out2 and "인용 간선" not in out2)
+    check("summary-tp-rendered", "정탐은 **7,262건**" in out)
+    check("summary-fp-rate-rendered", "오탐 17,166건" in out and "**70.3%**" in out)
+    check("summary-ind-excluded", "판정불가 2,781건" in out and "확정 수치에서 제외" in out)
+    check("summary-tp-upper-bound", "정탐 7,262건은 상한" in out and "8.9%" in out)
+    check("summary-no-legacy-claims",
+          "전체 탐지" not in out and "grade" not in out and "법령별" not in out)
+    # 음성: 레거시 총건수/grade/top_laws는 렌더 거부(fail-closed).
+    for label, bad in (
+        ("legacy-total", {**BASE, "findings_summary": {"total": 27209,
+            "laws_with_findings": 7177, "dangling_total": 15017,
+            "deleted_total": 2489, "by_grade": {"A": 18000, "M": 9209}}}),
+        ("legacy-top-laws", {**BASE, "top_laws": [{"law": "갑법", "count": 465}]}),
+        ("legacy-example-cases", {**BASE, "example_cases":
+            [{"kind": "delegationUnreceived", "law": "갑법"}]}),
+        ("partial-audit", {**BASE, "findings_summary":
+            {**ADJ(45), "audit_sample_size": 455}}),
+        ("unadjudicated-problems", {**BASE, "findings_summary":
+            {"adjudication": "unadjudicated"}}),
+        ("tp-sum-mismatch", {**BASE, "findings_summary": ADJ(44)}),
+    ):
+        try:
+            render_mod.render(bad)
+            check(f"summary-{label}-rejected", False)
+        except ValueError:
+            check(f"summary-{label}-rejected", True)
+    # 음성: 판정 전 metrics는 확정 건수 없이 정직하게 표시된다.
+    pending = {**BASE, "problems_by_type": [],
+               "findings_summary": {"adjudication": "unadjudicated"}}
+    out_p = render_mod.render(pending)
+    check("summary-unadjudicated-honest",
+          "오탐 판정이 끝나지 않아" in out_p and "인용오류" not in out_p)
+    # 음성: extract는 원시 탐지 총건수를 metrics에 넣지 않는다.
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        raw = td / "raw.jsonl"
+        raw.write_text(json.dumps({"kind": "itemJump", "grade": "A",
+            "law": "000001", "law_name": "갑법", "art": 1000}) + "\n",
+            encoding="utf-8")
+        out_json = td / "metrics.json"
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/extract_corpus_metrics.py"),
+             "--snapshot-date", "2026-12-18", "--build-status", "completed",
+             "--structural-findings", str(raw), "--out", str(out_json)],
+            capture_output=True, text=True)
+        data = json.loads(out_json.read_text(encoding="utf-8")) if r.returncode == 0 else {}
+        check("extract-raw-not-published",
+              r.returncode == 0 and data.get("problems_by_type") == []
+              and data.get("findings_summary", {}).get("adjudication") == "unadjudicated"
+              and "total" not in data.get("findings_summary", {})
+              and "top_laws" not in data)
+
 
 if __name__ == "__main__":
     test_render_tables()
@@ -1189,7 +1254,7 @@ if __name__ == "__main__":
     test_workflow_pr_create_fail_closed_guard_mutations()
     test_consistency_snapshot_pairs()
     test_klaw_results_guard_rejects_duplicates_fake_labels_bad_metadata_and_markers()
-    test_findings_summary_renders_grade_and_citation_edges()
+    test_findings_summary_adjudicated_only()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
         raise SystemExit(1)
