@@ -4634,7 +4634,9 @@ struct DependabotEntry {
     seen_commit_msg_keys: BTreeSet<String>,
     groups: BTreeMap<String, BTreeSet<String>>,
     group_update_types: BTreeMap<String, BTreeSet<String>>,
+    update_types_item_groups: BTreeSet<String>,
     ignore_dependencies: Vec<String>,
+    ignore_item_lines: usize,
     seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -4836,6 +4838,7 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             }
             if in_update_types && indent >= update_types_indent {
                 if let (Some(ent), Some((gname, _))) = (entries.last_mut(), cur_group.as_ref()) {
+                    ent.update_types_item_groups.insert(gname.clone());
                     match unquote_yaml_scalar(item) {
                         Ok(ut) => {
                             let ut = ut.trim();
@@ -4863,6 +4866,7 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
             }
             if in_ignore && indent > ignore_indent {
                 if let Some(ent) = entries.last_mut() {
+                    ent.ignore_item_lines += 1;
                     match split_yaml_kv(item) {
                         Some((k, v)) => {
                             let key = match unquote_yaml_scalar(k) {
@@ -5145,6 +5149,7 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     } else {
                         match parse_yaml_flow_sequence(val_raw) {
                             Ok(items) if !items.is_empty() => {
+                                ent.update_types_item_groups.insert(gname.clone());
                                 let set = ent.group_update_types.entry(gname.clone()).or_default();
                                 for item in items {
                                     if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&item.as_str()) {
@@ -5295,6 +5300,20 @@ fn check_dependabot(root: &Path, errs: &mut Vec<String>) {
                     ));
                 }
             }
+        }
+        for (gname, subkeys) in &ent.seen_group_subkeys {
+            if subkeys.contains("update-types") && !ent.update_types_item_groups.contains(gname) {
+                errs.push(format!(
+                    ".github/dependabot.yml `{}` 항목의 그룹 `{gname}` 의 `update-types:` 가 비어 있음 (허용값 minor, patch 중 하나 이상 필요)",
+                    ent.ecosystem
+                ));
+            }
+        }
+        if ent.seen_keys.contains("ignore") && ent.ignore_item_lines == 0 {
+            errs.push(format!(
+                ".github/dependabot.yml `{}` 항목의 `ignore:` 가 비어 있음 (`- dependency-name:` 항목 필요)",
+                ent.ecosystem
+            ));
         }
         if ent.ecosystem == "cargo" {
             let has_group = ent
@@ -9333,6 +9352,20 @@ mod tests {
                     1,
                 ),
                 "update-types` 값 `minor` 은 중복",
+            ),
+            (
+                "empty block update-types",
+                extended.replacen(
+                    "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                    "        update-types:\n",
+                    1,
+                ),
+                "`update-types:` 가 비어 있음",
+            ),
+            (
+                "empty block ignore",
+                extended.replacen(ignore_block, "    ignore:\n", 1),
+                "`ignore:` 가 비어 있음",
             ),
         ];
         for (label, mutated, needle) in bad_cases {
