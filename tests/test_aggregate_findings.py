@@ -39,6 +39,7 @@ def check(name, cond):
 def main():
     s = agg.aggregate(ROWS)
     check("total", s["total"] == 4)
+    check("unadjudicated", s["adjudication"] == "unadjudicated")
     check("laws", s["laws_with_findings"] == 2)
     check("by_grade", s["by_grade"] == {"A": 3, "M": 1})
     check("dangling_total", s["dangling_total"] == 2)
@@ -87,7 +88,11 @@ def main():
         data = json.loads(out.read_text(encoding="utf-8"))
         check("cli total", data["total"] == 4)
         check("cli snapshot", data["snapshot_date"] == "2026-12-18")
-        check("md has kind", "danglingArticle" in md.read_text(encoding="utf-8"))
+        md_text = md.read_text(encoding="utf-8")
+        check("md has kind", "danglingArticle" in md_text)
+        check("md candidate wording",
+              "오탐 판정 전" in md_text and "문제 탐지 법령" not in md_text
+              and "법령별 문제 건수" not in md_text)
 
         empty = td / "empty.jsonl"
         empty.write_text("", encoding="utf-8")

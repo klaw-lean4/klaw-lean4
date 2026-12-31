@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Aggregate structural findings into public summary statistics.
+"""Aggregate structural findings into candidate summary statistics.
+
+Raw detections are unadjudicated candidates, not confirmed problems:
+the 2026-12-31 adjudication found a 70.3% false-positive rate, so
+these totals must never be published as problem counts. Publish only
+adjudicated true positives (see render_readme_results.py, which
+refuses legacy totals).
 
 Runs where the corpus data lives (build host), as the analysis step
 after corpus promotion loads structural_findings.jsonl into the portal
@@ -40,9 +46,10 @@ def scan_sensitive(text):
 
 
 CAVEAT = (
-    "탐지 단위 기준 집계다. 범위 인용은 단위별로 펼쳐져 건수가 부풀 수 있고, "
-    "구법·부칙 경과규정 인용처럼 맥락상 정상인 인용도 포함될 수 있다. "
-    "법률적 판단이 아니라 탐지 결과의 집계다."
+    "오탐 판정 전 탐지 후보 집계다. 범위 인용은 단위별로 펼쳐져 건수가 부풀 수 "
+    "있고, 구법·부칙 경과규정 인용처럼 맥락상 정상인 인용도 포함될 수 있다. "
+    "판정 전 총건수를 문제 건수로 게시해서는 안 되며, 법률적 판단이 아니라 "
+    "탐지 결과의 집계다."
 )
 
 
@@ -109,6 +116,7 @@ def aggregate(rows, top_laws=15, examples_per_kind=1):
     dangling = sum(c for k, c in by_kind.items() if k.startswith("dangling"))
     deleted = sum(c for k, c in by_kind.items() if k.startswith("deleted"))
     return {
+        "adjudication": "unadjudicated",
         "total": len(rows),
         "laws_with_findings": len(by_law),
         "by_grade": dict(sorted(by_grade.items())),
@@ -126,12 +134,12 @@ def aggregate(rows, top_laws=15, examples_per_kind=1):
 
 
 def render_md(summary, snapshot_date=None):
-    lines = ["# 코퍼스 findings 분석 (자동 생성)", ""]
+    lines = ["# 코퍼스 findings 후보 분석 (자동 생성, 오탐 판정 전)", ""]
     if snapshot_date:
         lines.append(f"- 스냅샷 기준일: {snapshot_date}")
     lines.append(
-        f"- 전체 {summary['total']:,}건, 문제 탐지 법령 "
-        f"{summary['laws_with_findings']:,}개")
+        f"- 탐지 후보 전체 {summary['total']:,}건 (오탐 판정 전, 문제 건수 아님), "
+        f"후보가 나온 법령 {summary['laws_with_findings']:,}개")
     grades = ", ".join(
         f"grade {g} {c:,}건" for g, c in summary["by_grade"].items())
     lines.append(f"- {grades}")
@@ -140,11 +148,11 @@ def render_md(summary, snapshot_date=None):
         f"삭제 조항 인용(deleted*) {summary['deleted_total']:,}건")
     if "citation_edges" in summary:
         lines.append(f"- 인용 관계 {summary['citation_edges']:,}건")
-    lines += ["", "## 유형별 건수", "", "| 유형 | 건수 | grade |", "|---|---:|---|"]
+    lines += ["", "## 유형별 후보 건수 (판정 전)", "", "| 유형 | 후보 건수 | grade |", "|---|---:|---|"]
     for k in summary["by_kind"]:
         g = " / ".join(f"{a} {b:,}" for a, b in k["grades"].items())
         lines.append(f"| {k['kind']} | {k['count']:,} | {g} |")
-    lines += ["", "## 법령별 문제 건수 상위", "", "| 순위 | 법령 | 건수 |",
+    lines += ["", "## 법령별 후보 건수 상위 (판정 전)", "", "| 순위 | 법령 | 후보 건수 |",
               "|---:|---|---:|"]
     for i, law in enumerate(summary["top_laws"], 1):
         lines.append(f"| {i} | {law['law']} | {law['count']:,} |")

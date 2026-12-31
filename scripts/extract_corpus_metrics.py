@@ -18,10 +18,12 @@ findings.jsonl rows (optional): {"law": "...", "article": "...", "finding": "...
 Only rows with "confirmed": true are included as confirmed cases.
 
 --structural-findings takes the raw structural_findings.jsonl produced
-by corpus promotion and aggregates it (scripts/aggregate_findings.py):
-problems_by_type, findings_summary, top_laws and example_cases are
-filled automatically, so the analysis step no longer depends on a
-hand-computed summary. This is the step that runs at build completion /
+by corpus promotion. Raw detections are unadjudicated candidates: most
+were false positives in the 2026-12-31 adjudication (70.3%), so this
+step must NOT publish their totals as problem counts. It only records
+that adjudication is pending; problems_by_type / top_laws / totals are
+filled in afterwards from adjudicated true positives, never from the
+raw aggregation. This is the step that runs at build completion /
 promotion time on the build host.
 """
 import argparse
@@ -97,9 +99,20 @@ def main():
         metrics["documents"] = project(
             summary.get("documents", []), DOCUMENT_KEYS
         )
-        metrics["problems_by_type"] = project(
-            summary.get("problems_by_type", []), PROBLEM_KEYS
-        )
+        # problems_by_type는 오탐 판정 후 정탐 수치만 허용한다. summary가
+        # 판정 완료를 명시하지 않으면 원시 탐지 총건수로 보고 버린다.
+        if summary.get("adjudication") == "adjudicated":
+            metrics["problems_by_type"] = project(
+                summary.get("problems_by_type", []), PROBLEM_KEYS
+            )
+            fs = summary.get("findings_summary") or {}
+            metrics["findings_summary"] = {
+                k: fs[k] for k in (
+                    "adjudication", "true_positives", "false_positives",
+                    "indeterminate", "audit_sample_size",
+                    "audit_weighted_error_rate_pct", "audit_ci_low_pct",
+                    "audit_ci_high_pct", "caveat") if k in fs
+            }
     if args.citation_edges and not args.structural_findings:
         print("--citation-edges requires --structural-findings",
               file=sys.stderr)
@@ -111,16 +124,11 @@ def main():
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        metrics["problems_by_type"] = [
-            {"label": k["kind"], "count": k["count"]}
-            for k in summary["by_kind"]
-        ]
+        # 원시 탐지는 오탐 판정 전 후보일 뿐이라 총건수·유형별·법령별
+        # 수치를 metrics에 넣지 않는다. 판정 후 정탐 수치만 별도로 채운다.
+        metrics["problems_by_type"] = []
         metrics["findings_summary"] = {
-            "total": summary["total"],
-            "laws_with_findings": summary["laws_with_findings"],
-            "by_grade": summary["by_grade"],
-            "dangling_total": summary["dangling_total"],
-            "deleted_total": summary["deleted_total"],
+            "adjudication": "unadjudicated",
             "caveat": summary["caveat"],
         }
         if args.citation_edges:
@@ -133,9 +141,7 @@ def main():
                 print("no citation-edge rows: refusing vacuous count",
                       file=sys.stderr)
                 return 1
-            metrics["findings_summary"]["citation_edges"] = len(edges)
-        metrics["top_laws"] = summary["top_laws"]
-        metrics["example_cases"] = summary["examples"]
+            metrics["citation_edges"] = len(edges)
     if args.findings:
         for line in Path(args.findings).read_text(encoding="utf-8").splitlines():
             line = line.strip()
