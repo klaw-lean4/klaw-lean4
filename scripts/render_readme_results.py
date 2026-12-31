@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Render the klaw-results section of README.md from a metrics JSON file.
 
+Findings figures are published only after false-positive adjudication:
+raw detection totals (unadjudicated candidates) are refused, never
+rendered as problem counts. Only adjudicated true positives, the
+false-positive count/rate, and the indeterminate count may appear.
+
 Deterministic and idempotent: same JSON + same README -> same output.
 Only the region between the klaw-results markers is replaced.
 """
@@ -102,52 +107,89 @@ def render(metrics):
             )
         lines.append("")
 
+    # 오탐 판정 전 탐지 총건수는 문제 건수로 게시하지 않는다(fail-closed).
+    # 레거시 총건수 필드나 법령별 상위 표가 metrics에 남아 있으면 렌더를
+    # 거부해, 자동 갱신이 오탐 포함 수치를 되살리지 못하게 한다.
+    fs = metrics.get("findings_summary") or {}
+    legacy = [k for k in ("total", "laws_with_findings", "by_grade",
+                          "dangling_total", "deleted_total",
+                          "citation_edges") if k in fs]
+    if legacy or metrics.get("top_laws") or metrics.get("example_cases"):
+        raise ValueError(
+            "unadjudicated findings totals must not be rendered "
+            f"(legacy fields: {legacy}, top_laws: "
+            f"{bool(metrics.get('top_laws'))}, example_cases: "
+            f"{bool(metrics.get('example_cases'))}); publish only "
+            "adjudicated true positives")
     problems = metrics.get("problems_by_type") or []
-    lines.append("### 탐지된 문제 통계")
+    adjudicated = fs.get("adjudication") == "adjudicated"
+    if problems and not adjudicated:
+        raise ValueError(
+            "problems_by_type without false-positive adjudication must "
+            "not be rendered")
+    lines.append("### 오탐 판정 후 정탐 통계")
     lines.append("")
     if problems:
-        lines.append("| 문제 유형 | 건수 |")
+        lines.append("| 문제 유형 | 정탐 건수 |")
         lines.append("|---|---:|")
         for p in problems:
             lines.append(f"| {esc(p['label'])} | {esc(fmt_int(p.get('count')))} |")
+    elif fs.get("adjudication") == "unadjudicated":
+        lines.append(
+            "탐지 후보의 오탐 판정이 끝나지 않아 확정 문제 건수는 아직 "
+            "게시하지 않습니다.")
+    elif status == "running":
+        lines.append("현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.")
     else:
-        if status == "running":
-            lines.append("현재 빌드·분석이 진행 중이라 유형별 확정 통계는 아직 없습니다.")
-        else:
-            lines.append("유형별 통계가 없습니다.")
+        lines.append("유형별 통계가 없습니다.")
     lines.append("")
-
-    fs = metrics.get("findings_summary") or {}
-    if fs:
-        summary = (
-            f"전체 탐지 **{esc(fmt_int(fs.get('total')))}건**, "
-            f"문제 탐지 법령 **{esc(fmt_int(fs.get('laws_with_findings')))}개**, "
-            f"인용 단절 {esc(fmt_int(fs.get('dangling_total')))}건, "
-            f"삭제 조항 인용 {esc(fmt_int(fs.get('deleted_total')))}건.")
-        by_grade = fs.get("by_grade") or {}
-        if isinstance(by_grade, dict) and by_grade:
-            grades = ", ".join(
-                f"grade {esc(k)} {esc(fmt_int(by_grade[k]))}건"
-                for k in sorted(by_grade, key=str))
-            summary = summary[:-1] + f" ({grades})."
-        if isinstance(fs.get("citation_edges"), int) and not isinstance(fs.get("citation_edges"), bool):
-            summary = summary[:-1] + f", 인용 간선 {esc(fmt_int(fs['citation_edges']))}건."
-        lines.append(summary)
+    if adjudicated:
+        tp_n = fs.get("true_positives")
+        fp_n = fs.get("false_positives")
+        ind_n = fs.get("indeterminate")
+        for name, val in (("true_positives", tp_n),
+                          ("false_positives", fp_n),
+                          ("indeterminate", ind_n)):
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise ValueError(f"findings_summary.{name} is not a "
+                                 f"non-negative integer: {val!r}")
+        if problems:
+            counts = [p.get("count") for p in problems]
+            if (not all(isinstance(c, int) and not isinstance(c, bool)
+                        and c >= 0 for c in counts)
+                    or sum(counts) != tp_n):
+                raise ValueError(
+                    "problems_by_type counts must sum to "
+                    f"true_positives ({tp_n})")
+        denom = tp_n + fp_n
+        rate = f"{fp_n / denom * 100:.1f}%" if denom else "—"
+        lines.append(
+            f"오탐 판정을 거친 정탐은 **{tp_n:,}건**이다. 같은 탐지 후보 중 "
+            f"오탐 {fp_n:,}건, 판정불가 {ind_n:,}건이 확인돼 "
+            f"오탐률(오탐/(정탐+오탐))은 **{rate}**이며, 판정불가는 확정 "
+            f"수치에서 제외했다.")
         lines.append("")
+        audit_n = fs.get("audit_sample_size")
+        err = fs.get("audit_weighted_error_rate_pct")
+        lo = fs.get("audit_ci_low_pct")
+        hi = fs.get("audit_ci_high_pct")
+        audit_fields = (audit_n, err, lo, hi)
+        if any(x is not None for x in audit_fields) and not (
+                isinstance(audit_n, int) and not isinstance(audit_n, bool)
+                and audit_n > 0
+                and all(isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        for x in (err, lo, hi))):
+            raise ValueError("incomplete/invalid audit disclosure fields")
+        if audit_n is not None:
+            lines.append(
+                f"> 정탐 {tp_n:,}건은 상한이다. 독립 표본 감사({audit_n:,}건) "
+                f"가중 오류율 추정 {err:.1f}%(95% 구간 {lo:.1f}~{hi:.1f}%)가 "
+                f"남아 있어 실제 정탐은 이보다 적을 수 있다.")
+            lines.append("")
         if fs.get("caveat"):
             lines.append(f"> {esc(fs['caveat'])}")
             lines.append("")
-
-    top_laws = metrics.get("top_laws") or []
-    if top_laws:
-        lines.append("### 법령별 문제 건수 상위")
-        lines.append("")
-        lines.append("| 순위 | 법령 | 건수 |")
-        lines.append("|---:|---|---:|")
-        for i, law in enumerate(top_laws, 1):
-            lines.append(
-                f"| {i} | {esc(law['law'])} | {esc(fmt_int(law.get('count')))} |")
-        lines.append("")
 
     cases = metrics.get("confirmed_cases") or []
     lines.append("### 원문 대조로 확인된 대표 사례")
@@ -316,7 +358,11 @@ def main(argv):
         for e in errors:
             print(f"consistency error: {e}", file=sys.stderr)
         return 1
-    section = render(metrics)
+    try:
+        section = render(metrics)
+    except ValueError as exc:
+        print(f"render error: {exc}", file=sys.stderr)
+        return 1
     if metrics.get("build_status") == "running":
         for phrase in ("코퍼스 빌드 진행 중", "1차 확정치"):
             if phrase not in section:

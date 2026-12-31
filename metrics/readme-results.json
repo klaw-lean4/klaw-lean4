@@ -1,7 +1,7 @@
 {
   "snapshot_date": "2026-12-18",
   "build_status": "completed",
-  "updated_at": "2026-12-31",
+  "updated_at": "2027-01-01",
   "documents": [
     {
       "label": "법령·행정규칙 (law)",
@@ -23,99 +23,119 @@
   ],
   "problems_by_type": [
     {
-      "label": "itemJump",
-      "count": 5694
-    },
-    {
       "label": "danglingArticle",
-      "count": 3707
-    },
-    {
-      "label": "danglingMok",
-      "count": 3423
-    },
-    {
-      "label": "danglingItem",
-      "count": 3270
+      "count": 1738
     },
     {
       "label": "danglingPara",
-      "count": 3199
-    },
-    {
-      "label": "delegationUnreceived",
-      "count": 1891
-    },
-    {
-      "label": "danglingAnnex",
-      "count": 1418
+      "count": 1352
     },
     {
       "label": "deletedArticle",
-      "count": 1408
+      "count": 1224
+    },
+    {
+      "label": "danglingItem",
+      "count": 1223
     },
     {
       "label": "paraJump",
-      "count": 1114
+      "count": 407
     },
     {
-      "label": "deletedItem",
-      "count": 547
+      "label": "itemJump",
+      "count": 394
     },
     {
       "label": "deletedPara",
-      "count": 514
+      "count": 243
     },
     {
-      "label": "addendumDangling",
-      "count": 389
+      "label": "deletedItem",
+      "count": 222
     },
     {
-      "label": "duplicateArticle",
-      "count": 260
-    },
-    {
-      "label": "unconstitutionalAmendedAfter",
-      "count": 154
+      "label": "danglingMok",
+      "count": 157
     },
     {
       "label": "citeOrder",
       "count": 88
     },
     {
+      "label": "danglingAnnex",
+      "count": 79
+    },
+    {
       "label": "provisionExpired",
       "count": 41
     },
     {
-      "label": "unconstitutionalInForce",
-      "count": 27
+      "label": "unconstitutionalAmendedAfter",
+      "count": 23
     },
     {
-      "label": "deletedMok",
+      "label": "duplicateArticle",
+      "count": 22
+    },
+    {
+      "label": "unconstitutionalInForce",
       "count": 20
     },
     {
-      "label": "junyongCycle",
-      "count": 17
+      "label": "deletedMok",
+      "count": 11
     },
     {
       "label": "repeatedWord",
-      "count": 13
-    },
-    {
-      "label": "effectiveDate",
-      "count": 6
+      "count": 11
     },
     {
       "label": "invalidDate",
       "count": 6
     },
     {
+      "label": "junyongCycle",
+      "count": 1
+    },
+    {
+      "label": "addendumDangling",
+      "count": 0
+    },
+    {
+      "label": "delegationUnreceived",
+      "count": 0
+    },
+    {
+      "label": "effectiveDate",
+      "count": 0
+    },
+    {
       "label": "treatyCiteMissing",
-      "count": 3
+      "count": 0
     }
   ],
   "confirmed_cases": [
+    {
+      "law": "부동산등기법",
+      "article": "제29조",
+      "finding": "삭제된 「지방세법」 제20조의2를 분할납부 근거로 실체 인용"
+    },
+    {
+      "law": "지방자치단체에 대한 행정감사규정",
+      "article": "제7조",
+      "finding": "같은 규정에 존재하지 않는 제190조제2항을 인용"
+    },
+    {
+      "law": "형법",
+      "article": "제269조·제270조",
+      "finding": "헌법불합치 결정의 개정 시한(2020-12-31) 경과 후에도 존치"
+    },
+    {
+      "law": "날짜 표기 오류 (invalidDate)",
+      "article": "6건 전건",
+      "finding": "원문에 존재하지 않는 날짜인 \"6월 31일\"이 실재"
+    },
     {
       "law": "주류제조관리사에 관한 규칙",
       "article": "제5조",
@@ -132,219 +152,16 @@
       "finding": "시행령 제49조 제3호 라목을 인용하지만 제49조 제3호에는 목이 없음"
     }
   ],
-  "source_note": "법제처 공식 원문 스냅샷(2026-12-18) 집계. 2026-12-31 빌드 완료·포털 승격 완료 기준이며, 자치법규 건수는 재확인 중이라 기존 확정치를 유지한다.",
+  "source_note": "법제처 공식 원문 스냅샷(2026-12-18) 집계. 탐지 후보는 2026-12-31~2027-01-01 오탐 판정을 거쳐 정탐만 확정 수치로 올렸고, 자치법규 건수는 재확인 중이라 기존 확정치를 유지한다.",
   "findings_summary": {
-    "total": 27209,
-    "laws_with_findings": 7177,
-    "by_grade": {
-      "A": 18000,
-      "M": 9209
-    },
-    "dangling_total": 15017,
-    "deleted_total": 2489,
-    "caveat": "탐지 단위 기준 집계다. 범위 인용은 단위별로 펼쳐져 건수가 부풀 수 있고, 구법·부칙 경과규정 인용처럼 맥락상 정상인 인용도 포함될 수 있다. 법률적 판단이 아니라 탐지 결과의 집계다.",
-    "citation_edges": 2414
-  },
-  "top_laws": [
-    {
-      "law": "제주특별자치도 설치 및 국제자유도시 조성을 위한 특별법",
-      "count": 465
-    },
-    {
-      "law": "위험물안전관리에 관한 세부기준",
-      "count": 163
-    },
-    {
-      "law": "전남광주통합특별시 설치를 위한 특별법",
-      "count": 135
-    },
-    {
-      "law": "조세특례제한법 시행령",
-      "count": 127
-    },
-    {
-      "law": "통합공고",
-      "count": 120
-    },
-    {
-      "law": "자본시장과 금융투자업에 관한 법률 시행령",
-      "count": 117
-    },
-    {
-      "law": "어선설비기준",
-      "count": 106
-    },
-    {
-      "law": "민간임대주택에 관한 특별법",
-      "count": 105
-    },
-    {
-      "law": "해상업무용 무선설비의 기술기준",
-      "count": 93
-    },
-    {
-      "law": "교통ㆍ에너지ㆍ환경세법 시행령",
-      "count": 92
-    },
-    {
-      "law": "통신비밀보호법",
-      "count": 86
-    },
-    {
-      "law": "관세청과 그 소속기관 직제 시행규칙",
-      "count": 84
-    },
-    {
-      "law": "조세특례제한법",
-      "count": 82
-    },
-    {
-      "law": "상법",
-      "count": 77
-    },
-    {
-      "law": "행정권한의 위임 및 위탁에 관한 규정",
-      "count": 76
-    }
-  ],
-  "example_cases": [
-    {
-      "kind": "itemJump",
-      "law": "장학금 규정 시행규칙",
-      "article": "제5조제1항",
-      "finding": "원문 XML의 제5조 제1항 호 번호가 제2호 다음 제4호로 이어진다"
-    },
-    {
-      "kind": "danglingArticle",
-      "law": "상법시행법",
-      "article": "제29조",
-      "finding": "「상법시행법」 제268조는 없다"
-    },
-    {
-      "kind": "danglingMok",
-      "law": "과학기술기본법 시행규칙",
-      "article": "제9조제1항",
-      "finding": "제49조 제3호에는 라목이 없다"
-    },
-    {
-      "kind": "danglingItem",
-      "law": "금융중심지의 조성과 발전에 관한 법률",
-      "article": "제2조제1항제2호",
-      "finding": "제38조에는 제11호가 없다"
-    },
-    {
-      "kind": "danglingPara",
-      "law": "상법시행법",
-      "article": "제18조",
-      "finding": "제336조에는 제3항이 없다 (항 2개)"
-    },
-    {
-      "kind": "delegationUnreceived",
-      "law": "일제강점하 반민족행위 진상규명에 관한 특별법",
-      "article": "제15조",
-      "finding": "제15조의 대통령령 위임을 「일제강점하반민족행위 진상규명에 관한 특별법 시행령」이 '법 제15조'로 인용하지 않는다"
-    },
-    {
-      "kind": "danglingAnnex",
-      "law": "금융복합기업집단의 감독에 관한 법률",
-      "article": "제25조제2항",
-      "finding": "이 법령의 별표 목록에 없는 인용: 별표 1"
-    },
-    {
-      "kind": "deletedArticle",
-      "law": "상법시행법",
-      "article": "제6조",
-      "finding": "「상법」 제31조는 삭제되었다"
-    },
-    {
-      "kind": "paraJump",
-      "law": "자영농업고등학교 육성에 관한 규정",
-      "article": "제5조",
-      "finding": "원문 XML의 제5조 항 번호가 ② 다음 ②로 이어진다"
-    },
-    {
-      "kind": "deletedItem",
-      "law": "한국교통안전공단법",
-      "article": "제6조제1항제14호",
-      "finding": "제6조 제1항 제7호는 삭제되었다"
-    },
-    {
-      "kind": "deletedPara",
-      "law": "선거관리위원회 별정직공무원 규칙",
-      "article": "제10조",
-      "finding": "제4조의4 제3항은 삭제되었다"
-    },
-    {
-      "kind": "addendumDangling",
-      "law": "보건의료인력 수급추계위원회 규칙",
-      "article": "",
-      "finding": "최근 부칙(20250731)이 가리키는 제22조의 개정규정이 본문에 없다"
-    },
-    {
-      "kind": "duplicateArticle",
-      "law": "금융투자업분야 약관심사 가이드라인",
-      "article": "제18조",
-      "finding": "제18조가 2번 나온다"
-    },
-    {
-      "kind": "unconstitutionalAmendedAfter",
-      "law": "국가유공자 등 예우 및 지원에 관한 법률",
-      "article": "제31조",
-      "finding": "헌재 2004헌마675 헌법불합치, 개선입법 시한 20070630 경과, 제31조 제1항가 현행 원문에 있다 (종국 20060223 뒤 개정 표지 20210105)"
-    },
-    {
-      "kind": "citeOrder",
-      "law": "비밀보호규칙",
-      "article": "제9조",
-      "finding": "인용 '제5호제3항'의 단위가 조 > 항 > 호 > 목 순서로 내려가지 않는다"
-    },
-    {
-      "kind": "provisionExpired",
-      "law": "항만인력공급체제의 개편을 위한 지원특별법",
-      "article": "제6조의3",
-      "finding": "부칙(2016.5.29.)이 정한 제6조의3의 효력 기한 2020.12.31.이 기준일 2026.12.18. 전에 지났고, 그 조항이 본문에 있다"
-    },
-    {
-      "kind": "unconstitutionalInForce",
-      "law": "국가보안법",
-      "article": "제13조",
-      "finding": "헌재 2002헌가5 위헌결정 대상 제13조가 현행 원문에 아직 있다 (종국 20021128 뒤 개정 표지 없음)"
-    },
-    {
-      "kind": "deletedMok",
-      "law": "노숙인 등의 복지 및 자립지원에 관한 법률 시행령",
-      "article": "제6조제1항제1호",
-      "finding": "제2조 제5호 나목은 삭제되었다"
-    },
-    {
-      "kind": "junyongCycle",
-      "law": "군에서의 형의 집행 및 군수용자의 처우에 관한 법률 시행규칙",
-      "article": "제131조",
-      "finding": "준용 순환: 군에서의 형의 집행 및 군수용자의 처우에 관한 법률 시행규칙 제131조제2항 → 군에서의 형의 집행 및 군수용자의 처우에 관한 법률 시행규칙 제131조제2항"
-    },
-    {
-      "kind": "repeatedWord",
-      "law": "고등학교 이하 각급 학교 설립ㆍ운영 규정",
-      "article": "",
-      "finding": "부칙(19970923): 같은 어절 '이'가 잇달아 나온다"
-    },
-    {
-      "kind": "effectiveDate",
-      "law": "민사소송 등에서의 전자문서 이용 등에 관한 법률",
-      "article": "",
-      "finding": "부칙 '이 법은 2024년 8월 1일부터 시행한다'에 따른 시행일은 2024.8.1.인데 법령정보 시행일자는 2025.2.3.이다"
-    },
-    {
-      "kind": "invalidDate",
-      "law": "해양생태계의 보전 및 관리에 관한 법률 시행규칙",
-      "article": "",
-      "finding": "부칙(20070404): 날짜 '2007년 6월 31일'은 달력에 없다(6월은 30일까지)"
-    },
-    {
-      "kind": "treatyCiteMissing",
-      "law": "해양사고 특별조사부 운영지침",
-      "article": "제47조",
-      "finding": "해양사고 특별조사부 운영지침 제47조가 인용한 「항해의 안전에 대한 불법행위의 억제를 위한 협약」 제3조의2가 조약 원문(조약 1645) 본문에 없다 (본문의 조는 제1조~제22조)"
-    }
-  ]
+    "adjudication": "adjudicated",
+    "true_positives": 7262,
+    "false_positives": 17166,
+    "indeterminate": 2781,
+    "audit_sample_size": 455,
+    "audit_weighted_error_rate_pct": 8.9,
+    "audit_ci_low_pct": 6.2,
+    "audit_ci_high_pct": 11.5,
+    "caveat": "탐지 후보 전건을 원문 대조로 판정한 결과다. 판정불가는 확정 수치에서 제외했고, 정탐 건수는 상한으로 읽어야 한다. 법률적 판단이 아니라 조문 문구와 구조에서 확인한 기계적·형식적 사실의 집계다."
+  }
 }
