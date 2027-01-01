@@ -30001,7 +30001,11 @@ fn fixture() {}
         f.slice_key = stage_ckpt::compute_slice_key(&b1);
         // 선행 단계(parse -> resolve -> incremental -> check) 최소 생산자 계약.
         let laws_p = f.out_dir.join("_laws.jsonl");
-        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        fs::write(
+            &laws_p,
+            b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n",
+        )
+        .unwrap();
         b1.laws_path = Some(laws_p);
         let res_dir = f.out_dir.join("_resolve");
         fs::create_dir_all(&res_dir).unwrap();
@@ -30034,7 +30038,10 @@ fn fixture() {}
         // 무력화되면 잔재가 있어도 스킵이 열려 낡은 sem 산출물을 재사용하게 된다.
         let f = setup_ckpt_nosem_stale_fixture("inv10_1258_nosem_sem_stale_cov");
         let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
-        assert!(mp.is_file(), "--no-sem build must still flush an on-disk manifest");
+        assert!(
+            mp.is_file(),
+            "--no-sem build must still flush an on-disk manifest"
+        );
         let mf_raw = fs::read_to_string(&mp).unwrap();
         let mf: Value = serde_json::from_str(&mf_raw).unwrap();
         let sem_rec = mf
@@ -30067,6 +30074,20 @@ fn fixture() {}
                 "{st} must skip on --no-sem restart with clean out dir (positive contrast)"
             );
         }
+        assert_eq!(
+            b_pos
+                .ckpt
+                .skipped_stages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["parse", "resolve", "incremental", "check", "sem"],
+            "--no-sem positive skip must record sem among skipped_stages"
+        );
+        assert!(
+            b_pos.rep.is_none() && b_pos.gpu_sem_report.is_none(),
+            "--no-sem sem skip must not restore coverage rep or gpu_sem_report"
+        );
         drop(b_pos);
 
         // 음성 대조: 같은 매니페스트 그대로 두고 out 에 잔재 coverage.json 만 남기면
@@ -30087,6 +30108,10 @@ fn fixture() {}
             "stale coverage.json must refuse the --no-sem sem skip (INV-03)"
         );
         assert!(
+            !b_neg.ckpt.skipped_stages.iter().any(|s| s == "sem"),
+            "refused sem skip must not record sem among skipped_stages"
+        );
+        assert!(
             b_neg.rep.is_none(),
             "refused sem skip must not restore coverage rep"
         );
@@ -30095,6 +30120,164 @@ fn fixture() {}
             "refused sem skip must not restore gpu_sem_report"
         );
         drop(b_neg);
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn inv10_1259_nosem_sem_skip_refuses_stale_dir_counts_and_absent_residue() {
+        // #1259 validNB-1 후속: --no-sem sem 레코드의 0개 dir_counts(shards||rec, sem|jsonl|rec)와
+        // 나머지 absent_outputs(shards/.complete, typing.jsonl)가 잔재를 거부하는 효과를 고정한다.
+        // #1259 는 coverage.json 만 고정했으므로 나머지 기대값이 통째로 빠진 변이(M4)가 살아남았다
+        // (INV-03/INV-10).
+        let f = setup_ckpt_nosem_stale_fixture("inv10_1259_nosem_sem_stale_dir_counts");
+        let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
+        let mf_raw = fs::read_to_string(&mp).unwrap();
+        let mf: Value = serde_json::from_str(&mf_raw).unwrap();
+        let sem_rec = mf
+            .get("slices")
+            .and_then(|s| s.get(f.slice_key.as_str()))
+            .and_then(|s| s.get("stages"))
+            .and_then(|s| s.get("sem"))
+            .expect("manifest must record the no_sem sem stage");
+        let absent: Vec<&str> = sem_rec
+            .get("absent_outputs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            absent,
+            vec!["shards/.complete", "coverage.json", "typing.jsonl"],
+            "no_sem sem record must declare all three absent outputs: {sem_rec}"
+        );
+        let dir_counts: BTreeMap<&str, u64> = sem_rec
+            .get("dir_counts")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str(),
+                            v.as_u64().expect("dir count must be an unsigned integer"),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| panic!("no_sem sem record must declare dir_counts: {sem_rec}"));
+        assert_eq!(
+            dir_counts,
+            BTreeMap::from([("shards||rec", 0), ("sem|jsonl|rec", 0)]),
+            "no_sem sem record must pin both stale-dir counts to zero: {sem_rec}"
+        );
+
+        // 양성 대조: 잔재가 없는 같은 픽스처에서는 sem 스킵이 열린다(기록 자체는 유효).
+        let mut b_pos = ckpt_nosem_stale_make_build(&f);
+        stage_ckpt::init_runtime(&mut b_pos);
+        for st in ["parse", "resolve", "incremental", "check", "sem"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_pos, st).unwrap(),
+                true,
+                "{st} must skip on --no-sem restart with clean out dir (positive contrast)"
+            );
+        }
+        drop(b_pos);
+
+        // 음성 대조(INV-10 쌍): 같은 매니페스트 그대로 두고 out 에 잔재를 한 번에 하나씩만
+        // 남기면 선행 단계 스킵은 유지되되 sem 스킵만 거부된다.
+        //  - shards/law-00.jsonl → dir_counts "shards||rec"=0 (check_dir_count_spec 경로)
+        //  - sem/010203.jsonl    → dir_counts "sem|jsonl|rec"=0 (check_dir_count_spec 경로)
+        //  - shards/.complete    → absent_outputs "shards/.complete"
+        //  - typing.jsonl        → absent_outputs "typing.jsonl"
+        let residues: [(&str, &str); 4] = [(
+            "stale shard jsonl must refuse the --no-sem sem skip (dir_counts shards||rec=0, INV-03)",
+            "shards/law-00.jsonl",
+        ), (
+            "stale sem jsonl must refuse the --no-sem sem skip (dir_counts sem|jsonl|rec=0, INV-03)",
+            "sem/010203.jsonl",
+        ), (
+            "stale shards/.complete must refuse the --no-sem sem skip (absent_outputs, INV-03)",
+            "shards/.complete",
+        ), (
+            "stale typing.jsonl must refuse the --no-sem sem skip (absent_outputs, INV-03)",
+            "typing.jsonl",
+        )];
+        for (why, rel) in residues {
+            let p = f.out_dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"stale\n").unwrap();
+            let mut b_neg = ckpt_nosem_stale_make_build(&f);
+            stage_ckpt::init_runtime(&mut b_neg);
+            for st in ["parse", "resolve", "incremental", "check"] {
+                assert_eq!(
+                    stage_ckpt::try_skip_stage(&mut b_neg, st).unwrap(),
+                    true,
+                    "{st} must still skip with the stale residue {rel} present"
+                );
+            }
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_neg, "sem").unwrap(),
+                false,
+                "{why}"
+            );
+            assert!(
+                !b_neg.ckpt.skipped_stages.iter().any(|s| s == "sem"),
+                "refused sem skip must not record sem among skipped_stages (residue {rel})"
+            );
+            assert!(
+                b_neg.rep.is_none(),
+                "refused sem skip must not restore coverage rep (residue {rel})"
+            );
+            assert!(
+                b_neg.gpu_sem_report.is_none(),
+                "refused sem skip must not restore gpu_sem_report (residue {rel})"
+            );
+            drop(b_neg);
+            // 다음 잔재 대조가 정확히 1개 잔재 차이만 되도록 이 잔재(와 우리가 만든 shards 디렉터리)만
+            // 치운다. out/sem 은 Build::new 가 cache/sem_v_* 로 거는 심볼릭 링크라 지우지 않는다.
+            fs::remove_file(&p).unwrap();
+            if rel.starts_with("shards/") {
+                fs::remove_dir(p.parent().unwrap()).unwrap();
+            }
+        }
+
+        // 깨진 심볼릭 링크 typing.jsonl: p.exists() 는 false 여도 symlink_metadata 가 잔재를
+        // 감지해 sem 스킵을 거부한다(stage_ckpt.rs verify_stage_record_artifacts 경계).
+        #[cfg(unix)]
+        {
+            let link = f.out_dir.join("typing.jsonl");
+            std::os::unix::fs::symlink(f.dir.join("missing_typing_target.jsonl"), &link).unwrap();
+            let mut b_link = ckpt_nosem_stale_make_build(&f);
+            stage_ckpt::init_runtime(&mut b_link);
+            for st in ["parse", "resolve", "incremental", "check"] {
+                assert_eq!(
+                    stage_ckpt::try_skip_stage(&mut b_link, st).unwrap(),
+                    true,
+                    "{st} must still skip with the dangling typing.jsonl symlink present"
+                );
+            }
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_link, "sem").unwrap(),
+                false,
+                "dangling typing.jsonl symlink must refuse the --no-sem sem skip (INV-03)"
+            );
+            assert!(
+                !b_link.ckpt.skipped_stages.iter().any(|s| s == "sem"),
+                "refused sem skip with a dangling symlink must not record sem among skipped_stages"
+            );
+            drop(b_link);
+            fs::remove_file(&link).unwrap();
+        }
+
+        // 잔재를 모두 걷어낸 뒤 같은 매니페스트로 sem 스킵이 다시 열린다(거부 원인이 잔재뿐임 확인).
+        let mut b_reopen = ckpt_nosem_stale_make_build(&f);
+        stage_ckpt::init_runtime(&mut b_reopen);
+        for st in ["parse", "resolve", "incremental", "check", "sem"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_reopen, st).unwrap(),
+                true,
+                "{st} must skip again once every residue is removed (INV-10 positive re-check)"
+            );
+        }
+        drop(b_reopen);
         let _ = fs::remove_dir_all(&f.dir);
     }
 
