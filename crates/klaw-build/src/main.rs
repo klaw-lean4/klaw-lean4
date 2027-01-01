@@ -29543,6 +29543,326 @@ fn fixture() {}
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #1248 validNB1 후속(매니페스트 왕복 재기동 미검증): 3-way(emit+tables+sem) 전건 성공 기록을
+    /// 디스크 매니페스트에 flush 까지 마친 픽스처. 새 Build 인스턴스(재기동)가 디스크의
+    /// `stage_ckpt/manifest.json` 을 다시 읽어 체크포인트 재개 복원을 충실히 수행하는지 검증한다.
+    struct Ckpt3WayRoundtripFixture {
+        dir: PathBuf,
+        raw_dir: PathBuf,
+        out_dir: PathBuf,
+        cache_dir: PathBuf,
+        slice_key: String,
+        emods: Vec<Value>,
+        tmods: Vec<Value>,
+        rep: Value,
+        typing_bytes: Vec<u8>,
+        penalty_targets_bytes: Vec<u8>,
+        penalty_stats_bytes: Vec<u8>,
+    }
+
+    fn ckpt_3way_roundtrip_make_build(f: &Ckpt3WayRoundtripFixture) -> Build {
+        let a = parse_args(&[
+            "all".into(),
+            "--raw".into(),
+            f.raw_dir.to_string_lossy().into(),
+            "--out".into(),
+            f.out_dir.to_string_lossy().into(),
+            "--cache-dir".into(),
+            f.cache_dir.to_string_lossy().into(),
+            "--incremental".into(),
+            "--no-lean".into(),
+        ]);
+        Build::new(
+            a,
+            Env {
+                rust_root: f.dir.clone(),
+                bins: HashMap::new(),
+                probe: json!({
+                    "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                    "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                    "sem_version": SEM_VER_BASE,
+                }),
+            },
+        )
+        .unwrap()
+    }
+
+    fn setup_ckpt_3way_roundtrip_fixture(tag: &str) -> Ckpt3WayRoundtripFixture {
+        let dir = mk_temp_dir(tag);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(raw_dir.join("law.xml"), b"<law id=\"L1\"/>\n").unwrap();
+
+        let emods = vec![
+            Value::String("KLawC.Core".into()),
+            Value::String("KLawC.Dates".into()),
+        ];
+        let tmods = vec![
+            Value::String("KLawC.Tables".into()),
+            Value::String("KLawC.Treaty".into()),
+        ];
+        let rep = json!({
+            "laws": 1, "articles": 1, "units": 1, "parsed": 1, "coverage": 1.0,
+            "ambiguous": 0, "by_unit": {}, "fail_reason": {}, "junyong_edges": 0
+        });
+        let typing_bytes = b"{\"typing\":1}\n".to_vec();
+        let penalty_targets_bytes = b"{\"targets\":0}\n".to_vec();
+        let penalty_stats_bytes =
+            b"{\"penalty_refs\":0,\"held_failed\":0,\"out_of_scope\":0,\"no_target\":0}\n".to_vec();
+
+        let mut f = Ckpt3WayRoundtripFixture {
+            dir,
+            raw_dir,
+            out_dir,
+            cache_dir,
+            slice_key: String::new(),
+            emods: emods.clone(),
+            tmods: tmods.clone(),
+            rep: rep.clone(),
+            typing_bytes: typing_bytes.clone(),
+            penalty_targets_bytes: penalty_targets_bytes.clone(),
+            penalty_stats_bytes: penalty_stats_bytes.clone(),
+        };
+
+        let mut b1 = ckpt_3way_roundtrip_make_build(&f);
+        stage_ckpt::init_runtime(&mut b1);
+        f.slice_key = stage_ckpt::compute_slice_key(&b1);
+        // 선행 단계(parse -> resolve -> incremental -> check) 산출물·블롭 최소 생산자 계약.
+        let laws_p = f.out_dir.join("_laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b1.laws_path = Some(laws_p);
+        let res_dir = f.out_dir.join("_resolve");
+        fs::create_dir_all(&res_dir).unwrap();
+        for file in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(res_dir.join(file), b"").unwrap();
+        }
+        b1.resolve_dir = Some(res_dir);
+        let rc_p = f.out_dir.join("_refs.checked.jsonl");
+        fs::write(&rc_p, b"").unwrap();
+        b1.refs_checked = Some(rc_p);
+        for file in ["faults.jsonl", "expiry.jsonl", "summary.json"] {
+            fs::write(f.out_dir.join(file), b"{}\n").unwrap();
+        }
+        for file in [
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+        ] {
+            fs::write(f.out_dir.join(file), b"").unwrap();
+        }
+        stage_ckpt::record_stage_after_exec(&mut b1, "parse", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
+
+        // sem 단계 기록 계약(비 --no-sem): coverage rep·typing·penalty 파일과 out/sem·out/shards 디렉터리.
+        let sem_dir = f.out_dir.join("sem");
+        let shards_dir = f.out_dir.join("shards");
+        fs::create_dir_all(&sem_dir).unwrap();
+        fs::create_dir_all(&shards_dir).unwrap();
+        fs::write(sem_dir.join("010203.jsonl"), b"{\"_meta\":true}\n").unwrap();
+        fs::write(shards_dir.join("shard_000.jsonl"), b"").unwrap();
+        fs::write(shards_dir.join(".complete"), b"{\"laws\":1,\"files\":1}\n").unwrap();
+        let typing_p = f.out_dir.join("sem_typing.jsonl");
+        let pt_p = f.out_dir.join("sem_penalty_targets.jsonl");
+        let ps_p = f.out_dir.join("sem_penalty_stats.json");
+        fs::write(&typing_p, &typing_bytes).unwrap();
+        fs::write(&pt_p, &penalty_targets_bytes).unwrap();
+        fs::write(&ps_p, &penalty_stats_bytes).unwrap();
+        b1.typing_path = Some(typing_p);
+        b1.penalty = Some((pt_p, ps_p));
+        b1.rep = Some(rep.clone());
+
+        // run_build 의 3-way 전건 성공 분기(`b.emit_ran = emit_ran; b.mods = emods;
+        // b.mods.extend(tmods);` 뒤 emit→tables→sem record, flush)와 동일한 순서로 기록한다.
+        b1.emit_ran = true;
+        b1.mods = emods.clone();
+        b1.mods.extend(tmods.clone());
+        stage_ckpt::record_stage_after_exec(&mut b1, "emit", &emods).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "tables", &tmods).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "sem", &[]).unwrap();
+        flush_manifest_after_stage(&mut b1, "emit+tables+sem").unwrap();
+        drop(b1);
+        f
+    }
+
+    #[test]
+    fn inv10_1248_manifest_roundtrip_restart_restores_3way_emit_tables_sem() {
+        // #1248 validNB1 후속: 매니페스트 기록 → 재기동(새 Build 인스턴스가 디스크 manifest.json
+        // 재로드) → 체크포인트 재개 시 3-way(emit·tables·sem) 복원이 디스크 왕복 뒤에도 모듈·
+        // emit_ran·sem 상태를 그대로 되돌리는지 고정한다(INV-10 양성).
+        let f = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_pos");
+        let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
+        assert!(mp.is_file(), "flush_manifest_after_stage must persist on-disk manifest");
+        let mf_raw = fs::read_to_string(&mp).unwrap();
+        let mf: Value = serde_json::from_str(&mf_raw).unwrap();
+        assert!(mf.get("schema").and_then(|v| v.as_u64()).is_some(), "manifest must carry a numeric schema");
+        let slice = mf
+            .get("slices")
+            .and_then(|s| s.get(f.slice_key.as_str()))
+            .expect("manifest must hold the recorded slice under its 64-hex slice key");
+        let stages = slice.get("stages").expect("slice must hold recorded stages");
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"] {
+            let rec = stages.get(st).unwrap_or_else(|| panic!("manifest stage record missing: {st}"));
+            let sig = rec.get("sig").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(!sig.is_empty(), "{st} sig must be persisted on disk");
+            if st != "emit" {
+                assert_eq!(sig.len(), 64, "{st} sig must be a 64-hex digest on disk");
+            } else {
+                assert_eq!(sig, "disabled:no_lean", "--no-lean emit sig must persist the disabled marker");
+            }
+        }
+        for st in ["norm_checks", "shards", "state"] {
+            assert!(stages.get(st).is_none(), "unrecorded stage {st} must not exist in manifest");
+        }
+        assert_eq!(
+            stages.get("emit").and_then(|r| r.get("meta")).and_then(|m| m.get("emit_mods")),
+            Some(&json!(f.emods)),
+            "emit meta.emit_mods must round-trip to disk verbatim (order included)"
+        );
+        assert_eq!(
+            stages.get("emit").and_then(|r| r.get("meta")).and_then(|m| m.get("emit_ran")),
+            Some(&json!(true)),
+            "emit meta.emit_ran must round-trip to disk"
+        );
+        assert_eq!(
+            stages.get("tables").and_then(|r| r.get("meta")).and_then(|m| m.get("tables_mods")),
+            Some(&json!(f.tmods)),
+            "tables meta.tables_mods must round-trip to disk verbatim"
+        );
+        assert_eq!(
+            stages.get("sem").and_then(|r| r.get("meta")).and_then(|m| m.get("no_sem")),
+            Some(&json!(false)),
+            "sem meta.no_sem must be persisted as false"
+        );
+
+        // 재기동 1: 새 Build 인스턴스가 디스크 매니페스트를 재로드해 재개 복원한다.
+        let mut b2 = ckpt_3way_roundtrip_make_build(&f);
+        stage_ckpt::init_runtime(&mut b2);
+        for st in ["parse", "resolve", "incremental", "check"] {
+            assert_eq!(stage_ckpt::try_skip_stage(&mut b2, st).unwrap(), true, "{st} must skip on restart");
+        }
+        assert!(b2.mods.is_empty(), "pre-stage restores must not invent emit modules");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "emit").unwrap(), true, "emit must skip on restart");
+        assert_eq!(b2.mods, f.emods, "emit restore must reinstate recorded mods after disk reload");
+        assert!(b2.emit_ran, "emit restore must reinstate emit_ran after disk reload");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "tables").unwrap(), true, "tables must skip on restart");
+        let mut want_mods = f.emods.clone();
+        want_mods.extend(f.tmods.clone());
+        assert_eq!(b2.mods, want_mods, "tables restore must append recorded tables mods after emit mods");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "sem").unwrap(), true, "sem must skip on restart");
+        assert_eq!(b2.rep, Some(f.rep.clone()), "sem restore must reload coverage rep from disk blob");
+        let tp = b2.typing_path.as_ref().expect("sem restore must set typing_path");
+        assert_eq!(fs::read(tp).unwrap(), f.typing_bytes, "restored sem typing blob must match recorded bytes");
+        let (pt, ps) = b2.penalty.as_ref().expect("sem restore must set penalty paths");
+        assert_eq!(fs::read(pt).unwrap(), f.penalty_targets_bytes);
+        assert_eq!(fs::read(ps).unwrap(), f.penalty_stats_bytes);
+        assert_eq!(
+            b2.ckpt.skipped_stages,
+            ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        // 재개한 빌드가 다시 매니페스트를 flush 한 뒤의 두 번째 재기동도 동일하게 복원해야 한다.
+        stage_ckpt::flush_manifest_with_policy(&mut b2, "final").unwrap();
+        drop(b2);
+        let mut b3 = ckpt_3way_roundtrip_make_build(&f);
+        stage_ckpt::init_runtime(&mut b3);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"] {
+            assert_eq!(stage_ckpt::try_skip_stage(&mut b3, st).unwrap(), true, "{st} must still skip on second restart");
+        }
+        assert_eq!(b3.mods, want_mods, "second restart restore must match the first");
+        assert!(b3.emit_ran);
+        assert_eq!(b3.rep, Some(f.rep.clone()));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn inv10_1248_manifest_roundtrip_restart_negative_controls_reject_tamper() {
+        // INV-10 음성 대조: 디스크 매니페스트·블롭이 변조/손상되면 재기동 재개는 그 레코드를
+        // 복원하지 않아야 한다(서명 불일치 거부 · 손상 매니페스트 무시 · 블롭 해시 불일치 거부).
+        // 1) 매니페스트 emit 레코드 서명 변조 → emit 스킵 거부, 모듈·emit_ran 비복원.
+        let f1 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_sig");
+        let mp1 = f1.cache_dir.join("stage_ckpt").join("manifest.json");
+        let mut mf1: Value = serde_json::from_str(&fs::read_to_string(&mp1).unwrap()).unwrap();
+        let emit_rec = mf1
+            .get_mut("slices")
+            .unwrap()
+            .get_mut(f1.slice_key.as_str())
+            .unwrap()
+            .get_mut("stages")
+            .unwrap()
+            .get_mut("emit")
+            .unwrap();
+        let orig_sig = emit_rec.get("sig").and_then(|v| v.as_str()).unwrap().to_string();
+        let bad_sig = if orig_sig == "f".repeat(64) { "0".repeat(64) } else { "f".repeat(64) };
+        *emit_rec.get_mut("sig").unwrap() = Value::String(bad_sig);
+        fs::write(&mp1, serde_json::to_vec_pretty(&mf1).unwrap()).unwrap();
+        let mut bn1 = ckpt_3way_roundtrip_make_build(&f1);
+        stage_ckpt::init_runtime(&mut bn1);
+        for st in ["parse", "resolve", "incremental", "check"] {
+            assert_eq!(stage_ckpt::try_skip_stage(&mut bn1, st).unwrap(), true, "{st} must still skip (positive contrast)");
+        }
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut bn1, "emit").unwrap(),
+            false,
+            "tampered emit signature on disk must refuse the emit skip"
+        );
+        assert!(bn1.mods.is_empty(), "rejected emit record must not restore modules");
+        assert!(!bn1.emit_ran, "rejected emit record must not restore emit_ran");
+        drop(bn1);
+        let _ = fs::remove_dir_all(&f1.dir);
+
+        // 2) 손상된 매니페스트(비-JSON) → 어떤 단계도 복원하지 않는다(fail-closed).
+        let f2 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_corrupt");
+        let mp2 = f2.cache_dir.join("stage_ckpt").join("manifest.json");
+        fs::write(&mp2, b"{ this is not json").unwrap();
+        let mut bn2 = ckpt_3way_roundtrip_make_build(&f2);
+        stage_ckpt::init_runtime(&mut bn2);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"] {
+            assert_eq!(stage_ckpt::try_skip_stage(&mut bn2, st).unwrap(), false, "corrupt manifest must not skip {st}");
+        }
+        assert!(bn2.mods.is_empty(), "corrupt manifest must not restore any modules");
+        assert!(!bn2.emit_ran);
+        assert!(bn2.rep.is_none());
+        drop(bn2);
+        let _ = fs::remove_dir_all(&f2.dir);
+
+        // 3) sem 블롭 변조 → sem 만 스킵 거부(rep 비복원), emit·tables 는 정상 복원(양성 대조 유지).
+        let f3 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_blob");
+        let blob_cov = f3
+            .cache_dir
+            .join("stage_ckpt")
+            .join("blobs")
+            .join(&f3.slice_key)
+            .join("sem_coverage.json");
+        assert!(blob_cov.is_file(), "sem coverage blob must exist on disk");
+        fs::write(&blob_cov, b"{\"laws\":999}\n").unwrap();
+        let mut bn3 = ckpt_3way_roundtrip_make_build(&f3);
+        stage_ckpt::init_runtime(&mut bn3);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables"] {
+            assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, st).unwrap(), true, "{st} must still skip with intact blob");
+        }
+        let mut want3 = f3.emods.clone();
+        want3.extend(f3.tmods.clone());
+        assert_eq!(bn3.mods, want3, "emit+tables restore must stay faithful when only sem blob is tampered");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, "sem").unwrap(), false, "tampered sem blob must refuse the sem skip");
+        assert!(bn3.rep.is_none(), "tampered sem blob must not restore coverage rep");
+        let _ = fs::remove_dir_all(&f3.dir);
+    }
+
     #[test]
     fn inv10_nb3_hash_files_rust_normalized_ignores_comments_and_tests_but_rotates_on_prod_code() {
         use super::buildsig;
