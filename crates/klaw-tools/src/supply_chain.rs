@@ -6399,6 +6399,14 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
         {
             match parse_lakefile_toml(&lf_raw) {
                 Ok(doc) => {
+                    const ALLOWED_LAKEFILE_TOP_KEYS: &[&str] = &["name", "defaultTargets"];
+                    for k in doc.top.keys() {
+                        if !ALLOWED_LAKEFILE_TOP_KEYS.contains(&k.as_str()) {
+                            errs.push(format!(
+                                "{dir_name}/lakefile.toml: 허용되지 않은 최상위 키 `{k}` (`name`, `defaultTargets` 외 패키지 키 금지, #921)"
+                            ));
+                        }
+                    }
                     match doc.top.get("name").and_then(val_str) {
                         Some(n) if n == expected_pkg => {}
                         other => errs.push(format!(
@@ -6414,6 +6422,14 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
                         errs.push(format!(
                             "{dir_name}/lakefile.toml: `defaultTargets = [\"{expected_lib}\"]` 로 고정되어야 함 (#921)"
                         ));
+                    }
+                    const ALLOWED_LAKEFILE_ARRAYS: &[&str] = &["lean_lib", "require"];
+                    for aname in doc.arrays.keys() {
+                        if !ALLOWED_LAKEFILE_ARRAYS.contains(&aname.as_str()) {
+                            errs.push(format!(
+                                "{dir_name}/lakefile.toml: 허용되지 않은 배열 표제 `[[{aname}]]` (`[[lean_lib]]`, `[[require]]` 외 타깃/옵션 배열 금지, #921)"
+                            ));
+                        }
                     }
                     match doc.arrays.get("lean_lib") {
                         Some(libs) if libs.len() == 1 => {
@@ -6456,8 +6472,9 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
                             "{dir_name}/lakefile.toml: `[leanOptions]` 표가 없음 — 경고 수준·린터 설정을 툴체인 기본값에 맡기지 말고 고정해야 함 (#921)"
                         )),
                     }
-                    // Lake TOML 로더는 모르는 표를 조용히 무시하므로, `[leanOptions]` 외의 표
-                    // (예: `[lean_lib.leanOptions]` 그늘 표)가 고정값을 우회하지 못하게 막는다.
+                    // TOML 1.0 에서 `[[lean_lib]]` 뒤의 `[lean_lib.leanOptions]` 는 `lean_lib[0].leanOptions`
+                    // 서브테이블로 결합되어 패키지 고정값을 덮어쓰며, 알 수 없는 다른 표는 Lake 가 무시하므로
+                    // `[leanOptions]` 외의 모든 단일 표를 fail-closed 로 차단한다.
                     for tname in doc.tables.keys() {
                         if tname != "leanOptions" && tname != "require" {
                             errs.push(format!(
@@ -6465,12 +6482,30 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
                             ));
                         }
                     }
+                    const ALLOWED_LEAN_LIB_KEYS: &[&str] = &["name", "defaultFacets"];
                     if let Some(libs) = doc.arrays.get("lean_lib") {
                         for (idx, lib) in libs.iter().enumerate() {
-                            if lib.contains_key("leanOptions") {
-                                errs.push(format!(
-                                    "{dir_name}/lakefile.toml: `[[lean_lib]]` #{idx} 의 대상별 `leanOptions` 는 허용되지 않음 (패키지 고정값 덮어쓰기 금지, #921)"
-                                ));
+                            for k in lib.keys() {
+                                if k == "leanOptions" || k.starts_with("leanOptions.") {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml: `[[lean_lib]]` #{idx} 의 대상별 `leanOptions` (`{k}`) 는 허용되지 않음 (패키지 고정값 덮어쓰기 금지, #921)"
+                                    ));
+                                } else if !ALLOWED_LEAN_LIB_KEYS.contains(&k.as_str()) {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml: `[[lean_lib]]` #{idx} 에 허용되지 않은 키 `{k}` (`name`, `defaultFacets` 외 타깃 키 금지, #921)"
+                                    ));
+                                }
+                            }
+                            if let Some(df) = lib.get("defaultFacets") {
+                                if !matches!(
+                                    df,
+                                    TomlVal::Array(items)
+                                        if items.len() == 1 && val_str(&items[0]) == Some("leanArts")
+                                ) {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml: `[[lean_lib]]` #{idx} 의 `defaultFacets` 는 `[\"leanArts\"]` 만 허용됨 (현재: {df:?}, #921)"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -11234,6 +11269,118 @@ mod tests {
         assert!(
             has_err(&errs, &["pilot/lakefile.toml", "허용되지 않은 표", "lean_lib.leanOptions"]),
             "shadow [lean_lib.leanOptions] table must fail: {errs:?}"
+        );
+        write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 4b (P1..P4 우회 차단):
+        // P1: [[lean_lib]] 점 키(`leanOptions.warningAsError = true`) — pilot 단독 및 lean+emit 동기화 모두 거부.
+        let lib_dotted_pilot = pilot_lf.replace(
+            "[[lean_lib]]\nname = \"KLaw\"\n",
+            "[[lean_lib]]\nname = \"KLaw\"\nleanOptions.warningAsError = true\n",
+        );
+        write(&tree.root, "pilot/lakefile.toml", &lib_dotted_pilot);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "leanOptions.warningAsError", "대상별"]),
+            "P1 dotted leanOptions in [[lean_lib]] must fail: {errs:?}"
+        );
+        write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
+
+        let lib_dotted_lean = lean_lf.replace(
+            "[[lean_lib]]\nname = \"KLawC\"\n",
+            "[[lean_lib]]\nname = \"KLawC\"\nleanOptions.warningAsError = true\n",
+        );
+        let emit_dotted = emit_orig.replace(
+            "[[lean_lib]]\\nname = \\\"KLawC\\\"",
+            "[[lean_lib]]\\nname = \\\"KLawC\\\"\\nleanOptions.warningAsError = true",
+        );
+        write(&tree.root, "lean/lakefile.toml", &lib_dotted_lean);
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &emit_dotted);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["lean/lakefile.toml", "leanOptions.warningAsError", "대상별"]),
+            "P1 synced lean+emit dotted leanOptions must fail: {errs:?}"
+        );
+        write(&tree.root, "lean/lakefile.toml", &lean_lf);
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &emit_orig);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // P2: 최상위(doc.top) 및 [[lean_lib]] 의 `moreLeanArgs = ["-DwarningAsError=true"]` 우회 거부.
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &format!("moreLeanArgs = [\"-DwarningAsError=true\"]\n{pilot_lf}"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "허용되지 않은 최상위 키", "moreLeanArgs"]),
+            "P2 top-level moreLeanArgs must fail allowlist: {errs:?}"
+        );
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &pilot_lf.replace(
+                "[[lean_lib]]\nname = \"KLaw\"\n",
+                "[[lean_lib]]\nname = \"KLaw\"\nmoreLeanArgs = [\"-DwarningAsError=true\"]\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "[[lean_lib]]", "허용되지 않은 키", "moreLeanArgs"]),
+            "P2 [[lean_lib]] moreLeanArgs must fail allowlist: {errs:?}"
+        );
+
+        // [[lean_lib]] 의 잘못된 defaultFacets 값 거부 + 허용된 ["leanArts"] 양성 대조.
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &pilot_lf.replace(
+                "[[lean_lib]]\nname = \"KLaw\"\n",
+                "[[lean_lib]]\nname = \"KLaw\"\ndefaultFacets = [\"o\"]\n",
+            ),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "defaultFacets", "leanArts"]),
+            "invalid defaultFacets in [[lean_lib]] must fail: {errs:?}"
+        );
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &pilot_lf.replace(
+                "[[lean_lib]]\nname = \"KLaw\"\n",
+                "[[lean_lib]]\nname = \"KLaw\"\ndefaultFacets = [\"leanArts\"]\n",
+            ),
+        );
+        assert_eq!(
+            check_root(&tree.root),
+            Vec::<String>::new(),
+            "allowed defaultFacets = [\"leanArts\"] must pass"
+        );
+
+        // P3: [[lean_exe]] (및 [[extern_lib]]) 배열 표제 우회 거부.
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &format!("{pilot_lf}\n[[lean_exe]]\nname = \"Runner\"\nleanOptions = {{ warningAsError = true }}\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "허용되지 않은 배열 표제", "[[lean_exe]]"]),
+            "P3 [[lean_exe]] array header must fail allowlist: {errs:?}"
+        );
+
+        // P4: [[lean_lib.leanOptions]] Array LeanOption `{ name, value }` 표제 우회 거부.
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &format!("{pilot_lf}\n[[lean_lib.leanOptions]]\nname = \"warningAsError\"\nvalue = true\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "허용되지 않은 배열 표제", "[[lean_lib.leanOptions]]"]),
+            "P4 [[lean_lib.leanOptions]] array header must fail allowlist: {errs:?}"
         );
         write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
