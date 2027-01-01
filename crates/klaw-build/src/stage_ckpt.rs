@@ -2914,13 +2914,20 @@ fn newest_mtime_ms(path: &Path) -> Option<u64> {
 /// 중일 수 있어 남기며, 다음 flush 에서 유예가 지나면 정리된다. 유예 판정은 디렉터리
 /// 자체가 아니라 재귀 최신 mtime 기준이다. `BLOB_GC_FUTURE_SKEW_MS` 를 넘는 미래 mtime 은
 /// 시계를 믿을 수 없으므로 가장 오래된 것으로 취급해 유예에 영구히 면제되지 않게
-/// 한다(#929). 삭제 실패는 경고만 하고 빌드를 막지 않는다(다음 flush 에서 재시도된다).
+/// 한다(#929). `now_unix_ms == 0`(시계가 epoch 이전으로 접힌 값)이면 정상 mtime 이
+/// 전부 「먼 미래」로 보여 유예 안 고아까지 수거되므로 판정을 건너뛰고 보존한다
+/// (#1252 후속). 삭제 실패는 경고만 하고 빌드를 막지 않는다(다음 flush 에서 재시도된다).
 fn gc_orphan_blob_dirs(
     ckpt_root: &Path,
     keep: &BTreeSet<String>,
     now_unix_ms: u64,
     grace_ms: u64,
 ) -> usize {
+    // 깨진 시계(now == 0)에서는 모든 정상 mtime 이 `BLOB_GC_FUTURE_SKEW_MS` 를 넘는
+    // 미래로 보여 최근 고아까지 수거된다. 아무것도 지우지 않는 보존 방향으로 건너뛴다.
+    if now_unix_ms == 0 {
+        return 0;
+    }
     let blobs_root = ckpt_root.join("blobs");
     let Ok(rd) = fs::read_dir(&blobs_root) else {
         return 0;
@@ -4292,6 +4299,148 @@ mod tests {
         assert!(!blobs_root.join(&far_future).exists());
         assert!(!blobs_root.join(&pre_epoch).exists());
         assert!(!blobs_root.join(&nested_future).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #929 후속: `BLOB_GC_FUTURE_SKEW_MS`(60초) 허용 오차 경계를 시험으로 고정한다.
+    /// 정확히 `now + 60초` 미래 mtime 은 허용 오차 안이라 유예로 보존하고,
+    /// `now + 60초 + 1ms` 는 허용 오차를 넘어 수거한다. `>` 를 `>=` 로 바꾸는
+    /// 경계 변이는 정확히 60초 케이스가 수거되어 이 시험에서 KILLED 된다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_blob_gc_future_skew_60s_boundary_is_pinned_929() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_blob_gc_skew_boundary_929_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ckpt_root = dir.join("stage_ckpt");
+        let blobs_root = ckpt_root.join("blobs");
+        let exact_boundary = "a".repeat(64); // now + 60_000ms: 허용 오차 안 → 보존
+        let over_boundary = "b".repeat(64); // now + 60_001ms: 허용 오차 밖 → 수거
+        let inside_boundary = "c".repeat(64); // now + 30_000ms: 대조군 → 보존
+        for name in [&exact_boundary, &over_boundary, &inside_boundary] {
+            let d = blobs_root.join(name);
+            fs::create_dir_all(d.join("resolve")).unwrap();
+            fs::write(d.join("resolve/laws.jsonl"), "{}\n").unwrap();
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let set_mtime_ms = |p: &Path, ms: u64| {
+            fs::File::open(p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
+                .unwrap();
+        };
+        // 디렉터리 자체의 mtime 이 트리 최신 mtime 이 되도록 안쪽 항목보다 미래로 둔다.
+        set_mtime_ms(
+            &blobs_root.join(&exact_boundary),
+            now_ms + BLOB_GC_FUTURE_SKEW_MS,
+        );
+        set_mtime_ms(
+            &blobs_root.join(&over_boundary),
+            now_ms + BLOB_GC_FUTURE_SKEW_MS + 1,
+        );
+        set_mtime_ms(
+            &blobs_root.join(&inside_boundary),
+            now_ms + BLOB_GC_FUTURE_SKEW_MS / 2,
+        );
+        let keep: BTreeSet<String> = BTreeSet::new();
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
+        assert!(
+            blobs_root.join(&exact_boundary).is_dir(),
+            "orphan exactly at now + 60s (BLOB_GC_FUTURE_SKEW_MS) is within the skew tolerance and must survive"
+        );
+        assert!(
+            blobs_root.join(&inside_boundary).is_dir(),
+            "orphan inside the skew tolerance must survive"
+        );
+        assert_eq!(
+            removed, 1,
+            "only the orphan 1ms past the 60s skew tolerance must be collected"
+        );
+        assert!(!blobs_root.join(&over_boundary).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #929 후속: 시계가 epoch 이전으로 접혀 `now_unix_ms == 0` 이 되면 모든 정상
+    /// mtime 이 `BLOB_GC_FUTURE_SKEW_MS` 를 넘는 미래로 보여 최근 고아까지 수거된다.
+    /// 이 깨진 시계에서는 GC 를 건너뛰어 아무것도 지우지 않는다(보존 방향).
+    /// 같은 디렉터리들에 정상 시각을 주면 유예 지난 고아만 수거되는 양성 대조를 함께 둔다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_blob_gc_skips_when_clock_folded_to_epoch_929() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_blob_gc_epoch_folded_929_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ckpt_root = dir.join("stage_ckpt");
+        let blobs_root = ckpt_root.join("blobs");
+        let keep_key = "a".repeat(64);
+        let recent_orphan = "b".repeat(64);
+        let aged_orphan = "c".repeat(64);
+        let future_orphan = "d".repeat(64);
+        for name in [&keep_key, &recent_orphan, &aged_orphan, &future_orphan] {
+            let d = blobs_root.join(name);
+            fs::create_dir_all(d.join("resolve")).unwrap();
+            fs::write(d.join("resolve/laws.jsonl"), "{}\n").unwrap();
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let set_mtime_ms = |p: &Path, ms: u64| {
+            fs::File::open(p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
+                .unwrap();
+        };
+        // aged 고아는 트리 전체(파일·안쪽 디렉터리·바깥 디렉터리)를 유예 밖으로 물린다.
+        let aged = blobs_root.join(&aged_orphan);
+        set_mtime_ms(
+            &aged.join("resolve/laws.jsonl"),
+            now_ms - 2 * BLOB_GC_GRACE_MS,
+        );
+        set_mtime_ms(&aged.join("resolve"), now_ms - 2 * BLOB_GC_GRACE_MS);
+        set_mtime_ms(&aged, now_ms - 2 * BLOB_GC_GRACE_MS);
+        // recent 고아는 최근 수정(유예 안), future 고아는 60초를 넘는 먼 미래 mtime.
+        set_mtime_ms(&blobs_root.join(&recent_orphan), now_ms - 1_000);
+        set_mtime_ms(
+            &blobs_root.join(&future_orphan),
+            now_ms + 365 * 24 * 3600 * 1000,
+        );
+        let keep: BTreeSet<String> = [keep_key.clone()].into_iter().collect();
+
+        // 1) 깨진 시계(now == 0): 판정을 건너뛰고 매니페스트 밖 고아까지 전부 보존한다.
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, 0, BLOB_GC_GRACE_MS);
+        assert_eq!(
+            removed, 0,
+            "now_unix_ms == 0 (clock folded before the epoch) must skip orphan blob GC"
+        );
+        for name in [&keep_key, &recent_orphan, &aged_orphan, &future_orphan] {
+            assert!(
+                blobs_root.join(name).is_dir(),
+                "epoch-folded clock must not collect any blob dir ({name})"
+            );
+        }
+
+        // 2) 정상 시계 양성 대조: 유예 지난 고아와 먼 미래 고아만 수거되고 keep·recent 는 남는다.
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
+        assert_eq!(
+            removed, 2,
+            "aged and far-future orphans must be collected with a sane clock"
+        );
+        assert!(blobs_root.join(&keep_key).is_dir());
+        assert!(blobs_root.join(&recent_orphan).is_dir());
+        assert!(!blobs_root.join(&aged_orphan).exists());
+        assert!(!blobs_root.join(&future_orphan).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
