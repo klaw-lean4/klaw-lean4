@@ -35,6 +35,94 @@ const CONFLICT_FILES: &[&str] = &[
     "farkas_conflicts",
 ];
 
+/// `findings.jsonl` 의 `kind` 별 등급·조문 수·`term` 계약 (#808, #870).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KindContract {
+    grades: &'static [&'static str],
+    min_places: usize,
+    max_places: usize,
+    requires_term: bool,
+}
+
+fn kind_contract(kind: &str) -> Option<KindContract> {
+    const A_CITE: KindContract = KindContract {
+        grades: &["A"],
+        min_places: 1,
+        max_places: 2,
+        requires_term: false,
+    };
+    const BC_PAIR: KindContract = KindContract {
+        grades: &["B", "C"],
+        min_places: 2,
+        max_places: 2,
+        requires_term: false,
+    };
+    const C_MULTI: KindContract = KindContract {
+        grades: &["C"],
+        min_places: 2,
+        max_places: usize::MAX,
+        requires_term: false,
+    };
+    const M_DEF: KindContract = KindContract {
+        grades: &["M"],
+        min_places: 2,
+        max_places: usize::MAX,
+        requires_term: true,
+    };
+    const M_SINGLE: KindContract = KindContract {
+        grades: &["M"],
+        min_places: 1,
+        max_places: 1,
+        requires_term: false,
+    };
+    const M_ONE_OR_TWO: KindContract = KindContract {
+        grades: &["M"],
+        min_places: 1,
+        max_places: 2,
+        requires_term: false,
+    };
+    const M_CYCLE: KindContract = KindContract {
+        grades: &["M"],
+        min_places: 1,
+        max_places: usize::MAX,
+        requires_term: false,
+    };
+
+    match kind {
+        "danglingArticle" | "danglingPara" | "danglingItem" | "danglingMok" | "danglingAnnex"
+        | "deletedArticle" | "deletedPara" | "deletedItem" | "deletedMok" | "duplicateArticle"
+        | "addendumDangling" => Some(A_CITE),
+
+        "의무-금지" | "허용-금지" | "권한 충돌" | "수치 불일치" => Some(BC_PAIR),
+        "기한 모순" => Some(C_MULTI),
+        "정의 불일치" => Some(M_DEF),
+
+        "delegationUnreceived" | "penaltyTargetNoDuty" | "copySplit" => Some(M_ONE_OR_TWO),
+        "junyongCycle" => Some(M_CYCLE),
+
+        "unconstitutionalInForce"
+        | "unconstitutionalAmendedAfter"
+        | "ultraViresInForce"
+        | "ultraViresAmendedAfter"
+        | "expcConflictInForce"
+        | "expcConflictAmendedAfter"
+        | "expcConflictDateUnknown"
+        | "addendumDateClash"
+        | "effectiveDate"
+        | "validityExpired"
+        | "provisionExpired"
+        | "itemJump"
+        | "paraJump"
+        | "citeOrder"
+        | "invalidDate"
+        | "repeatedWord"
+        | "법률유보"
+        | "typing" => Some(M_SINGLE),
+
+        _ => None,
+    }
+}
+
 pub fn squash(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -85,9 +173,11 @@ fn make_id_canon(f: &Value) -> Option<String> {
 }
 
 fn make_id_inner(f: &Value, canon: bool) -> Option<String> {
+    let raw_kind = f.get("kind")?.as_str()?;
+    let spec = kind_contract(raw_kind)?;
     let p = f.get("places")?.as_array()?.first()?;
     let art = art_match_str(p.get("art")?.as_str()?)?;
-    let kind = squash(f.get("kind")?.as_str()?);
+    let kind = squash(raw_kind);
     let raw_law_id = p.get("law_id")?.as_str()?;
     let law_id = if canon {
         canon_law_id(raw_law_id)
@@ -95,13 +185,14 @@ fn make_id_inner(f: &Value, canon: bool) -> Option<String> {
         raw_law_id.to_string()
     };
     let mut id = format!("{kind}:{law_id}:{art}");
-    if let Some(term) = f
-        .get("term")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-    {
+    if spec.requires_term {
+        let term = f.get("term")?.as_str()?;
+        let sq = squash(term);
+        if sq.is_empty() {
+            return None;
+        }
         id.push(':');
-        id.push_str(&squash(term));
+        id.push_str(&sq);
     }
     Some(id)
 }
@@ -499,12 +590,75 @@ pub fn check(items: &[Value]) -> Vec<String> {
             errs.push(format!("{who}: 빈 칸: {}", miss.join(", ")));
             continue;
         }
-        if !seen.insert(id_str.to_string()) {
-            errs.push(format!("{who}: 발견 ID 가 두 번 있음"));
+        let id_opt = match f.get("id") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(Value::String(_)) => {
+                errs.push(format!("{who}: id 가 공백뿐임"));
+                None
+            }
+            _ => {
+                errs.push(format!("{who}: id 는 문자열이어야 함"));
+                None
+            }
+        };
+        if let Some(id_s) = id_opt {
+            if !seen.insert(id_s.to_string()) {
+                errs.push(format!("{who}: 발견 ID 가 두 번 있음"));
+            }
         }
+        let kind_spec = match f.get("kind") {
+            Some(Value::String(s)) if !s.trim().is_empty() => match kind_contract(s) {
+                Some(spec) => Some((s.as_str(), spec)),
+                None => {
+                    errs.push(format!("{who}: 알 수 없는 kind `{s}`"));
+                    None
+                }
+            },
+            Some(Value::String(_)) => {
+                errs.push(format!("{who}: kind 가 공백뿐임"));
+                None
+            }
+            _ => {
+                errs.push(format!("{who}: kind 는 문자열이어야 함"));
+                None
+            }
+        };
         let grade = f.get("grade").and_then(Value::as_str).unwrap_or("");
         if !GRADES.contains(&grade) {
             errs.push(format!("{who}: 등급은 {}", GRADES.join("/")));
+        } else if let Some((kind_s, spec)) = kind_spec {
+            if !spec.grades.contains(&grade) {
+                errs.push(format!(
+                    "{who}: kind `{kind_s}` 의 등급은 {} 이어야 함 (현재 `{grade}`)",
+                    spec.grades.join("/")
+                ));
+            }
+        }
+        if let Some((kind_s, spec)) = kind_spec {
+            if spec.requires_term {
+                match f.get("term") {
+                    None | Some(Value::Null) => {
+                        errs.push(format!("{who}: kind `{kind_s}` 에는 term 이 있어야 함"));
+                    }
+                    Some(Value::String(t)) if squash(t).is_empty() => {
+                        errs.push(format!("{who}: kind `{kind_s}` 의 term 이 비어 있음"));
+                    }
+                    Some(Value::String(t)) if t.trim() != t => {
+                        errs.push(format!("{who}: kind `{kind_s}` 의 term 앞뒤에 공백이 있음"));
+                    }
+                    Some(Value::String(_)) => {}
+                    Some(_) => {
+                        errs.push(format!("{who}: term 은 문자열이어야 함"));
+                    }
+                }
+            } else {
+                match f.get("term") {
+                    None | Some(Value::Null) => {}
+                    Some(_) => {
+                        errs.push(format!("{who}: kind `{kind_s}` 에는 term 을 적을 수 없음"));
+                    }
+                }
+            }
         }
         let verdict = f.get("verdict").and_then(Value::as_str).unwrap_or("");
         if !VERDICTS.contains(&verdict) {
@@ -550,6 +704,21 @@ pub fn check(items: &[Value]) -> Vec<String> {
             errs.push(format!("{who}: 조문(places)이 비어 있음"));
             continue;
         }
+        if let Some((kind_s, spec)) = kind_spec {
+            let n_places = places.len();
+            if n_places < spec.min_places || n_places > spec.max_places {
+                let rule = if spec.min_places == spec.max_places {
+                    format!("{}개여야 함", spec.min_places)
+                } else if spec.max_places == usize::MAX {
+                    format!("{}개 이상이어야 함", spec.min_places)
+                } else {
+                    format!("{}~{}개여야 함", spec.min_places, spec.max_places)
+                };
+                errs.push(format!(
+                    "{who}: kind `{kind_s}` 의 조문(places)은 {rule} (현재 {n_places}개)"
+                ));
+            }
+        }
         for (pi, p) in places.iter().enumerate() {
             match p.get("law_id") {
                 Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace) => {}
@@ -574,19 +743,19 @@ pub fn check(items: &[Value]) -> Vec<String> {
             continue;
         }
         if let Some(expected) = make_id(f) {
-            if id_str != expected {
+            if id_opt.is_some_and(|id_s| id_s != expected) {
                 errs.push(format!("{who}: ID 는 {expected} 이어야 함"));
             }
             // 자릿수만 다른 law_id 로 같은 발견을 두 번 적으면 중복이다 (#870).
             let canon_id = make_id_canon(f).unwrap_or_else(|| expected.clone());
             match seen_canon.get(&canon_id) {
-                Some(prev) if prev != id_str => {
+                Some(prev) if id_opt != Some(prev.as_str()) => {
                     errs.push(format!(
                         "{who}: law_id 자릿수만 다른 중복 발견임 (앞선 ID {prev})"
                     ));
                 }
                 _ => {
-                    seen_canon.insert(canon_id, id_str.to_string());
+                    seen_canon.insert(canon_id, id_opt.unwrap_or(&expected).to_string());
                 }
             }
         }
@@ -1312,6 +1481,14 @@ mod tests {
         assert_ne!(canon_law_id("054332"), canon_law_id("0054332"));
         assert_ne!(canon_law_id("0123456"), canon_law_id("123456"));
         assert_ne!(canon_law_id("2000984"), canon_law_id("000984"));
+        // 빈 문자열·비숫자 ID 가드 단언 (#1212 NB): 빈 문자열이 "000000"으로 채워지거나
+        // 영문·한글·공백이 섞인 비숫자 ID 가 0 패딩으로 변형되면 안 된다.
+        assert_eq!(canon_law_id(""), "");
+        assert_ne!(canon_law_id(""), canon_law_id("0"));
+        assert_eq!(canon_law_id("L1"), "L1");
+        assert_eq!(canon_law_id("12a34"), "12a34");
+        assert_eq!(canon_law_id("가12"), "가12");
+        assert_eq!(canon_law_id(" 123 "), " 123 ");
         assert!(check(&[item_with_law_id("2000984"), item_with_law_id("000984")]).is_empty());
         assert!(check(&[item_with_law_id("0123456"), item_with_law_id("123456")]).is_empty());
         // 숫자 art 는 ID·중복 검사를 우회하므로 거부한다.
@@ -1652,6 +1829,469 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kind_grade_places_term_contract_enforced_870() {
+        let place = |law_id: &str, art: &str, quote: &str| {
+            json!({
+                "law": "시험법",
+                "law_id": law_id,
+                "art": art,
+                "quote": quote,
+            })
+        };
+        let p1 = place("001234", "제2조 제1항", "\"공직자\"란 직원을 말한다.");
+        let p2 = place("001234", "제2조 제2항", "\"공직자\"란 위원을 말한다.");
+        let p3 = place("001234", "제2조 제3항", "\"공직자\"란 대표를 말한다.");
+
+        // 1) 양성(INV-10): 각 분류군(A 인용 1~2개, B/C 이항 충돌 2개, C 기한 모순 2~3개,
+        //    M 정의 불일치 2~3개+term, M 단일 조문 신호 1개, M 1~2개/순환 신호)이 통과한다.
+        for n_places in [1usize, 2] {
+            let ps: Vec<Value> = vec![p1.clone(), p2.clone()]
+                .into_iter()
+                .take(n_places)
+                .collect();
+            let cite = json!({
+                "id": "danglingPara:001234:제2조",
+                "kind": "danglingPara",
+                "grade": "A",
+                "places": ps,
+                "fact": "없는 항 인용",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(check(&[cite]).is_empty());
+        }
+
+        for (kind, id_prefix) in [
+            ("권한 충돌", "권한충돌"),
+            ("의무-금지", "의무-금지"),
+            ("허용-금지", "허용-금지"),
+            ("수치 불일치", "수치불일치"),
+        ] {
+            for gr in ["B", "C"] {
+                let conflict = json!({
+                    "id": format!("{id_prefix}:001234:제2조"),
+                    "kind": kind,
+                    "grade": gr,
+                    "places": [p1.clone(), p2.clone()],
+                    "fact": "두 조문 양상 충돌",
+                    "verdict": "확인",
+                    "checked_by": "tester",
+                    "checked": "2026-12-10",
+                    "snapshot": "2026-12-09",
+                    "term": Value::Null
+                });
+                assert!(
+                    check(&[conflict]).is_empty(),
+                    "`{kind}` grade `{gr}` 2조문은 통과해야 한다"
+                );
+            }
+        }
+
+        for n_places in [2usize, 3] {
+            let ps: Vec<Value> = vec![p1.clone(), p2.clone(), p3.clone()]
+                .into_iter()
+                .take(n_places)
+                .collect();
+            let farkas = json!({
+                "id": "기한모순:001234:제2조",
+                "kind": "기한 모순",
+                "grade": "C",
+                "places": ps.clone(),
+                "fact": "선형 기한 제약 불능",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(check(&[farkas]).is_empty());
+
+            for (term_raw, term_id) in [("공직자", "공직자"), ("마을 대표자", "마을대표자")]
+            {
+                let def_ok = json!({
+                    "id": format!("정의불일치:001234:제2조:{term_id}"),
+                    "kind": "정의 불일치",
+                    "grade": "M",
+                    "places": ps.clone(),
+                    "fact": "같은 용어 상이 정의",
+                    "verdict": "확인",
+                    "checked_by": "tester",
+                    "checked": "2026-12-10",
+                    "snapshot": "2026-12-09",
+                    "term": term_raw
+                });
+                assert!(
+                    check(&[def_ok]).is_empty(),
+                    "정의 불일치 {n_places}조문 term=`{term_raw}` 는 통과해야 한다"
+                );
+            }
+        }
+
+        for single_m_kind in [
+            "unconstitutionalInForce",
+            "unconstitutionalAmendedAfter",
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+            "addendumDateClash",
+            "effectiveDate",
+            "validityExpired",
+            "provisionExpired",
+            "itemJump",
+            "paraJump",
+            "citeOrder",
+            "invalidDate",
+            "repeatedWord",
+            "법률유보",
+            "typing",
+        ] {
+            let m_item = json!({
+                "id": format!("{}:001234:제2조", squash(single_m_kind)),
+                "kind": single_m_kind,
+                "grade": "M",
+                "places": [p1.clone()],
+                "fact": "단일 조문 기계적 신호",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(
+                check(&[m_item]).is_empty(),
+                "`{single_m_kind}` M 1조문은 통과해야 한다"
+            );
+        }
+
+        for pair_m_kind in ["delegationUnreceived", "penaltyTargetNoDuty", "copySplit"] {
+            for n_places in [1usize, 2] {
+                let ps: Vec<Value> = vec![p1.clone(), p2.clone()]
+                    .into_iter()
+                    .take(n_places)
+                    .collect();
+                let m_pair = json!({
+                    "id": format!("{pair_m_kind}:001234:제2조"),
+                    "kind": pair_m_kind,
+                    "grade": "M",
+                    "places": ps,
+                    "fact": "위임·벌칙·분할 기계적 신호",
+                    "verdict": "확인",
+                    "checked_by": "tester",
+                    "checked": "2026-12-10",
+                    "snapshot": "2026-12-09"
+                });
+                assert!(check(&[m_pair]).is_empty());
+            }
+        }
+        for n_places in [1usize, 3] {
+            let ps: Vec<Value> = vec![p1.clone(), p2.clone(), p3.clone()]
+                .into_iter()
+                .take(n_places)
+                .collect();
+            let cyc = json!({
+                "id": "junyongCycle:001234:제2조",
+                "kind": "junyongCycle",
+                "grade": "M",
+                "places": ps,
+                "fact": "준용 순환",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(check(&[cyc]).is_empty());
+        }
+
+        // 2) 음성(INV-03/INV-10): 미등록·오타·공백 변형·비문자열 kind 및 비문자열·공백 id 거부.
+        for bad_kind in [
+            json!("unknownKind"),
+            json!("danglingArtcle"),
+            json!("정의불일치"),
+            json!("권한충돌"),
+            json!(" danglingArticle"),
+            json!("danglingArticle "),
+            json!("   "),
+            json!(123),
+            json!(["danglingArticle"]),
+        ] {
+            let mut bad = sample_item("인용 문장이다.");
+            bad["kind"] = bad_kind.clone();
+            let errs = check(&[bad]);
+            assert!(
+                errs.iter().any(|e| e.contains("kind")),
+                "비정상 kind {bad_kind} 는 거부돼야 한다: {errs:?}"
+            );
+        }
+        for bad_id in [json!(123), json!(["id"]), json!("   ")] {
+            let mut bad = sample_item("인용 문장이다.");
+            bad["id"] = bad_id.clone();
+            let errs = check(&[bad]);
+            assert!(
+                errs.iter().any(|e| e.contains("id ")),
+                "비정상 id {bad_id} 는 거부돼야 한다: {errs:?}"
+            );
+        }
+
+        // 3) 음성: kind <-> grade 불일치 거부.
+        for wrong_gr in ["B", "C", "M"] {
+            let mut bad = sample_item("인용 문장이다.");
+            bad["grade"] = json!(wrong_gr);
+            let errs = check(&[bad]);
+            assert!(
+                errs.iter().any(|e| e.contains("등급은 A 이어야 함")),
+                "danglingArticle grade `{wrong_gr}` 는 거부돼야 한다: {errs:?}"
+            );
+        }
+        for wrong_gr in ["A", "M"] {
+            let bad = json!({
+                "id": "권한충돌:001234:제2조",
+                "kind": "권한 충돌",
+                "grade": wrong_gr,
+                "places": [p1.clone(), p2.clone()],
+                "fact": "충돌",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            let errs = check(&[bad]);
+            assert!(
+                errs.iter().any(|e| e.contains("등급은 B/C 이어야 함")),
+                "권한 충돌 grade `{wrong_gr}` 는 거부돼야 한다: {errs:?}"
+            );
+        }
+        for wrong_gr in ["A", "B", "M"] {
+            let bad = json!({
+                "id": "기한모순:001234:제2조",
+                "kind": "기한 모순",
+                "grade": wrong_gr,
+                "places": [p1.clone(), p2.clone()],
+                "fact": "기한 모순",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            let errs = check(&[bad]);
+            assert!(
+                errs.iter().any(|e| e.contains("등급은 C 이어야 함")),
+                "기한 모순 grade `{wrong_gr}` 는 거부돼야 한다: {errs:?}"
+            );
+        }
+        for wrong_gr in ["A", "B", "C"] {
+            let bad_def = json!({
+                "id": "정의불일치:001234:제2조:공직자",
+                "kind": "정의 불일치",
+                "grade": wrong_gr,
+                "places": [p1.clone(), p2.clone()],
+                "fact": "정의 불일치",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09",
+                "term": "공직자"
+            });
+            assert!(
+                check(&[bad_def])
+                    .iter()
+                    .any(|e| e.contains("등급은 M 이어야 함")),
+                "정의 불일치 grade `{wrong_gr}` 는 거부돼야 한다"
+            );
+
+            let bad_unconst = json!({
+                "id": "unconstitutionalInForce:001234:제2조",
+                "kind": "unconstitutionalInForce",
+                "grade": wrong_gr,
+                "places": [p1.clone()],
+                "fact": "위헌 결정 조문 잔류",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(
+                check(&[bad_unconst])
+                    .iter()
+                    .any(|e| e.contains("등급은 M 이어야 함")),
+                "unconstitutionalInForce grade `{wrong_gr}` 는 거부돼야 한다"
+            );
+        }
+
+        // 4) 음성: kind <-> places 개수 불일치 거부.
+        let mut cite_3 = sample_item("인용 문장이다.");
+        cite_3["places"] = json!([p1.clone(), p2.clone(), p3.clone()]);
+        cite_3["id"] = json!("danglingArticle:001234:제2조");
+        assert!(
+            check(&[cite_3])
+                .iter()
+                .any(|e| e.contains("조문(places)은 1~2개여야 함 (현재 3개)")),
+            "인용 결함 3조문은 거부돼야 한다"
+        );
+
+        for bad_len in [1usize, 3] {
+            let ps: Vec<Value> = vec![p1.clone(), p2.clone(), p3.clone()]
+                .into_iter()
+                .take(bad_len)
+                .collect();
+            let bad_pair = json!({
+                "id": "권한충돌:001234:제2조",
+                "kind": "권한 충돌",
+                "grade": "C",
+                "places": ps,
+                "fact": "충돌",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            assert!(
+                check(&[bad_pair])
+                    .iter()
+                    .any(|e| e.contains(&format!("조문(places)은 2개여야 함 (현재 {bad_len}개)"))),
+                "권한 충돌 {bad_len}조문은 거부돼야 한다"
+            );
+        }
+
+        let def_1 = json!({
+            "id": "정의불일치:001234:제2조:공직자",
+            "kind": "정의 불일치",
+            "grade": "M",
+            "places": [p1.clone()],
+            "fact": "정의 불일치",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09",
+            "term": "공직자"
+        });
+        assert!(
+            check(&[def_1])
+                .iter()
+                .any(|e| e.contains("조문(places)은 2개 이상이어야 함 (현재 1개)")),
+            "정의 불일치 1조문은 거부돼야 한다"
+        );
+
+        let farkas_1 = json!({
+            "id": "기한모순:001234:제2조",
+            "kind": "기한 모순",
+            "grade": "C",
+            "places": [p1.clone()],
+            "fact": "기한 모순",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        });
+        assert!(
+            check(&[farkas_1])
+                .iter()
+                .any(|e| e.contains("조문(places)은 2개 이상이어야 함 (현재 1개)")),
+            "기한 모순 1조문은 거부돼야 한다"
+        );
+
+        let unconst_2 = json!({
+            "id": "unconstitutionalInForce:001234:제2조",
+            "kind": "unconstitutionalInForce",
+            "grade": "M",
+            "places": [p1.clone(), p2.clone()],
+            "fact": "위헌 결정 조문 잔류",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        });
+        assert!(
+            check(&[unconst_2])
+                .iter()
+                .any(|e| e.contains("조문(places)은 1개여야 함 (현재 2개)")),
+            "unconstitutionalInForce 2조문은 거부돼야 한다"
+        );
+
+        // 5) 음성: kind <-> term 대응(필수 누락·빈 값·앞뒤 공백·비문자열, 비정의 kind 에 term 존재) 거부.
+        let def_no_term = json!({
+            "id": "정의불일치:001234:제2조",
+            "kind": "정의 불일치",
+            "grade": "M",
+            "places": [p1.clone(), p2.clone()],
+            "fact": "정의 불일치",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        });
+        assert_eq!(
+            make_id(&def_no_term),
+            None,
+            "term 없는 정의 불일치는 3조각 ID 로 위조되면 안 된다"
+        );
+        assert!(
+            check(&[def_no_term])
+                .iter()
+                .any(|e| e.contains("term 이 있어야 함")),
+            "term 없는 정의 불일치는 거부돼야 한다"
+        );
+
+        for bad_term in [
+            Value::Null,
+            json!(""),
+            json!("   "),
+            json!(" 공직자"),
+            json!("공직자 "),
+            json!(123),
+            json!(["공직자"]),
+        ] {
+            let mut def_bad_t = json!({
+                "id": "정의불일치:001234:제2조:공직자",
+                "kind": "정의 불일치",
+                "grade": "M",
+                "places": [p1.clone(), p2.clone()],
+                "fact": "정의 불일치",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            def_bad_t["term"] = bad_term.clone();
+            let errs = check(&[def_bad_t]);
+            assert!(
+                errs.iter().any(|e| e.contains("term")),
+                "비정상 term {bad_term} 은 거부돼야 한다: {errs:?}"
+            );
+        }
+
+        for stray_term in [json!("공직자"), json!(""), json!(123), json!(false)] {
+            let mut cite_with_term = sample_item("인용 문장이다.");
+            cite_with_term["term"] = stray_term.clone();
+            let errs = check(&[cite_with_term]);
+            assert!(
+                errs.iter().any(|e| e.contains("term 을 적을 수 없음")),
+                "비정의 kind 의 term={stray_term} 은 거부돼야 한다: {errs:?}"
+            );
+        }
+
+        // CLI check 종료 코드 대조(양성 0 vs 음성 1).
+        let base = std::env::temp_dir().join(format!("klaw_if_contract_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fpath = base.join("f.jsonl");
+        fs::write(&fpath, format!("{}\n", sample_item("인용 문장이다."))).unwrap();
+        assert_eq!(
+            run(&["check".into(), "--file".into(), fpath.display().to_string()]),
+            0
+        );
+        let mut wrong_grade_cli = sample_item("인용 문장이다.");
+        wrong_grade_cli["grade"] = json!("M");
+        fs::write(&fpath, format!("{wrong_grade_cli}\n")).unwrap();
+        assert_eq!(
+            run(&["check".into(), "--file".into(), fpath.display().to_string()]),
+            1
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
