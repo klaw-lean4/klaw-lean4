@@ -33,8 +33,9 @@
 //! 13. `lean/`·`pilot/` Lake 프로젝트(`lean-toolchain`·`lake-manifest.json`·`lakefile.toml`)의
 //!     심볼릭 링크·중복 키·그늘 설정(`lakefile.lean`)·여분 `lean-toolchain` 금지,
 //!     `leanprover/lean4:vX.Y.Z` 정확 릴리스 태그 고정, `fixedToolchain: true` 및
-//!     `packages` 40자 소문자 커밋 SHA 고정, 그리고 필수 `crates/klaw-emit` 생성 상수
-//!     (`TOOLCHAIN`·`LAKE_MANIFEST`·`LAKEFILE`)와의 3중 정합을 강제한다 (#921).
+//!     `packages` 40자 소문자 커밋 SHA 고정, `[leanOptions]` 경고·린터·암묵 바인딩 고정값,
+//!     그리고 필수 `crates/klaw-emit` 생성 상수(`TOOLCHAIN`·`LAKE_MANIFEST`·`LAKEFILE`)와의
+//!     3중 정합을 강제한다 (#921).
 
 use time::Date;
 use serde_json::Value;
@@ -6317,6 +6318,26 @@ fn read_regular_non_symlink_utf8(
     Some(text)
 }
 
+/// `lean/lakefile.toml`·`pilot/lakefile.toml` 의 `[leanOptions]` 고정값 (#921).
+///
+/// Lean 툴체인 판이 바뀌면 경고 수준·린터·암묵 바인딩 기본값이 바뀔 수 있어, 세부 옵션을
+/// 코드·매니페스트에 명시하지 않으면 같은 커밋의 진단과 해석 의미가 조용히 달라진다.
+/// 두 Lake 프로젝트가 이 표를 정확히 같은 값으로 유지하도록 강제한다.
+///
+/// TOML 점 키는 부모와 자식을 함께 적을 수 없으므로(예: `linter.all` 과 `linter.all.x`)
+/// 잎 키만 두고, 목록에 없는 키는 거부한다.
+const LAKE_LEAN_OPTIONS: &[(&str, bool)] = &[
+    ("autoImplicit", true),
+    ("linter.all", false),
+    ("linter.constructorNameAsVariable", true),
+    ("linter.deprecated", true),
+    ("linter.missingDocs", false),
+    ("linter.suspiciousUnexpanderPatterns", true),
+    ("linter.unusedVariables", true),
+    ("relaxedAutoImplicit", true),
+    ("warningAsError", false),
+];
+
 /// `lean/`·`pilot/` Lake 프로젝트 고정(`lean-toolchain`, `lake-manifest.json` `fixedToolchain: true`,
 /// `lakefile.toml`)과 `crates/klaw-emit` 생성 상수 3종의 정합을 검사한다 (#921).
 fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
@@ -6405,6 +6426,53 @@ fn check_lake_projects(root: &Path, errs: &mut Vec<String>) {
                         _ => errs.push(format!(
                             "{dir_name}/lakefile.toml: `[[lean_lib]]` 선언이 정확히 1개 있어야 함 (#921)"
                         )),
+                    }
+                    // 2b. [leanOptions] 고정 (#921): 경고 수준·린터·암묵 바인딩 설정을
+                    //     툴체인 기본값에 맡기지 않고 고정값과 정확히 대조한다.
+                    match doc.tables.get("leanOptions") {
+                        Some(opts) => {
+                            for (k, v) in opts {
+                                match LAKE_LEAN_OPTIONS.iter().find(|(name, _)| name == k) {
+                                    Some((_, expected)) => match v {
+                                        TomlVal::Bool(got) if got == expected => {}
+                                        _ => errs.push(format!(
+                                            "{dir_name}/lakefile.toml: [leanOptions] `{k}` 는 불리언 `{expected}` 로 고정되어야 함 (현재: {v:?}, #921)"
+                                        )),
+                                    },
+                                    None => errs.push(format!(
+                                        "{dir_name}/lakefile.toml: [leanOptions] 에 허용되지 않은 키 `{k}` (#921)"
+                                    )),
+                                }
+                            }
+                            for (k, _) in LAKE_LEAN_OPTIONS {
+                                if !opts.contains_key(*k) {
+                                    errs.push(format!(
+                                        "{dir_name}/lakefile.toml: [leanOptions] 에 `{k}` 고정값이 없음 (#921)"
+                                    ));
+                                }
+                            }
+                        }
+                        None => errs.push(format!(
+                            "{dir_name}/lakefile.toml: `[leanOptions]` 표가 없음 — 경고 수준·린터 설정을 툴체인 기본값에 맡기지 말고 고정해야 함 (#921)"
+                        )),
+                    }
+                    // Lake TOML 로더는 모르는 표를 조용히 무시하므로, `[leanOptions]` 외의 표
+                    // (예: `[lean_lib.leanOptions]` 그늘 표)가 고정값을 우회하지 못하게 막는다.
+                    for tname in doc.tables.keys() {
+                        if tname != "leanOptions" && tname != "require" {
+                            errs.push(format!(
+                                "{dir_name}/lakefile.toml: 허용되지 않은 표 `[{tname}]` (`[leanOptions]` 외 패키지 표 금지, #921)"
+                            ));
+                        }
+                    }
+                    if let Some(libs) = doc.arrays.get("lean_lib") {
+                        for (idx, lib) in libs.iter().enumerate() {
+                            if lib.contains_key("leanOptions") {
+                                errs.push(format!(
+                                    "{dir_name}/lakefile.toml: `[[lean_lib]]` #{idx} 의 대상별 `leanOptions` 는 허용되지 않음 (패키지 고정값 덮어쓰기 금지, #921)"
+                                ));
+                            }
+                        }
                     }
                     if doc.tables.contains_key("require") {
                         errs.push(format!(
@@ -7640,6 +7708,8 @@ mod tests {
         "version: 2\nupdates:\n  - package-ecosystem: \"cargo\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 5\n    commit-message:\n      prefix: \"chore(deps)\"\n    groups:\n      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 5\n    commit-message:\n      prefix: \"ci(deps)\"\n    groups:\n      codeql-action:\n        patterns:\n          - \"github/codeql-action/*\"\n  - package-ecosystem: \"docker\"\n    directory: \"/\"\n    target-branch: \"develop\"\n    schedule:\n      interval: \"weekly\"\n    open-pull-requests-limit: 3\n    commit-message:\n      prefix: \"chore(deps)\"\n"
     }
 
+    const LAKE_LEAN_OPTIONS_BLOCK: &str = "[leanOptions]\nautoImplicit = true\nlinter.all = false\nlinter.constructorNameAsVariable = true\nlinter.deprecated = true\nlinter.missingDocs = false\nlinter.suspiciousUnexpanderPatterns = true\nlinter.unusedVariables = true\nrelaxedAutoImplicit = true\nwarningAsError = false\n\n";
+
     fn valid_tree(tag: &str) -> Tree {
         let root =
             std::env::temp_dir().join(format!("klaw_supply_921_{tag}_{}", std::process::id()));
@@ -7673,7 +7743,9 @@ mod tests {
         write(
             &root,
             "lean/lakefile.toml",
-            "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[[lean_lib]]\nname = \"KLawC\"\n",
+            &format!(
+                "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n{LAKE_LEAN_OPTIONS_BLOCK}[[lean_lib]]\nname = \"KLawC\"\n"
+            ),
         );
         write(
             &root,
@@ -7684,7 +7756,9 @@ mod tests {
         write(
             &root,
             "pilot/lakefile.toml",
-            "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n[[lean_lib]]\nname = \"KLaw\"\n",
+            &format!(
+                "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n{LAKE_LEAN_OPTIONS_BLOCK}[[lean_lib]]\nname = \"KLaw\"\n"
+            ),
         );
         write(
             &root,
@@ -10852,7 +10926,7 @@ mod tests {
             "crates/klaw-emit/src/lib.rs",
             concat!(
                 "pub fn cow_lt<'a>(s: &'a str) -> std::borrow::Cow<'_, str> { s.into() }\n",
-                "const LAKEFILE: &str = \"name = \\\"klawc\\\"\\ndefaultTargets = [\\\"KLawC\\\"]\\n\\n[[lean_lib]]\\nname = \\\"KLawC\\\"\\ndefaultFacets = [\\\"leanArts\\\"]\\n\";\n",
+                "const LAKEFILE: &str = \"name = \\\"klawc\\\"\\ndefaultTargets = [\\\"KLawC\\\"]\\n\\n[leanOptions]\\nautoImplicit = true\\nlinter.all = false\\nlinter.constructorNameAsVariable = true\\nlinter.deprecated = true\\nlinter.missingDocs = false\\nlinter.suspiciousUnexpanderPatterns = true\\nlinter.unusedVariables = true\\nrelaxedAutoImplicit = true\\nwarningAsError = false\\n\\n[[lean_lib]]\\nname = \\\"KLawC\\\"\\ndefaultFacets = [\\\"leanArts\\\"]\\n\";\n",
                 "const TOOLCHAIN: &str = \"leanprover/lean4:v4.35.0\\n\";\n",
                 "const LAKE_MANIFEST: &str = \"{\\\"version\\\": \\\"1.3.0\\\",\\n \\\"packagesDir\\\": \\\".lake/packages\\\",\\n \\\"packages\\\": [],\\n \\\"name\\\": \\\"klawc\\\",\\n \\\"lakeDir\\\": \\\".lake\\\",\\n \\\"fixedToolchain\\\": true}\\n\";\n",
                 "#[cfg(test)]\nmod tests {\n    const TOOLCHAIN: &str = \"ignored-in-cfg-test\";\n}\n",
@@ -11009,7 +11083,7 @@ mod tests {
             &tree.root,
             "pilot/lakefile.toml",
             &format!(
-                "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n[[lean_lib]]\nname = \"KLaw\"\n\n[[require]]\nname = \"std\"\ngit = \"https://github.com/leanprover/std4\"\nrev = \"{sha40}\"\n"
+                "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n[leanOptions]\nautoImplicit = true\nlinter.all = false\nlinter.constructorNameAsVariable = true\nlinter.deprecated = true\nlinter.missingDocs = false\nlinter.suspiciousUnexpanderPatterns = true\nlinter.unusedVariables = true\nrelaxedAutoImplicit = true\nwarningAsError = false\n\n[[lean_lib]]\nname = \"KLaw\"\n\n[[require]]\nname = \"std\"\ngit = \"https://github.com/leanprover/std4\"\nrev = \"{sha40}\"\n"
             ),
         );
         // 잠금 누락(빈 packages) 거부
@@ -11042,6 +11116,142 @@ mod tests {
                 "{{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [{{\"type\": \"git\", \"name\": \"std\", \"url\": \"https://github.com/leanprover/std4\", \"rev\": \"{sha40}\", \"inputRev\": \"v4.35.0\"}}], \"name\": \"klaw\", \"lakeDir\": \".lake\", \"fixedToolchain\": true}}\n"
             ),
         );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue921_lake_lean_options_pinned() {
+        let tree = valid_tree("lake_lean_options_921");
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        let lean_lf = format!(
+            "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n{LAKE_LEAN_OPTIONS_BLOCK}[[lean_lib]]\nname = \"KLawC\"\n"
+        );
+        let pilot_lf = format!(
+            "name = \"klaw\"\ndefaultTargets = [\"KLaw\"]\n\n{LAKE_LEAN_OPTIONS_BLOCK}[[lean_lib]]\nname = \"KLaw\"\n"
+        );
+        let emit_orig = fs::read_to_string(tree.root.join("crates/klaw-emit/src/lib.rs")).unwrap();
+
+        // 음성 대조 1: [leanOptions] 표 누락은 lean/·pilot/ 모두에서 거부되고 복원하면 통과.
+        for (proj, path, lf) in [
+            ("lean", "lean/lakefile.toml", &lean_lf),
+            ("pilot", "pilot/lakefile.toml", &pilot_lf),
+        ] {
+            let no_opts = lf.replace(LAKE_LEAN_OPTIONS_BLOCK, "");
+            write(&tree.root, path, &no_opts);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[&format!("{proj}/lakefile.toml"), "[leanOptions]", "없음"]),
+                "{proj} missing [leanOptions] must fail: {errs:?}"
+            );
+            write(&tree.root, path, lf);
+            assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        }
+
+        // 음성 대조 2: 고정값 변경(불리언 반전)·비불리언 값·키 누락 거부.
+        for bad in [
+            ("warningAsError = true", "warningAsError"),
+            ("warningAsError = \"false\"", "warningAsError"),
+            ("linter.unusedVariables = false", "linter.unusedVariables"),
+        ] {
+            let good = if bad.0.starts_with("warningAsError") {
+                "warningAsError = false"
+            } else {
+                "linter.unusedVariables = true"
+            };
+            write(
+                &tree.root,
+                "lean/lakefile.toml",
+                &lean_lf.replace(good, bad.0),
+            );
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["lean/lakefile.toml", "[leanOptions]", bad.1, "불리언"]),
+                "lean leanOptions {} must fail: {errs:?}",
+                bad.0
+            );
+            write(&tree.root, "lean/lakefile.toml", &lean_lf);
+            assert_eq!(check_root(&tree.root), Vec::<String>::new());
+        }
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &pilot_lf.replace("linter.missingDocs = false\n", ""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs,
+                &["pilot/lakefile.toml", "[leanOptions]", "linter.missingDocs", "고정값이 없음"]
+            ),
+            "pilot leanOptions missing key must fail: {errs:?}"
+        );
+        write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 3: 목록에 없는 키는 lean/·pilot/·klaw-emit 상수를 3중으로
+        // 같게 바꿔도 allowlist 가 거부한다(동기화된 새 옵션의 우회 추가 금지).
+        let extra_key = "linter.extra = true\n";
+        let lean_extra = lean_lf.replace("linter.deprecated = true\n", &format!("linter.deprecated = true\n{extra_key}"));
+        let pilot_extra = pilot_lf.replace("linter.deprecated = true\n", &format!("linter.deprecated = true\n{extra_key}"));
+        write(&tree.root, "lean/lakefile.toml", &lean_extra);
+        write(&tree.root, "pilot/lakefile.toml", &pilot_extra);
+        let needle = "linter.deprecated = true\\nlinter.missingDocs";
+        assert!(emit_orig.contains(needle), "emit stub escaped needle missing");
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &emit_orig.replace(needle, "linter.deprecated = true\\nlinter.extra = true\\nlinter.missingDocs"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["lean/lakefile.toml", "[leanOptions]", "허용되지 않은 키", "linter.extra"])
+                && has_err(&errs, &["pilot/lakefile.toml", "[leanOptions]", "허용되지 않은 키", "linter.extra"]),
+            "synced extra leanOptions key must fail allowlist in both projects: {errs:?}"
+        );
+        write(&tree.root, "lean/lakefile.toml", &lean_lf);
+        write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &emit_orig);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 4: 대상별 leanOptions 덮어쓰기와 [lean_lib.leanOptions] 그늘 표 거부.
+        let lib_override = pilot_lf.replace(
+            "[[lean_lib]]\nname = \"KLaw\"\n",
+            "[[lean_lib]]\nname = \"KLaw\"\nleanOptions = { warningAsError = true }\n",
+        );
+        write(&tree.root, "pilot/lakefile.toml", &lib_override);
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "leanOptions", "대상별"]),
+            "per-target leanOptions override must fail: {errs:?}"
+        );
+        write(
+            &tree.root,
+            "pilot/lakefile.toml",
+            &format!("{pilot_lf}\n[lean_lib.leanOptions]\nwarningAsError = true\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["pilot/lakefile.toml", "허용되지 않은 표", "lean_lib.leanOptions"]),
+            "shadow [lean_lib.leanOptions] table must fail: {errs:?}"
+        );
+        write(&tree.root, "pilot/lakefile.toml", &pilot_lf);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성 대조 5: klaw-emit LAKEFILE 상수에서 [leanOptions] 만 빼면 3중 정합이 거부.
+        let escaped_block = "[leanOptions]\\nautoImplicit = true\\nlinter.all = false\\nlinter.constructorNameAsVariable = true\\nlinter.deprecated = true\\nlinter.missingDocs = false\\nlinter.suspiciousUnexpanderPatterns = true\\nlinter.unusedVariables = true\\nrelaxedAutoImplicit = true\\nwarningAsError = false\\n\\n";
+        assert!(emit_orig.contains(escaped_block), "emit stub escaped leanOptions missing");
+        write(
+            &tree.root,
+            "crates/klaw-emit/src/lib.rs",
+            &emit_orig.replace(escaped_block, ""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/klaw-emit/src/lib.rs", "LAKEFILE"]),
+            "emit LAKEFILE without leanOptions must fail parity: {errs:?}"
+        );
+        write(&tree.root, "crates/klaw-emit/src/lib.rs", &emit_orig);
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 
