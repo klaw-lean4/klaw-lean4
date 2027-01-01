@@ -29943,6 +29943,161 @@ fn fixture() {}
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `--no-sem` 슬라이스의 잔재 기대값 거부 대조용 최소 픽스처(#1258 잔여).
+    struct CkptNoSemStaleFixture {
+        dir: PathBuf,
+        raw_dir: PathBuf,
+        out_dir: PathBuf,
+        cache_dir: PathBuf,
+        slice_key: String,
+    }
+
+    fn ckpt_nosem_stale_make_build(f: &CkptNoSemStaleFixture) -> Build {
+        let a = parse_args(&[
+            "all".into(),
+            "--raw".into(),
+            f.raw_dir.to_string_lossy().into(),
+            "--out".into(),
+            f.out_dir.to_string_lossy().into(),
+            "--cache-dir".into(),
+            f.cache_dir.to_string_lossy().into(),
+            "--incremental".into(),
+            "--no-lean".into(),
+            "--no-sem".into(),
+        ]);
+        Build::new(
+            a,
+            Env {
+                rust_root: f.dir.clone(),
+                bins: HashMap::new(),
+                probe: json!({
+                    "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                    "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                    "sem_version": SEM_VER_BASE,
+                }),
+            },
+        )
+        .unwrap()
+    }
+
+    fn setup_ckpt_nosem_stale_fixture(tag: &str) -> CkptNoSemStaleFixture {
+        let dir = mk_temp_dir(tag);
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(raw_dir.join("law.xml"), b"<law id=\"L1\"/>\n").unwrap();
+        let mut f = CkptNoSemStaleFixture {
+            dir,
+            raw_dir,
+            out_dir,
+            cache_dir,
+            slice_key: String::new(),
+        };
+        let mut b1 = ckpt_nosem_stale_make_build(&f);
+        stage_ckpt::init_runtime(&mut b1);
+        f.slice_key = stage_ckpt::compute_slice_key(&b1);
+        // 선행 단계(parse -> resolve -> incremental -> check) 최소 생산자 계약.
+        let laws_p = f.out_dir.join("_laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b1.laws_path = Some(laws_p);
+        let res_dir = f.out_dir.join("_resolve");
+        fs::create_dir_all(&res_dir).unwrap();
+        for file in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(res_dir.join(file), b"").unwrap();
+        }
+        b1.resolve_dir = Some(res_dir);
+        let rc_p = f.out_dir.join("_refs.checked.jsonl");
+        fs::write(&rc_p, b"").unwrap();
+        b1.refs_checked = Some(rc_p);
+        for file in ["faults.jsonl", "expiry.jsonl", "summary.json"] {
+            fs::write(f.out_dir.join(file), b"{}\n").unwrap();
+        }
+        stage_ckpt::record_stage_after_exec(&mut b1, "parse", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
+        // --no-sem: sem 산출물은 cleanup_sem_outputs 가 지운 상태(부재)이며, sem 레코드는
+        // absent_outputs(coverage.json 포함)·dir_counts 로 잔재를 거부한다.
+        stage_ckpt::record_stage_after_exec(&mut b1, "sem", &[]).unwrap();
+        flush_manifest_after_stage(&mut b1, "nosem stale-coverage fixture").unwrap();
+        drop(b1);
+        f
+    }
+
+    #[test]
+    fn inv10_1258_nosem_sem_skip_refuses_stale_coverage_json() {
+        // #1258 잔여 슬라이스: --no-sem sem 레코드는 산출물 부재를 absent_outputs 로 고정하고,
+        // 잔재 coverage.json 이 남으면 sem 스킵을 거부해야 한다(INV-03). 부재 기대값 검사가
+        // 무력화되면 잔재가 있어도 스킵이 열려 낡은 sem 산출물을 재사용하게 된다.
+        let f = setup_ckpt_nosem_stale_fixture("inv10_1258_nosem_sem_stale_cov");
+        let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
+        assert!(mp.is_file(), "--no-sem build must still flush an on-disk manifest");
+        let mf_raw = fs::read_to_string(&mp).unwrap();
+        let mf: Value = serde_json::from_str(&mf_raw).unwrap();
+        let sem_rec = mf
+            .get("slices")
+            .and_then(|s| s.get(f.slice_key.as_str()))
+            .and_then(|s| s.get("stages"))
+            .and_then(|s| s.get("sem"))
+            .expect("manifest must record the no_sem sem stage");
+        assert_eq!(
+            sem_rec.get("meta").and_then(|m| m.get("no_sem")),
+            Some(&json!(true)),
+            "sem meta.no_sem must be persisted as true"
+        );
+        assert!(
+            sem_rec
+                .get("absent_outputs")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("coverage.json")))
+                .unwrap_or(false),
+            "no_sem sem record must declare coverage.json absent: {sem_rec}"
+        );
+
+        // 양성 대조: 잔재가 없는 같은 픽스처에서는 sem 스킵이 열린다(기록 자체는 유효).
+        let mut b_pos = ckpt_nosem_stale_make_build(&f);
+        stage_ckpt::init_runtime(&mut b_pos);
+        for st in ["parse", "resolve", "incremental", "check", "sem"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_pos, st).unwrap(),
+                true,
+                "{st} must skip on --no-sem restart with clean out dir (positive contrast)"
+            );
+        }
+        drop(b_pos);
+
+        // 음성 대조: 같은 매니페스트 그대로 두고 out 에 잔재 coverage.json 만 남기면
+        // 선행 단계 스킵은 유지되되 sem 스킵만 거부된다(INV-10 쌍).
+        fs::write(f.out_dir.join("coverage.json"), b"{\"laws\":1}\n").unwrap();
+        let mut b_neg = ckpt_nosem_stale_make_build(&f);
+        stage_ckpt::init_runtime(&mut b_neg);
+        for st in ["parse", "resolve", "incremental", "check"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b_neg, st).unwrap(),
+                true,
+                "{st} must still skip with the stale sem output present"
+            );
+        }
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b_neg, "sem").unwrap(),
+            false,
+            "stale coverage.json must refuse the --no-sem sem skip (INV-03)"
+        );
+        assert!(
+            b_neg.rep.is_none(),
+            "refused sem skip must not restore coverage rep"
+        );
+        assert!(
+            b_neg.gpu_sem_report.is_none(),
+            "refused sem skip must not restore gpu_sem_report"
+        );
+        drop(b_neg);
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
     #[test]
     fn issue_1054_round2_nb_partial_ctx_self_heal_readonly_own_ctx_strict_doc_gc_and_locks() {
         let dir = mk_temp_dir("inv10_1054_r2_nb");
