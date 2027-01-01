@@ -19,9 +19,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# mktemp 실패·빈 경로를 검사하지 않으면 TMP_DIR 이 비어 "$TMP_DIR/..." 가 / 절대경로가 된다 (#917).
+# mktemp 실패·빈 경로·비디렉터리를 검사하지 않으면 TMP_DIR 이 비거나 잘못돼 "$TMP_DIR/..." 가 / 절대경로나 비디렉터리 대상이 된다 (#917).
 TMP_DIR="$(mktemp -d)" || { echo "FAIL: mktemp 실패" >&2; exit 1; }
-[ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ] || { echo "FAIL: mktemp 가 빈 경로를 냄" >&2; exit 1; }
+[ -n "$TMP_DIR" ] || { echo "FAIL: mktemp 가 빈 경로를 냄" >&2; exit 1; }
+[ -d "$TMP_DIR" ] || { echo "FAIL: mktemp 경로가 디렉터리가 아님: $TMP_DIR" >&2; exit 1; }
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 SNIPPET="$TMP_DIR/inlined_subset.sh"
@@ -959,35 +960,42 @@ if [ "$rc6c" -eq 0 ]; then
 fi
 
 # 7. mktemp 가드 음성 대조(INV-10): PATH 앞에 가짜 mktemp 를 두고 이 스크립트를
-# 자식 모드로 다시 불러 mktemp 실패·빈 경로에서 가드가 각각의 진단으로 조기
-# fail-closed 하는지 확인한다. 이 대조가 없으면 가드를 지워도 어떤 시험도
-# 실패하지 않는다. 자식 인자는 재귀를 막는다.
+# 자식 모드로 다시 불러 mktemp 실패·빈 경로·비디렉터리에서 가드가 각각의 진단으로 조기
+# fail-closed 하고 기존 파일을 훼손하지 않는지 확인한다. 이 대조가 없으면 가드를 지우거나
+# 약화해도 어떤 시험도 실패하지 않는다. 자식 인자는 재귀를 막는다.
 if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
-  for mode in fail empty; do
+  : > "$TMP_DIR/not-a-dir"
+  for mode in fail empty nondir; do
     stub="$TMP_DIR/mktemp-stub-$mode"
     mkdir -p "$stub"
     case "$mode" in
       fail) printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$stub/mktemp" ;;
       empty) printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$stub/mktemp" ;;
+      nondir) printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$MKTEMP_STUB_NONDIR"' > "$stub/mktemp" ;;
     esac
     chmod +x "$stub/mktemp"
     set +e
-    out=$(PATH="$stub:$PATH" bash "${BASH_SOURCE[0]}" --mktemp-negative-control-child 2>&1)
+    out=$(MKTEMP_STUB_NONDIR="$TMP_DIR/not-a-dir" PATH="$stub:$PATH" bash "${BASH_SOURCE[0]}" --mktemp-negative-control-child 2>&1)
     rc=$?
     set -e
-    if [ "$rc" -eq 0 ]; then
-      echo "FAIL: mktemp $mode 음성 대조가 통과함" >&2
+    if [ "$rc" -ne 1 ]; then
+      echo "FAIL: mktemp $mode 음성 대조 종료코드 불일치 (expected 1, got $rc)" >&2
       exit 1
     fi
     case "$mode" in
       fail) want='FAIL: mktemp 실패' ;;
       empty) want='FAIL: mktemp 가 빈 경로를 냄' ;;
+      nondir) want="FAIL: mktemp 경로가 디렉터리가 아님: $TMP_DIR/not-a-dir" ;;
     esac
     if ! grep -Fq -- "$want" <<<"$out"; then
       echo "FAIL: mktemp $mode 가드 진단 누락 ('$want'): $out" >&2
       exit 1
     fi
   done
+  if [ ! -f "$TMP_DIR/not-a-dir" ]; then
+    echo "FAIL: mktemp nondir 가드가 기존 파일을 삭제함" >&2
+    exit 1
+  fi
 fi
 
 echo "test_check_abort_unit: ALL OK"
