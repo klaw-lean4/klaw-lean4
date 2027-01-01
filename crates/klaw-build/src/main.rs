@@ -29562,7 +29562,13 @@ fn fixture() {}
     }
 
     fn ckpt_3way_roundtrip_make_build(f: &Ckpt3WayRoundtripFixture) -> Build {
-        let a = parse_args(&[
+        ckpt_3way_roundtrip_make_build_with(f, false)
+    }
+
+    /// `no_sem=true`(`--no-sem`) 빌드는 sem 단계가 돌지 않아 부재 기대와 0개 기대를
+    /// 남긴다(#1257 validNB2: 이 경로는 기존 테스트가 없어 미피복 상태였다).
+    fn ckpt_3way_roundtrip_make_build_with(f: &Ckpt3WayRoundtripFixture, no_sem: bool) -> Build {
+        let mut argv: Vec<String> = vec![
             "all".into(),
             "--raw".into(),
             f.raw_dir.to_string_lossy().into(),
@@ -29572,7 +29578,11 @@ fn fixture() {}
             f.cache_dir.to_string_lossy().into(),
             "--incremental".into(),
             "--no-lean".into(),
-        ]);
+        ];
+        if no_sem {
+            argv.push("--no-sem".into());
+        }
+        let a = parse_args(&argv);
         Build::new(
             a,
             Env {
@@ -29589,6 +29599,10 @@ fn fixture() {}
     }
 
     fn setup_ckpt_3way_roundtrip_fixture(tag: &str) -> Ckpt3WayRoundtripFixture {
+        setup_ckpt_3way_roundtrip_fixture_with(tag, false)
+    }
+
+    fn setup_ckpt_3way_roundtrip_fixture_with(tag: &str, no_sem: bool) -> Ckpt3WayRoundtripFixture {
         let dir = mk_temp_dir(tag);
         let raw_dir = dir.join("raw");
         let out_dir = dir.join("out");
@@ -29642,7 +29656,7 @@ fn fixture() {}
             penalty_stats_bytes: penalty_stats_bytes.clone(),
         };
 
-        let mut b1 = ckpt_3way_roundtrip_make_build(&f);
+        let mut b1 = ckpt_3way_roundtrip_make_build_with(&f, no_sem);
         stage_ckpt::init_runtime(&mut b1);
         f.slice_key = stage_ckpt::compute_slice_key(&b1);
         // 선행 단계(parse -> resolve -> incremental -> check) 산출물·블롭 최소 생산자 계약.
@@ -29681,22 +29695,28 @@ fn fixture() {}
         stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
 
         // sem 단계 기록 계약(비 --no-sem): coverage rep·typing·penalty 파일과 out/sem·out/shards 디렉터리.
-        let sem_dir = f.out_dir.join("sem");
-        let shards_dir = f.out_dir.join("shards");
-        fs::create_dir_all(&sem_dir).unwrap();
-        fs::create_dir_all(&shards_dir).unwrap();
-        fs::write(sem_dir.join("010203.jsonl"), b"{\"_meta\":true}\n").unwrap();
-        fs::write(shards_dir.join("shard_000.jsonl"), b"").unwrap();
-        fs::write(shards_dir.join(".complete"), b"{\"laws\":1,\"files\":1}\n").unwrap();
-        let typing_p = f.out_dir.join("sem_typing.jsonl");
-        let pt_p = f.out_dir.join("sem_penalty_targets.jsonl");
-        let ps_p = f.out_dir.join("sem_penalty_stats.json");
-        fs::write(&typing_p, &typing_bytes).unwrap();
-        fs::write(&pt_p, &penalty_targets_bytes).unwrap();
-        fs::write(&ps_p, &penalty_stats_bytes).unwrap();
-        b1.typing_path = Some(typing_p);
-        b1.penalty = Some((pt_p, ps_p));
-        b1.rep = Some(rep.clone());
+        // --no-sem 에서는 cleanup_sem_outputs 가 지운 상태(산출물 부재)가 계약이다(#1257 validNB2).
+        if !no_sem {
+            let sem_dir = f.out_dir.join("sem");
+            let shards_dir = f.out_dir.join("shards");
+            fs::create_dir_all(&sem_dir).unwrap();
+            fs::create_dir_all(&shards_dir).unwrap();
+            fs::write(sem_dir.join("010203.jsonl"), b"{\"_meta\":true}\n").unwrap();
+            fs::write(shards_dir.join("shard_000.jsonl"), b"").unwrap();
+            fs::write(shards_dir.join(".complete"), b"{\"laws\":1,\"files\":1}\n").unwrap();
+            let typing_p = f.out_dir.join("sem_typing.jsonl");
+            let pt_p = f.out_dir.join("sem_penalty_targets.jsonl");
+            let ps_p = f.out_dir.join("sem_penalty_stats.json");
+            fs::write(&typing_p, &typing_bytes).unwrap();
+            fs::write(&pt_p, &penalty_targets_bytes).unwrap();
+            fs::write(&ps_p, &penalty_stats_bytes).unwrap();
+            b1.typing_path = Some(typing_p);
+            b1.penalty = Some((pt_p, ps_p));
+            b1.rep = Some(rep.clone());
+        }
+        // gpu_sem_report 는 no_sem 여부와 무관하게 meta 에 실린다(stage_ckpt.rs:2533).
+        // no_sem 복원(stage_ckpt.rs:1738 `if !sm.no_sem`)이 이를 미복원해야 하므로
+        // 가드 밖에서 설정한다 — 가드를 지우면 아래 단언이 사살된다.
         b1.gpu_sem_report = Some(gpu_sem_report.clone());
 
         // run_build 의 3-way 전건 성공 분기(`b.emit_ran = emit_ran; b.mods = emods;
@@ -29858,6 +29878,58 @@ fn fixture() {}
         // 2) 손상된 매니페스트(비-JSON) → 어떤 단계도 복원하지 않는다(fail-closed).
         let f2 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_corrupt");
         let mp2 = f2.cache_dir.join("stage_ckpt").join("manifest.json");
+        // 2a) 양성 대조 — 같은 픽스처에서 온전 매니페스트는 복원 경로가 실제로 돈다.
+        //     이 대조가 없으면 2b)의 "아무 단계도 스킵되지 않음"은 매니페스트 손상이 아니라
+        //     prev_slice 구조적 부재 때문일 수 있어 공허하다(#1257 validNB1: 복원 경로가
+        //     구조적으로 비어 있어 M1이 첫 단언을 사살하지 못했던 지점).
+        let mut bp = ckpt_3way_roundtrip_make_build(&f2);
+        stage_ckpt::init_runtime(&mut bp);
+        for st in [
+            "parse",
+            "resolve",
+            "incremental",
+            "check",
+            "emit",
+            "tables",
+            "sem",
+        ] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bp, st).unwrap(),
+                true,
+                "intact manifest on this very fixture must exercise the restore path for {st}"
+            );
+        }
+        assert_eq!(
+            bp.ckpt.skipped_stages,
+            [
+                "parse",
+                "resolve",
+                "incremental",
+                "check",
+                "emit",
+                "tables",
+                "sem"
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+            "the restore path must push every skipped stage on this fixture"
+        );
+        let mut want_bp = f2.emods.clone();
+        want_bp.extend(f2.tmods.clone());
+        assert_eq!(
+            bp.mods, want_bp,
+            "restore path must reinstate emit+tables mods here"
+        );
+        assert!(bp.emit_ran, "restore path must reinstate emit_ran here");
+        assert_eq!(
+            bp.gpu_sem_report,
+            Some(f2.gpu_sem_report.clone()),
+            "restore path must reinstate gpu_sem_report here"
+        );
+        drop(bp);
+        // 2b) 손상 매니페스트: 2a)와 동일한 픽스처이므로 복원 경로가 불가능한 것이 아니라
+        //     매니페스트 파싱 실패로 거부된다.
         fs::write(&mp2, b"{ this is not json").unwrap();
         let mut bn2 = ckpt_3way_roundtrip_make_build(&f2);
         stage_ckpt::init_runtime(&mut bn2);
@@ -29895,7 +29967,130 @@ fn fixture() {}
         let _ = fs::remove_dir_all(&f3.dir);
     }
 
+    /// #1257 validNB2: `--no-sem` 경로는 sem 레코드가 `absent_outputs` 3건 + `dir_counts` 2건으로
+    /// 기록되어 공허가 아니고(stage_ckpt.rs:2523-2530), 복원 시 `if !sm.no_sem` 가드가
+    /// (stage_ckpt.rs:1738-1747) sem 산출물 복원을 건너뛴다. 이 가드를 지우거나 no_sem
+    /// 기록을 비우면 아래 단언이 사살된다.
     #[test]
+    fn inv10_1257_no_sem_record_is_nonvacuous_and_restore_skips_sem_outputs() {
+        let f =
+            setup_ckpt_3way_roundtrip_fixture_with("inv10_1257_no_sem_record_and_restore", true);
+        let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
+        assert!(
+            mp.is_file(),
+            "--no-sem build must still flush an on-disk manifest"
+        );
+        let mf: Value = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+        let slice = mf
+            .get("slices")
+            .and_then(|s| s.get(f.slice_key.as_str()))
+            .expect("manifest must hold the recorded slice under --no-sem");
+        let stages = slice
+            .get("stages")
+            .expect("slice must hold recorded stages");
+        let rec = stages
+            .get("sem")
+            .expect("sem record must exist under --no-sem");
+        assert_eq!(
+            rec.get("meta").and_then(|m| m.get("no_sem")),
+            Some(&json!(true)),
+            "sem meta.no_sem must be persisted as true"
+        );
+        // 기록측: absent_outputs 3건 — 레코드가 공허(is_vacuous)가 아님을 고정한다.
+        let absent = rec
+            .get("absent_outputs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for rel in ["shards/.complete", "coverage.json", "typing.jsonl"] {
+            assert!(
+                absent.iter().any(|x| x.as_str() == Some(rel)),
+                "--no-sem sem record must declare {rel} absent (got {absent:?})"
+            );
+        }
+        // 기록측: dir_counts 2건(재귀 0건 명세) — 이 역시 공허가 아님을 고정한다.
+        let dir_counts = rec
+            .get("dir_counts")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        for spec in ["shards||rec", "sem|jsonl|rec"] {
+            assert_eq!(
+                dir_counts.get(spec).and_then(|v| v.as_u64()),
+                Some(0),
+                "--no-sem sem record must pin dir_counts {spec} to 0 (got {dir_counts:?})"
+            );
+        }
+
+        // 복원측: emit·tables 는 복원되고, sem 은 no_sem 가드로 산출물 복원을 건너뛴다.
+        let mut bn = ckpt_3way_roundtrip_make_build_with(&f, true);
+        stage_ckpt::init_runtime(&mut bn);
+        // emit 까지만 먼저 복원해 emit 복원이 mods 를 되돌리는지 분리 관측한다.
+        // (tables 복원이 tmods 를 덧붙이므로 7단계 일괄 복원 뒤에는 구분이 사라진다.)
+        for st in ["parse", "resolve", "incremental", "check", "emit"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn, st).unwrap(),
+                true,
+                "{st} must skip on restart under --no-sem"
+            );
+        }
+        assert_eq!(
+            bn.mods, f.emods,
+            "emit restore must reinstate recorded mods under --no-sem"
+        );
+        assert!(
+            bn.emit_ran,
+            "emit restore must reinstate emit_ran under --no-sem"
+        );
+        for st in ["tables", "sem"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn, st).unwrap(),
+                true,
+                "{st} must skip on restart under --no-sem"
+            );
+        }
+        assert_eq!(
+            bn.ckpt.skipped_stages,
+            [
+                "parse",
+                "resolve",
+                "incremental",
+                "check",
+                "emit",
+                "tables",
+                "sem"
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+            "every recorded stage must be observed as restored under --no-sem"
+        );
+        let mut want = f.emods.clone();
+        want.extend(f.tmods.clone());
+        assert_eq!(
+            bn.mods, want,
+            "tables restore must append recorded tables mods"
+        );
+        // no_sem 가드(stage_ckpt.rs:1738): sem 산출물은 복원되지 않는다.
+        assert!(
+            bn.rep.is_none(),
+            "--no-sem restore must NOT reinstate coverage rep"
+        );
+        assert!(
+            bn.typing_path.is_none(),
+            "--no-sem restore must NOT reinstate typing_path"
+        );
+        assert!(
+            bn.penalty.is_none(),
+            "--no-sem restore must NOT reinstate penalty paths"
+        );
+        assert!(
+            bn.gpu_sem_report.is_none(),
+            "--no-sem restore must NOT reinstate gpu_sem_report even though meta carries it"
+        );
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
     fn inv10_nb3_hash_files_rust_normalized_ignores_comments_and_tests_but_rotates_on_prod_code() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_nb3_rust_norm_hash");
