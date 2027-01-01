@@ -1,5 +1,16 @@
 name = "klaw"
 defaultTargets = ["KLaw"]
 
+[leanOptions]
+autoImplicit = true
+linter.all = false
+linter.constructorNameAsVariable = true
+linter.deprecated = true
+linter.missingDocs = false
+linter.suspiciousUnexpanderPatterns = true
+linter.unusedVariables = true
+relaxedAutoImplicit = true
+warningAsError = false
+
 [[lean_lib]]
 name = "KLaw"

@@ -31,7 +31,7 @@ const LAW_SKIP: &[&str] = &["text", "title", "fine_text", "addendum", "addendum_
 /// 인용에서 emit 이 읽는 키는 status, src, dst, dst_name, src_art, dst_art, dst_para, dst_item, dst_mok 뿐이다.
 const REF_SKIP: &[&str] = &["quote", "alts", "src_name"];
 
-const LAKEFILE: &str = "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[[lean_lib]]\nname = \"KLawC\"\ndefaultFacets = [\"leanArts\"]\n";
+const LAKEFILE: &str = "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[leanOptions]\nautoImplicit = true\nlinter.all = false\nlinter.constructorNameAsVariable = true\nlinter.deprecated = true\nlinter.missingDocs = false\nlinter.suspiciousUnexpanderPatterns = true\nlinter.unusedVariables = true\nrelaxedAutoImplicit = true\nwarningAsError = false\n\n[[lean_lib]]\nname = \"KLawC\"\ndefaultFacets = [\"leanArts\"]\n";
 const TOOLCHAIN: &str = "leanprover/lean4:v4.35.0\n";
 const LAKE_MANIFEST: &str = "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klawc\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n";
 
