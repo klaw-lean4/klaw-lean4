@@ -29927,6 +29927,30 @@ fn fixture() {}
             Some(f2.gpu_sem_report.clone()),
             "restore path must reinstate gpu_sem_report here"
         );
+        // #1258 validNB 후속(독립 사살력): 2b)가 부재를 주장하는 나머지 sem 복원 상태
+        // (rep·typing_path·penalty)도 같은 픽스처에서 2a)가 실제로 복원됨을 고정한다.
+        // 이 단언들이 없으면 sem 블롭 복원을 끊는 뮤턴트가 2a) 양성 대조를 통과한다
+        // (양성 대조 SURVIVED — 같은 이름의 다른 시험에만 기대어 독립 사살력이 없었다).
+        assert_eq!(
+            bp.rep,
+            Some(f2.rep.clone()),
+            "restore path must reload coverage rep from the disk blob here"
+        );
+        let bp_tp = bp
+            .typing_path
+            .as_ref()
+            .expect("restore path must set typing_path here");
+        assert_eq!(
+            fs::read(bp_tp).unwrap(),
+            f2.typing_bytes,
+            "restore path must bind the recorded typing blob here"
+        );
+        let (bp_pt, bp_ps) = bp
+            .penalty
+            .as_ref()
+            .expect("restore path must set penalty paths here");
+        assert_eq!(fs::read(bp_pt).unwrap(), f2.penalty_targets_bytes);
+        assert_eq!(fs::read(bp_ps).unwrap(), f2.penalty_stats_bytes);
         drop(bp);
         // 2b) 손상 매니페스트: 2a)와 동일한 픽스처이므로 복원 경로가 불가능한 것이 아니라
         //     매니페스트 파싱 실패로 거부된다.
@@ -33758,6 +33782,7 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn inv10_m2s3b_validnb_nts_prec_fail_closed_without_prec_flag() {
         // INV-05 / INV-10 pair (#1181): an explicit `--nts-prec` is a prec document
         // corpus input even without `--prec`, so a missing path or regular file must
@@ -33937,6 +33962,7 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn inv10_m2s3b_validnb_nts_prec_doc_source_never_silently_dropped() {
         // INV-05 / INV-10 pair (#1181, pickle independent validNB + NB1):
         // a valid explicit `--nts-prec` must reach the prec doc corpus in every
