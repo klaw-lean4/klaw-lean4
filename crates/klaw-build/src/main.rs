@@ -29232,6 +29232,318 @@ fn fixture() {}
     }
 
     #[test]
+    fn inv10_blk9_dag_3way_emit_failure_keeps_tables_recorded_and_reruns_failed_emit() {
+        // BLK-9 후속(#865 잔여): emit 실패·tables 성공·sem 실패 조합. 기존 테스트는 emit+tables
+        // 성공/sem 실패 1조합만 덮으므로, 실패한 emit 은 재개에서 재실행되고 성공한 tables 만
+        // 스킵되는지(양성·음성 대조)를 별도 조합으로 고정한다.
+        let dir = mk_temp_dir("inv10_blk9_dag_emit_fail_ckpt");
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let xml_p = raw_dir.join("law.xml");
+        fs::write(&xml_p, b"<law id=\"L1\"/>\n").unwrap();
+
+        let make_build = || -> Build {
+            let a = parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+            ]);
+            Build::new(
+                a,
+                Env {
+                    rust_root: dir.clone(),
+                    bins: HashMap::new(),
+                    probe: json!({
+                        "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                        "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                        "sem_version": SEM_VER_BASE,
+                    }),
+                },
+            )
+            .unwrap()
+        };
+
+        let mut b1 = make_build();
+        stage_ckpt::init_runtime(&mut b1);
+        let laws_p = out_dir.join("_laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b1.laws_path = Some(laws_p);
+        let res_dir = out_dir.join("_resolve");
+        fs::create_dir_all(&res_dir).unwrap();
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(res_dir.join(f), b"").unwrap();
+        }
+        b1.resolve_dir = Some(res_dir);
+        let rc_p = out_dir.join("_refs.checked.jsonl");
+        fs::write(&rc_p, b"").unwrap();
+        b1.refs_checked = Some(rc_p);
+        for f in ["faults.jsonl", "expiry.jsonl", "summary.json"] {
+            fs::write(out_dir.join(f), b"{}\n").unwrap();
+        }
+        for f in [
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+        ] {
+            fs::write(out_dir.join(f), b"").unwrap();
+        }
+        stage_ckpt::record_stage_after_exec(&mut b1, "parse", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
+        flush_manifest_after_stage(&mut b1, "check").unwrap();
+
+        // 3-way 병렬 중 emit·sem 은 실패하고 tables 만 성공한 상황을 시뮬레이션한다.
+        let mut mem = HashMap::new();
+        let err_msg = record_dag_3way_partial_completions(
+            &mut b1,
+            &mut mem,
+            &Value::Null,
+            Err("simulated klaw-emit failure".into()),
+            0.11,
+            Ok((Vec::new(), Vec::new())),
+            0.07,
+            Err("simulated klaw-sem failure".into()),
+            0.40,
+        );
+        assert!(
+            err_msg.contains("[emit] simulated klaw-emit failure"),
+            "combined error must report failed emit: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("[sem] simulated klaw-sem failure"),
+            "combined error must report failed sem: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("[tables]"),
+            "successful tables sibling must not appear as a failure: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("[ckpt:"),
+            "the successful sibling must record cleanly: {err_msg}"
+        );
+        assert_eq!(
+            mem.len(),
+            1,
+            "only the successful sibling may be remembered for the merge: {:?}",
+            mem.keys().collect::<Vec<_>>()
+        );
+        assert!(!b1.emit_ran, "failed emit must not be marked as run");
+        drop(b1);
+
+        // 재개 빌드: tables 기록만으로 3-way 게이트가 열리고(any_emit_tables_sem_may_skip == true),
+        // 실패한 emit 은 반드시 재실행되어야 한다(음성 대조 — 부분 산출물이 emit 을 가리면 안 된다).
+        let mut b2 = make_build();
+        stage_ckpt::init_runtime(&mut b2);
+        for st in ["parse", "resolve", "incremental", "check"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b2, st).unwrap(),
+                true,
+                "{st} must skip on resume"
+            );
+        }
+        assert!(
+            stage_ckpt::any_emit_tables_sem_may_skip(&b2),
+            "a tables-only record must still open the 3-way gate"
+        );
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "emit").unwrap(),
+            false,
+            "failed emit must NOT skip on resume"
+        );
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "tables").unwrap(),
+            true,
+            "completed tables sibling must skip on resume"
+        );
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "sem").unwrap(),
+            false,
+            "failed sem must NOT skip on resume"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_blk9_dag_3way_tables_failure_restores_emit_mods_and_reruns_failed_siblings() {
+        // BLK-9 후속(#865 잔여): emit 성공(모듈 2개)·tables 실패·sem 실패 조합. 재개 시 emit 스킵
+        // 복원(main.rs:9022 대입, stage_ckpt.rs:1722 대입)이 성공 형제 모듈을 그대로 되돌리는지와
+        // 실패한 tables·sem 이 재실행되는지를 비어있지 않은 모듈 집합으로 고정한다.
+        let dir = mk_temp_dir("inv10_blk9_dag_tables_fail_ckpt");
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let xml_p = raw_dir.join("law.xml");
+        fs::write(&xml_p, b"<law id=\"L1\"/>\n").unwrap();
+
+        let make_build = || -> Build {
+            let a = parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+            ]);
+            Build::new(
+                a,
+                Env {
+                    rust_root: dir.clone(),
+                    bins: HashMap::new(),
+                    probe: json!({
+                        "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                        "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                        "sem_version": SEM_VER_BASE,
+                    }),
+                },
+            )
+            .unwrap()
+        };
+
+        let mut b1 = make_build();
+        stage_ckpt::init_runtime(&mut b1);
+        let laws_p = out_dir.join("_laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b1.laws_path = Some(laws_p);
+        let res_dir = out_dir.join("_resolve");
+        fs::create_dir_all(&res_dir).unwrap();
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(res_dir.join(f), b"").unwrap();
+        }
+        b1.resolve_dir = Some(res_dir);
+        let rc_p = out_dir.join("_refs.checked.jsonl");
+        fs::write(&rc_p, b"").unwrap();
+        b1.refs_checked = Some(rc_p);
+        for f in ["faults.jsonl", "expiry.jsonl", "summary.json"] {
+            fs::write(out_dir.join(f), b"{}\n").unwrap();
+        }
+        for f in [
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+        ] {
+            fs::write(out_dir.join(f), b"").unwrap();
+        }
+        stage_ckpt::record_stage_after_exec(&mut b1, "parse", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
+        flush_manifest_after_stage(&mut b1, "check").unwrap();
+
+        // 3-way 병렬 중 emit 만 성공(모듈 2개·emit_ran=true)하고 tables·sem 은 실패한 상황.
+        let emods = vec![
+            Value::String("KLawC.Core".into()),
+            Value::String("KLawC.Dates".into()),
+        ];
+        let mut mem = HashMap::new();
+        let err_msg = record_dag_3way_partial_completions(
+            &mut b1,
+            &mut mem,
+            &Value::Null,
+            Ok((emods.clone(), Vec::new(), true)),
+            0.13,
+            Err("simulated klaw-tables failure".into()),
+            0.09,
+            Err("simulated klaw-sem failure".into()),
+            0.44,
+        );
+        assert!(
+            err_msg.contains("[tables] simulated klaw-tables failure"),
+            "combined error must report failed tables: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("[sem] simulated klaw-sem failure"),
+            "combined error must report failed sem: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("[emit]"),
+            "successful emit sibling must not appear as a failure: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("[ckpt:"),
+            "the successful sibling must record cleanly: {err_msg}"
+        );
+        assert_eq!(
+            mem.len(),
+            1,
+            "only the successful sibling may be remembered for the merge: {:?}",
+            mem.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(b1.mods, emods, "successful emit modules must be folded into b.mods");
+        assert!(b1.emit_ran, "successful emit sibling must be marked as run");
+        drop(b1);
+
+        // 재개 빌드: emit 스킵 복원이 모듈 집합과 emit_ran 을 그대로 되돌려야 하고(복원 충실성),
+        // 실패한 tables·sem 은 재실행되어야 한다.
+        let mut b2 = make_build();
+        stage_ckpt::init_runtime(&mut b2);
+        for st in ["parse", "resolve", "incremental", "check"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut b2, st).unwrap(),
+                true,
+                "{st} must skip on resume"
+            );
+        }
+        assert!(
+            stage_ckpt::any_emit_tables_sem_may_skip(&b2),
+            "an emit-only record must still open the 3-way gate"
+        );
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "emit").unwrap(),
+            true,
+            "completed emit sibling must skip on resume"
+        );
+        assert_eq!(
+            b2.mods, emods,
+            "emit restore must reinstate the recorded modules verbatim"
+        );
+        assert!(b2.emit_ran, "emit restore must reinstate emit_ran");
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "tables").unwrap(),
+            false,
+            "failed tables must NOT skip on resume"
+        );
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut b2, "sem").unwrap(),
+            false,
+            "failed sem must NOT skip on resume"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_nb3_hash_files_rust_normalized_ignores_comments_and_tests_but_rotates_on_prod_code() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_nb3_rust_norm_hash");
