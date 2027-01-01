@@ -35,7 +35,8 @@ const CONFLICT_FILES: &[&str] = &[
     "farkas_conflicts",
 ];
 
-/// `findings.jsonl` 의 `kind` 별 등급·조문 수·`term` 계약 (#808, #870).
+/// `findings.jsonl` 의 등록된 정규 `kind` 39종별 등급·조문 수·`term` 계약 (#808, #870).
+/// 이 저장소의 `klaw-build`·`klaw-pack` 및 상위 검증 산출물과 1:1로 정렬된다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KindContract {
     grades: &'static [&'static str],
@@ -44,83 +45,103 @@ struct KindContract {
     requires_term: bool,
 }
 
+const KIND_A_CITE: KindContract = KindContract {
+    grades: &["A"],
+    min_places: 1,
+    max_places: 2,
+    requires_term: false,
+};
+const KIND_BC_PAIR: KindContract = KindContract {
+    grades: &["B", "C"],
+    min_places: 2,
+    max_places: 2,
+    requires_term: false,
+};
+const KIND_C_MULTI: KindContract = KindContract {
+    grades: &["C"],
+    min_places: 2,
+    max_places: usize::MAX,
+    requires_term: false,
+};
+const KIND_M_DEF: KindContract = KindContract {
+    grades: &["M"],
+    min_places: 2,
+    max_places: usize::MAX,
+    requires_term: true,
+};
+const KIND_M_SINGLE: KindContract = KindContract {
+    grades: &["M"],
+    min_places: 1,
+    max_places: 1,
+    requires_term: false,
+};
+const KIND_M_ONE_OR_TWO: KindContract = KindContract {
+    grades: &["M"],
+    min_places: 1,
+    max_places: 2,
+    requires_term: false,
+};
+const KIND_M_CYCLE: KindContract = KindContract {
+    grades: &["M"],
+    min_places: 1,
+    max_places: usize::MAX,
+    requires_term: false,
+};
+
+/// 등록된 정규 `kind` 39종 단일 원천 표 (`A` 11종, `B`/`C` 4종, `C` 1종, `M` 23종).
+const CANONICAL_FINDING_KIND_CONTRACTS: &[(&str, KindContract); 39] = &[
+    // A: 구조·인용 결함 11종 (1~2 places)
+    ("danglingArticle", KIND_A_CITE),
+    ("danglingPara", KIND_A_CITE),
+    ("danglingItem", KIND_A_CITE),
+    ("danglingMok", KIND_A_CITE),
+    ("danglingAnnex", KIND_A_CITE),
+    ("deletedArticle", KIND_A_CITE),
+    ("deletedPara", KIND_A_CITE),
+    ("deletedItem", KIND_A_CITE),
+    ("deletedMok", KIND_A_CITE),
+    ("duplicateArticle", KIND_A_CITE),
+    ("addendumDangling", KIND_A_CITE),
+    // B/C: 이항 규범·수치 충돌 4종 (정확히 2 places)
+    ("의무-금지", KIND_BC_PAIR),
+    ("허용-금지", KIND_BC_PAIR),
+    ("권한 충돌", KIND_BC_PAIR),
+    ("수치 불일치", KIND_BC_PAIR),
+    // C: 다제약 기한 모순 1종 (2+ places)
+    ("기한 모순", KIND_C_MULTI),
+    // M: 정의 불일치 1종 (2+ places, term 필수)
+    ("정의 불일치", KIND_M_DEF),
+    // M: 위임·벌칙·분할 신호 3종 (1~2 places)
+    ("delegationUnreceived", KIND_M_ONE_OR_TWO),
+    ("penaltyTargetNoDuty", KIND_M_ONE_OR_TWO),
+    ("copySplit", KIND_M_ONE_OR_TWO),
+    // M: 준용 순환 1종 (1+ places)
+    ("junyongCycle", KIND_M_CYCLE),
+    // M: 단일 조문 기계적 대조·검토 신호 18종 (정확히 1 place)
+    ("unconstitutionalInForce", KIND_M_SINGLE),
+    ("unconstitutionalAmendedAfter", KIND_M_SINGLE),
+    ("ultraViresInForce", KIND_M_SINGLE),
+    ("ultraViresAmendedAfter", KIND_M_SINGLE),
+    ("expcConflictInForce", KIND_M_SINGLE),
+    ("expcConflictAmendedAfter", KIND_M_SINGLE),
+    ("expcConflictDateUnknown", KIND_M_SINGLE),
+    ("addendumDateClash", KIND_M_SINGLE),
+    ("effectiveDate", KIND_M_SINGLE),
+    ("validityExpired", KIND_M_SINGLE),
+    ("provisionExpired", KIND_M_SINGLE),
+    ("itemJump", KIND_M_SINGLE),
+    ("paraJump", KIND_M_SINGLE),
+    ("citeOrder", KIND_M_SINGLE),
+    ("invalidDate", KIND_M_SINGLE),
+    ("repeatedWord", KIND_M_SINGLE),
+    ("법률유보", KIND_M_SINGLE),
+    ("typing", KIND_M_SINGLE),
+];
+
 fn kind_contract(kind: &str) -> Option<KindContract> {
-    const A_CITE: KindContract = KindContract {
-        grades: &["A"],
-        min_places: 1,
-        max_places: 2,
-        requires_term: false,
-    };
-    const BC_PAIR: KindContract = KindContract {
-        grades: &["B", "C"],
-        min_places: 2,
-        max_places: 2,
-        requires_term: false,
-    };
-    const C_MULTI: KindContract = KindContract {
-        grades: &["C"],
-        min_places: 2,
-        max_places: usize::MAX,
-        requires_term: false,
-    };
-    const M_DEF: KindContract = KindContract {
-        grades: &["M"],
-        min_places: 2,
-        max_places: usize::MAX,
-        requires_term: true,
-    };
-    const M_SINGLE: KindContract = KindContract {
-        grades: &["M"],
-        min_places: 1,
-        max_places: 1,
-        requires_term: false,
-    };
-    const M_ONE_OR_TWO: KindContract = KindContract {
-        grades: &["M"],
-        min_places: 1,
-        max_places: 2,
-        requires_term: false,
-    };
-    const M_CYCLE: KindContract = KindContract {
-        grades: &["M"],
-        min_places: 1,
-        max_places: usize::MAX,
-        requires_term: false,
-    };
-
-    match kind {
-        "danglingArticle" | "danglingPara" | "danglingItem" | "danglingMok" | "danglingAnnex"
-        | "deletedArticle" | "deletedPara" | "deletedItem" | "deletedMok" | "duplicateArticle"
-        | "addendumDangling" => Some(A_CITE),
-
-        "의무-금지" | "허용-금지" | "권한 충돌" | "수치 불일치" => Some(BC_PAIR),
-        "기한 모순" => Some(C_MULTI),
-        "정의 불일치" => Some(M_DEF),
-
-        "delegationUnreceived" | "penaltyTargetNoDuty" | "copySplit" => Some(M_ONE_OR_TWO),
-        "junyongCycle" => Some(M_CYCLE),
-
-        "unconstitutionalInForce"
-        | "unconstitutionalAmendedAfter"
-        | "ultraViresInForce"
-        | "ultraViresAmendedAfter"
-        | "expcConflictInForce"
-        | "expcConflictAmendedAfter"
-        | "expcConflictDateUnknown"
-        | "addendumDateClash"
-        | "effectiveDate"
-        | "validityExpired"
-        | "provisionExpired"
-        | "itemJump"
-        | "paraJump"
-        | "citeOrder"
-        | "invalidDate"
-        | "repeatedWord"
-        | "법률유보"
-        | "typing" => Some(M_SINGLE),
-
-        _ => None,
-    }
+    CANONICAL_FINDING_KIND_CONTRACTS
+        .iter()
+        .find_map(|&(k, spec)| (k == kind).then_some(spec))
 }
 
 pub fn squash(s: &str) -> String {
@@ -584,7 +605,14 @@ pub fn check(items: &[Value]) -> Vec<String> {
         let miss: Vec<&str> = NEED
             .iter()
             .copied()
-            .filter(|k| !is_truthy(f.get(*k)))
+            .filter(|k| {
+                if *k == "places" {
+                    // places: [] 는 필수 칸 누락("빈 칸")이 아니라 아래의 배열 타입·kind 별 조문 수 검사로 보낸다 (#870).
+                    matches!(f.get("places"), None | Some(Value::Null))
+                } else {
+                    !is_truthy(f.get(*k))
+                }
+            })
             .collect();
         if !miss.is_empty() {
             errs.push(format!("{who}: 빈 칸: {}", miss.join(", ")));
@@ -694,16 +722,10 @@ pub fn check(items: &[Value]) -> Vec<String> {
                 Some(_) => errs.push(format!("{who}: {key} 는 양의 정수여야 함")),
             }
         }
-        let places = f
-            .get("places")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        // 조문이 하나도 없는 발견은 공허하게 통과하지 않는다 (#791/#870).
-        if places.is_empty() {
-            errs.push(format!("{who}: 조문(places)이 비어 있음"));
+        let Some(places) = f.get("places").and_then(Value::as_array) else {
+            errs.push(format!("{who}: 조문(places)은 배열이어야 함"));
             continue;
-        }
+        };
         if let Some((kind_s, spec)) = kind_spec {
             let n_places = places.len();
             if n_places < spec.min_places || n_places > spec.max_places {
@@ -718,6 +740,15 @@ pub fn check(items: &[Value]) -> Vec<String> {
                     "{who}: kind `{kind_s}` 의 조문(places)은 {rule} (현재 {n_places}개)"
                 ));
             }
+        }
+        // 조문이 하나도 없는 발견은 공허하게 통과하지 않는다 (#791/#870).
+        // 등록된 kind 는 위에서 kind 별 조문 수 오류(현재 0개)를 먼저 내고,
+        // 미등록·비정상 kind 는 일반 빈 조문 오류를 낸 뒤 하위 조문·ID 대조를 건너뛴다.
+        if places.is_empty() {
+            if kind_spec.is_none() {
+                errs.push(format!("{who}: 조문(places)이 비어 있음"));
+            }
+            continue;
         }
         for (pi, p) in places.iter().enumerate() {
             match p.get("law_id") {
@@ -1339,25 +1370,52 @@ mod tests {
     }
     #[test]
     fn rejects_empty_places_numeric_law_id_date_order_future_and_negative_issue_870() {
-        // 빈 places
+        // places 누락·null 은 빈 칸 오류, 빈 배열 [] 은 kind 별 조문 개수(arity) 오류, 비배열은 배열 타입 오류
+        let mut missing_places = sample_item("인용 문장이다.");
+        missing_places.as_object_mut().unwrap().remove("places");
+        let e_missing = check(&[missing_places]);
+        assert!(
+            e_missing
+                .iter()
+                .any(|e| e.contains("빈 칸") && e.contains("places")),
+            "places 키 누락은 빈 칸 오류로 거부된다: {e_missing:?}"
+        );
+        let mut null_places = sample_item("인용 문장이다.");
+        null_places["places"] = Value::Null;
+        let e_null = check(&[null_places]);
+        assert!(
+            e_null
+                .iter()
+                .any(|e| e.contains("빈 칸") && e.contains("places")),
+            "places: null 은 빈 칸 오류로 거부된다: {e_null:?}"
+        );
+
         let mut empty = sample_item("인용 문장이다.");
         empty["places"] = json!([]);
         let e_empty = check(&[empty]);
         assert!(
             e_empty
                 .iter()
-                .any(|e| e.contains("빈 칸") && e.contains("places")),
-            "빈 places 는 빈 칸 오류로 거부된다: {e_empty:?}"
+                .any(|e| e
+                    .contains("kind `danglingArticle` 의 조문(places)은 1~2개여야 함 (현재 0개)")),
+            "등록된 kind 의 빈 places([]) 는 kind 별 arity 메시지를 내야 한다: {e_empty:?}"
         );
-        let mut non_array = sample_item("인용 문장이다.");
-        non_array["places"] = json!(123);
         assert!(
-            check(&[non_array])
-                .iter()
-                .any(|e| e.contains("조문(places)이 비어")),
-            "{:?}",
-            check(&[sample_item("인용 문장이다.")])
+            !e_empty.iter().any(|e| e.contains("빈 칸")),
+            "빈 places([]) 가 빈 칸: places 로 삼켜지면 안 된다: {e_empty:?}"
         );
+
+        for bad_places in [json!(123), json!(false), json!(""), json!({})] {
+            let mut non_array = sample_item("인용 문장이다.");
+            non_array["places"] = bad_places.clone();
+            let e_non_array = check(&[non_array]);
+            assert!(
+                e_non_array
+                    .iter()
+                    .any(|e| e.contains("조문(places)은 배열이어야 함")),
+                "비배열 places({bad_places}) 는 배열 타입 오류로 거부돼야 한다: {e_non_array:?}"
+            );
+        }
 
         // 숫자 law_id
         let mut num = sample_item("인용 문장이다.");
@@ -1846,25 +1904,70 @@ mod tests {
         let p2 = place("001234", "제2조 제2항", "\"공직자\"란 위원을 말한다.");
         let p3 = place("001234", "제2조 제3항", "\"공직자\"란 대표를 말한다.");
 
-        // 1) 양성(INV-10): 각 분류군(A 인용 1~2개, B/C 이항 충돌 2개, C 기한 모순 2~3개,
-        //    M 정의 불일치 2~3개+term, M 단일 조문 신호 1개, M 1~2개/순환 신호)이 통과한다.
-        for n_places in [1usize, 2] {
-            let ps: Vec<Value> = vec![p1.clone(), p2.clone()]
-                .into_iter()
-                .take(n_places)
-                .collect();
-            let cite = json!({
-                "id": "danglingPara:001234:제2조",
-                "kind": "danglingPara",
-                "grade": "A",
-                "places": ps,
-                "fact": "없는 항 인용",
-                "verdict": "확인",
-                "checked_by": "tester",
-                "checked": "2026-12-10",
-                "snapshot": "2026-12-09"
-            });
-            assert!(check(&[cite]).is_empty());
+        // 0) 정규 kind 등록 수(39종) 및 분류군 분할 불변식 고정 (#870, PR #1250 후속).
+        assert_eq!(CANONICAL_FINDING_KIND_CONTRACTS.len(), 39);
+        let unique_kinds: HashSet<&str> = CANONICAL_FINDING_KIND_CONTRACTS
+            .iter()
+            .map(|&(k, _)| k)
+            .collect();
+        assert_eq!(
+            unique_kinds.len(),
+            39,
+            "정규 kind 39종에 중복이 없어야 한다"
+        );
+        let count_spec = |target: KindContract| {
+            CANONICAL_FINDING_KIND_CONTRACTS
+                .iter()
+                .filter(|&&(_, spec)| spec == target)
+                .count()
+        };
+        assert_eq!(count_spec(KIND_A_CITE), 11);
+        assert_eq!(count_spec(KIND_BC_PAIR), 4);
+        assert_eq!(count_spec(KIND_C_MULTI), 1);
+        assert_eq!(count_spec(KIND_M_DEF), 1);
+        assert_eq!(count_spec(KIND_M_ONE_OR_TWO), 3);
+        assert_eq!(count_spec(KIND_M_CYCLE), 1);
+        assert_eq!(count_spec(KIND_M_SINGLE), 18);
+
+        // 1) 양성(INV-10): 등록된 39종 전체가 각 분류군(A 인용 11종 1~2개, B/C 이항 충돌 4종 2개,
+        //    C 기한 모순 1종 2~3개, M 정의 불일치 1종 2~3개+term, M 단일 조문 신호 18종 1개,
+        //    M 1~2개 3종/순환 1종) 계약을 만족할 때 통과한다.
+        let mut covered_kinds: HashSet<&str> = HashSet::new();
+        for a_kind in [
+            "danglingArticle",
+            "danglingPara",
+            "danglingItem",
+            "danglingMok",
+            "danglingAnnex",
+            "deletedArticle",
+            "deletedPara",
+            "deletedItem",
+            "deletedMok",
+            "duplicateArticle",
+            "addendumDangling",
+        ] {
+            covered_kinds.insert(a_kind);
+            for n_places in [1usize, 2] {
+                let ps: Vec<Value> = vec![p1.clone(), p2.clone()]
+                    .into_iter()
+                    .take(n_places)
+                    .collect();
+                let cite = json!({
+                    "id": format!("{a_kind}:001234:제2조"),
+                    "kind": a_kind,
+                    "grade": "A",
+                    "places": ps,
+                    "fact": "없는 조·항·호·목·별표 인용",
+                    "verdict": "확인",
+                    "checked_by": "tester",
+                    "checked": "2026-12-10",
+                    "snapshot": "2026-12-09"
+                });
+                assert!(
+                    check(&[cite]).is_empty(),
+                    "`{a_kind}` grade A {n_places}조문은 통과해야 한다"
+                );
+            }
         }
 
         for (kind, id_prefix) in [
@@ -1873,6 +1976,7 @@ mod tests {
             ("허용-금지", "허용-금지"),
             ("수치 불일치", "수치불일치"),
         ] {
+            covered_kinds.insert(kind);
             for gr in ["B", "C"] {
                 let conflict = json!({
                     "id": format!("{id_prefix}:001234:제2조"),
@@ -1893,6 +1997,8 @@ mod tests {
             }
         }
 
+        covered_kinds.insert("기한 모순");
+        covered_kinds.insert("정의 불일치");
         for n_places in [2usize, 3] {
             let ps: Vec<Value> = vec![p1.clone(), p2.clone(), p3.clone()]
                 .into_iter()
@@ -1952,6 +2058,7 @@ mod tests {
             "법률유보",
             "typing",
         ] {
+            covered_kinds.insert(single_m_kind);
             let m_item = json!({
                 "id": format!("{}:001234:제2조", squash(single_m_kind)),
                 "kind": single_m_kind,
@@ -1970,6 +2077,7 @@ mod tests {
         }
 
         for pair_m_kind in ["delegationUnreceived", "penaltyTargetNoDuty", "copySplit"] {
+            covered_kinds.insert(pair_m_kind);
             for n_places in [1usize, 2] {
                 let ps: Vec<Value> = vec![p1.clone(), p2.clone()]
                     .into_iter()
@@ -1989,6 +2097,7 @@ mod tests {
                 assert!(check(&[m_pair]).is_empty());
             }
         }
+        covered_kinds.insert("junyongCycle");
         for n_places in [1usize, 3] {
             let ps: Vec<Value> = vec![p1.clone(), p2.clone(), p3.clone()]
                 .into_iter()
@@ -2007,6 +2116,10 @@ mod tests {
             });
             assert!(check(&[cyc]).is_empty());
         }
+        assert_eq!(
+            covered_kinds, unique_kinds,
+            "양성 테스트가 등록된 정규 kind 39종을 빠짐없이 피복해야 한다"
+        );
 
         // 2) 음성(INV-03/INV-10): 미등록·오타·공백 변형·비문자열 kind 및 비문자열·공백 id 거부.
         for bad_kind in [
@@ -2211,6 +2324,98 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("조문(places)은 1개여야 함 (현재 2개)")),
             "unconstitutionalInForce 2조문은 거부돼야 한다"
+        );
+
+        // 4b) 음성: places: [] (0개) 일 때 "빈 칸: places" 로 삼켜지지 않고
+        //     모든 조문 개수 규칙(1개, 1~2개, 1개 이상, 2개, 2개 이상)의 arity 분기에 도달해야 한다 (#870, PR #1250 후속).
+        for (kind, grade, term_opt, expected_arity) in [
+            (
+                "unconstitutionalInForce",
+                "M",
+                None,
+                "kind `unconstitutionalInForce` 의 조문(places)은 1개여야 함 (현재 0개)",
+            ),
+            (
+                "danglingArticle",
+                "A",
+                None,
+                "kind `danglingArticle` 의 조문(places)은 1~2개여야 함 (현재 0개)",
+            ),
+            (
+                "delegationUnreceived",
+                "M",
+                None,
+                "kind `delegationUnreceived` 의 조문(places)은 1~2개여야 함 (현재 0개)",
+            ),
+            (
+                "junyongCycle",
+                "M",
+                None,
+                "kind `junyongCycle` 의 조문(places)은 1개 이상이어야 함 (현재 0개)",
+            ),
+            (
+                "권한 충돌",
+                "C",
+                None,
+                "kind `권한 충돌` 의 조문(places)은 2개여야 함 (현재 0개)",
+            ),
+            (
+                "기한 모순",
+                "C",
+                None,
+                "kind `기한 모순` 의 조문(places)은 2개 이상이어야 함 (현재 0개)",
+            ),
+            (
+                "정의 불일치",
+                "M",
+                Some("공직자"),
+                "kind `정의 불일치` 의 조문(places)은 2개 이상이어야 함 (현재 0개)",
+            ),
+        ] {
+            let mut zero_places = json!({
+                "id": format!("{}:001234:제2조", squash(kind)),
+                "kind": kind,
+                "grade": grade,
+                "places": [],
+                "fact": "빈 조문 배열 대조",
+                "verdict": "확인",
+                "checked_by": "tester",
+                "checked": "2026-12-10",
+                "snapshot": "2026-12-09"
+            });
+            if let Some(t) = term_opt {
+                zero_places["id"] = json!(format!("{}:001234:제2조:{t}", squash(kind)));
+                zero_places["term"] = json!(t);
+            }
+            let errs = check(&[zero_places]);
+            assert_eq!(
+                errs.len(),
+                1,
+                "`{kind}` places: [] 는 정확히 arity 오류 1건만 내야 한다: {errs:?}"
+            );
+            assert!(
+                errs[0].contains(expected_arity),
+                "`{kind}` places: [] 기대 메시지 `{expected_arity}`, 실제: {errs:?}"
+            );
+        }
+
+        // 미등록 kind + places: [] 는 알 수 없는 kind 오류와 빈 조문 오류를 함께 내고 공허 통과하지 않는다.
+        let unknown_empty = json!({
+            "id": "unknownKind:001234:제2조",
+            "kind": "unknownKind",
+            "grade": "A",
+            "places": [],
+            "fact": "미등록 kind 빈 조문",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        });
+        let unknown_errs = check(&[unknown_empty]);
+        assert!(
+            unknown_errs.iter().any(|e| e.contains("알 수 없는 kind `unknownKind`"))
+                && unknown_errs.iter().any(|e| e.contains("조문(places)이 비어 있음")),
+            "미등록 kind 의 places: [] 는 kind 오류와 빈 조문 오류를 모두 보고해야 한다: {unknown_errs:?}"
         );
 
         // 5) 음성: kind <-> term 대응(필수 누락·빈 값·앞뒤 공백·비문자열, 비정의 kind 에 term 존재) 거부.
