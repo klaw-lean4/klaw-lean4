@@ -29555,6 +29555,7 @@ fn fixture() {}
         emods: Vec<Value>,
         tmods: Vec<Value>,
         rep: Value,
+        gpu_sem_report: Value,
         typing_bytes: Vec<u8>,
         penalty_targets_bytes: Vec<u8>,
         penalty_stats_bytes: Vec<u8>,
@@ -29613,6 +29614,18 @@ fn fixture() {}
         let penalty_targets_bytes = b"{\"targets\":0}\n".to_vec();
         let penalty_stats_bytes =
             b"{\"penalty_refs\":0,\"held_failed\":0,\"out_of_scope\":0,\"no_target\":0}\n".to_vec();
+        // validNB1 후속: 프로덕션에서 stage_sem이 b.gpu_sem_report에 쓰는 gpu 리포트
+        // (`b.gpu_sem_report = s.gpu_report;`)와 같은 모양의 합성값. 이를 고정해야
+        // 디스크 sem meta와 재기동 복원값이 미고정 상태로 남지 않는다.
+        let gpu_sem_report = json!({
+            "backend": "cpu",
+            "earley_gpu_executed": 7,
+            "remote_executed": 0,
+            "remote_fallback": true,
+            "prewarm_batches": 2,
+            "prewarm_sentences": 11,
+            "dag_cache_hits": 3
+        });
 
         let mut f = Ckpt3WayRoundtripFixture {
             dir,
@@ -29623,6 +29636,7 @@ fn fixture() {}
             emods: emods.clone(),
             tmods: tmods.clone(),
             rep: rep.clone(),
+            gpu_sem_report: gpu_sem_report.clone(),
             typing_bytes: typing_bytes.clone(),
             penalty_targets_bytes: penalty_targets_bytes.clone(),
             penalty_stats_bytes: penalty_stats_bytes.clone(),
@@ -29683,6 +29697,7 @@ fn fixture() {}
         b1.typing_path = Some(typing_p);
         b1.penalty = Some((pt_p, ps_p));
         b1.rep = Some(rep.clone());
+        b1.gpu_sem_report = Some(gpu_sem_report.clone());
 
         // run_build 의 3-way 전건 성공 분기(`b.emit_ran = emit_ran; b.mods = emods;
         // b.mods.extend(tmods);` 뒤 emit→tables→sem record, flush)와 동일한 순서로 기록한다.
@@ -29746,6 +29761,11 @@ fn fixture() {}
             Some(&json!(false)),
             "sem meta.no_sem must be persisted as false"
         );
+        assert_eq!(
+            stages.get("sem").and_then(|r| r.get("meta")).and_then(|m| m.get("gpu_sem_report")),
+            Some(&json!(f.gpu_sem_report)),
+            "sem meta.gpu_sem_report must round-trip to disk verbatim (#1255 validNB1)"
+        );
 
         // 재기동 1: 새 Build 인스턴스가 디스크 매니페스트를 재로드해 재개 복원한다.
         let mut b2 = ckpt_3way_roundtrip_make_build(&f);
@@ -29763,6 +29783,11 @@ fn fixture() {}
         assert_eq!(b2.mods, want_mods, "tables restore must append recorded tables mods after emit mods");
         assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "sem").unwrap(), true, "sem must skip on restart");
         assert_eq!(b2.rep, Some(f.rep.clone()), "sem restore must reload coverage rep from disk blob");
+        assert_eq!(
+            b2.gpu_sem_report,
+            Some(f.gpu_sem_report.clone()),
+            "sem restore must reinstate gpu_sem_report from disk meta after first restart (#1255 validNB1)"
+        );
         let tp = b2.typing_path.as_ref().expect("sem restore must set typing_path");
         assert_eq!(fs::read(tp).unwrap(), f.typing_bytes, "restored sem typing blob must match recorded bytes");
         let (pt, ps) = b2.penalty.as_ref().expect("sem restore must set penalty paths");
@@ -29786,6 +29811,11 @@ fn fixture() {}
         assert_eq!(b3.mods, want_mods, "second restart restore must match the first");
         assert!(b3.emit_ran);
         assert_eq!(b3.rep, Some(f.rep.clone()));
+        assert_eq!(
+            b3.gpu_sem_report,
+            Some(f.gpu_sem_report.clone()),
+            "second restart must also reinstate gpu_sem_report from disk meta (#1255 validNB1)"
+        );
         let _ = fs::remove_dir_all(&f.dir);
     }
 
