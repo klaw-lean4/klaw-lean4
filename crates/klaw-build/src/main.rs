@@ -29975,6 +29975,19 @@ fn fixture() {}
     fn inv10_1257_no_sem_record_is_nonvacuous_and_restore_skips_sem_outputs() {
         let f =
             setup_ckpt_3way_roundtrip_fixture_with("inv10_1257_no_sem_record_and_restore", true);
+        // validNB-1: `blobs_dir/sem_coverage.json` 을 복원 전에 심어 둔다. 그러면 `read_json` 이
+        // 성공할 수 있으므로 아래 `bn.rep.is_none()` 단언이 "블로브가 없어서"가 아니라
+        // `if !sm.no_sem` 가드 때문에 성립함을 이 단언 단독으로 증명한다(M2a 사살 위치 이동).
+        let blobs_dir = f.cache_dir.join("stage_ckpt").join("blobs").join(&f.slice_key);
+        fs::write(
+            blobs_dir.join("sem_coverage.json"),
+            br#"{"planted":"validNB-1"}"#,
+        )
+        .unwrap();
+        assert!(
+            blobs_dir.join("sem_coverage.json").is_file(),
+            "validNB-1 dummy sem_coverage.json blob must exist before the --no-sem restore"
+        );
         let mp = f.cache_dir.join("stage_ckpt").join("manifest.json");
         assert!(
             mp.is_file(),
@@ -30088,9 +30101,41 @@ fn fixture() {}
             bn.gpu_sem_report.is_none(),
             "--no-sem restore must NOT reinstate gpu_sem_report even though meta carries it"
         );
+
+        // BLK-2 음성 대조: 위 정상 복원을 확인한 뒤, 같은 레코드가 "없어야 한다"고 고정한 잔재를
+        // (`absent_outputs` 의 `coverage.json`, `dir_counts` `sem|jsonl|rec: 0` 경로인
+        // `sem/stale.jsonl`) 같은 `out_dir` 에 심고 새 `Build`(`--no-sem`)로 재기동한다.
+        // `verify_stage_record_artifacts`(stage_ckpt.rs:1329-1345)가 잔재를 거부하므로
+        // `sem` 빠른 스킵은 열리지 않아야 한다. 이 대조가 없으면 stage_ckpt.rs:1640 검증
+        // 우회(M5)가 전체 스위트에서 생존한다.
+        fs::write(f.out_dir.join("coverage.json"), br#"{"planted":"stale"}"#).unwrap();
+        fs::write(f.out_dir.join("sem").join("stale.jsonl"), b"{}\n").unwrap();
+        let mut bn_stale = ckpt_3way_roundtrip_make_build_with(&f, true);
+        stage_ckpt::init_runtime(&mut bn_stale);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn_stale, st).unwrap(),
+                true,
+                "sem-output residue must not block the upstream {st} fast skip"
+            );
+        }
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut bn_stale, "sem").unwrap(),
+            false,
+            "stale coverage.json / sem/stale.jsonl must refuse the --no-sem sem fast skip"
+        );
+        assert!(
+            !bn_stale.ckpt.skipped_stages.contains(&"sem".to_string()),
+            "refused sem skip must not be recorded in skipped_stages"
+        );
+        assert!(
+            bn_stale.rep.is_none(),
+            "refused sem skip must not reinstate the coverage rep"
+        );
         let _ = fs::remove_dir_all(&f.dir);
     }
 
+    #[test]
     fn inv10_nb3_hash_files_rust_normalized_ignores_comments_and_tests_but_rotates_on_prod_code() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_nb3_rust_norm_hash");
