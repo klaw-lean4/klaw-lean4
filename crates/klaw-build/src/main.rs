@@ -29813,6 +29813,20 @@ fn fixture() {}
         let (pt, ps) = b2.penalty.as_ref().expect("sem restore must set penalty paths");
         assert_eq!(fs::read(pt).unwrap(), f.penalty_targets_bytes);
         assert_eq!(fs::read(ps).unwrap(), f.penalty_stats_bytes);
+        // #1262 validNB2 item1: 복원된 sem 경로가 체크포인트 블롭 디렉터리
+        // (`stage_ckpt/blobs/<slice_key>`)에 바인딩되었음을 고정한다. 이 단언이
+        // 없으면 복원이 `b.out` 원본 경로를 가리키는 뮤턴트가 통과해 버린다.
+        let blobs_dir = f.cache_dir.join("stage_ckpt").join("blobs").join(&f.slice_key);
+        assert_eq!(
+            tp.parent(),
+            Some(blobs_dir.as_path()),
+            "restored typing_path must live under the checkpoint blobs dir (#1262 validNB2)"
+        );
+        assert_eq!(
+            (pt.parent(), ps.parent()),
+            (Some(blobs_dir.as_path()), Some(blobs_dir.as_path())),
+            "restored penalty paths must live under the checkpoint blobs dir (#1262 validNB2)"
+        );
         assert_eq!(
             b2.ckpt.skipped_stages,
             ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"]
@@ -29835,6 +29849,22 @@ fn fixture() {}
             b3.gpu_sem_report,
             Some(f.gpu_sem_report.clone()),
             "second restart must also reinstate gpu_sem_report from disk meta (#1255 validNB1)"
+        );
+        let b3_tp = b3.typing_path.as_ref().expect("second restart must set typing_path");
+        let (b3_pt, b3_ps) = b3
+            .penalty
+            .as_ref()
+            .expect("second restart must set penalty paths");
+        let blobs_dir3 = f.cache_dir.join("stage_ckpt").join("blobs").join(&f.slice_key);
+        assert_eq!(
+            b3_tp.parent(),
+            Some(blobs_dir3.as_path()),
+            "second restart must bind typing_path under the checkpoint blobs dir (#1262 validNB2)"
+        );
+        assert_eq!(
+            (b3_pt.parent(), b3_ps.parent()),
+            (Some(blobs_dir3.as_path()), Some(blobs_dir3.as_path())),
+            "second restart must bind penalty paths under the checkpoint blobs dir (#1262 validNB2)"
         );
         let _ = fs::remove_dir_all(&f.dir);
     }
@@ -29951,6 +29981,17 @@ fn fixture() {}
             .expect("restore path must set penalty paths here");
         assert_eq!(fs::read(bp_pt).unwrap(), f2.penalty_targets_bytes);
         assert_eq!(fs::read(bp_ps).unwrap(), f2.penalty_stats_bytes);
+        let blobs_dir2 = f2.cache_dir.join("stage_ckpt").join("blobs").join(&f2.slice_key);
+        assert_eq!(
+            bp_tp.parent(),
+            Some(blobs_dir2.as_path()),
+            "restore path must bind typing_path under the checkpoint blobs dir (#1262 validNB2)"
+        );
+        assert_eq!(
+            (bp_pt.parent(), bp_ps.parent()),
+            (Some(blobs_dir2.as_path()), Some(blobs_dir2.as_path())),
+            "restore path must bind penalty paths under the checkpoint blobs dir (#1262 validNB2)"
+        );
         drop(bp);
         // 2b) 손상 매니페스트: 2a)와 동일한 픽스처이므로 복원 경로가 불가능한 것이 아니라
         //     매니페스트 파싱 실패로 거부된다.
@@ -29964,6 +30005,8 @@ fn fixture() {}
         assert!(!bn2.emit_ran);
         assert!(bn2.rep.is_none());
         assert!(bn2.gpu_sem_report.is_none(), "corrupt manifest must not restore gpu_sem_report");
+        assert!(bn2.typing_path.is_none(), "corrupt manifest must not restore typing_path");
+        assert!(bn2.penalty.is_none(), "corrupt manifest must not restore penalty paths");
         drop(bn2);
         let _ = fs::remove_dir_all(&f2.dir);
 
@@ -29988,6 +30031,8 @@ fn fixture() {}
         assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, "sem").unwrap(), false, "tampered sem blob must refuse the sem skip");
         assert!(bn3.rep.is_none(), "tampered sem blob must not restore coverage rep");
         assert!(bn3.gpu_sem_report.is_none(), "tampered sem blob must not restore gpu_sem_report");
+        assert!(bn3.typing_path.is_none(), "tampered sem blob must not restore typing_path");
+        assert!(bn3.penalty.is_none(), "tampered sem blob must not restore penalty paths");
         let _ = fs::remove_dir_all(&f3.dir);
     }
 
