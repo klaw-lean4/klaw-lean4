@@ -2,7 +2,9 @@
 # bootstrap.sh 단위 테스트: 가짜 repo 루트와 가짜 도구로 분기를 검증한다.
 set -u
 SRC="$(cd "$(dirname "$0")/.." && pwd)/scripts/bootstrap.sh"
-TMP="$(mktemp -d)"
+# mktemp 실패·빈 경로를 검사하지 않으면 TMP 가 비어 "$TMP/repo/..." 가 /repo/... 절대경로가 된다 (#917).
+TMP="$(mktemp -d)" || { echo "FAIL: mktemp 실패" >&2; exit 1; }
+[ -n "$TMP" ] && [ -d "$TMP" ] || { echo "FAIL: mktemp 가 빈 경로를 냄" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/repo/scripts" "$TMP/repo/lean" "$TMP/bin"
 cp "$SRC" "$TMP/repo/scripts/bootstrap.sh"
@@ -225,6 +227,33 @@ for b in printf pwd; do
   fi
 done
 check "minbin 빌트인 순환 심링크 방지" 0 "$bad_link"
+
+# mktemp 가드 음성 대조(INV-10): PATH 앞에 가짜 mktemp 를 두고 이 스크립트를
+# 자식 모드로 다시 불러 mktemp 실패·빈 경로에서 가드가 각각의 진단으로
+# 산출물을 만들기 전에 fail-closed 하는지 확인한다. 이 대조가 없으면 가드를
+# 지워도 어떤 시험도 실패하지 않는다. 자식 인자는 재귀를 막는다.
+if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
+  for mode in fail empty; do
+    stub="$TMP/mktemp-stub-$mode"
+    mkdir -p "$stub"
+    case "$mode" in
+      fail) printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$stub/mktemp" ;;
+      empty) printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$stub/mktemp" ;;
+    esac
+    chmod +x "$stub/mktemp"
+    if out=$(PATH="$stub:$PATH" bash "${BASH_SOURCE[0]}" --mktemp-negative-control-child 2>&1); then
+      rc=0
+    else
+      rc=1
+    fi
+    check "mktemp $mode 음성 대조 거부" 1 "$rc"
+    case "$mode" in
+      fail) want='FAIL: mktemp 실패' ;;
+      empty) want='FAIL: mktemp 가 빈 경로를 냄' ;;
+    esac
+    grep -Fq -- "$want" <<<"$out" && check "mktemp $mode 가드 진단" 0 0 || check "mktemp $mode 가드 진단" 0 1
+  done
+fi
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

@@ -19,7 +19,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP_DIR="$(mktemp -d)"
+# mktemp 실패·빈 경로를 검사하지 않으면 TMP_DIR 이 비어 "$TMP_DIR/..." 가 / 절대경로가 된다 (#917).
+TMP_DIR="$(mktemp -d)" || { echo "FAIL: mktemp 실패" >&2; exit 1; }
+[ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ] || { echo "FAIL: mktemp 가 빈 경로를 냄" >&2; exit 1; }
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 SNIPPET="$TMP_DIR/inlined_subset.sh"
@@ -954,6 +956,38 @@ set -e
 if [ "$rc6c" -eq 0 ]; then
   echo "FAIL: 6c 외부 정본 7개 블록 이동(드리프트)이 감지되지 않음" >&2
   exit 1
+fi
+
+# 7. mktemp 가드 음성 대조(INV-10): PATH 앞에 가짜 mktemp 를 두고 이 스크립트를
+# 자식 모드로 다시 불러 mktemp 실패·빈 경로에서 가드가 각각의 진단으로 조기
+# fail-closed 하는지 확인한다. 이 대조가 없으면 가드를 지워도 어떤 시험도
+# 실패하지 않는다. 자식 인자는 재귀를 막는다.
+if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
+  for mode in fail empty; do
+    stub="$TMP_DIR/mktemp-stub-$mode"
+    mkdir -p "$stub"
+    case "$mode" in
+      fail) printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$stub/mktemp" ;;
+      empty) printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$stub/mktemp" ;;
+    esac
+    chmod +x "$stub/mktemp"
+    set +e
+    out=$(PATH="$stub:$PATH" bash "${BASH_SOURCE[0]}" --mktemp-negative-control-child 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+      echo "FAIL: mktemp $mode 음성 대조가 통과함" >&2
+      exit 1
+    fi
+    case "$mode" in
+      fail) want='FAIL: mktemp 실패' ;;
+      empty) want='FAIL: mktemp 가 빈 경로를 냄' ;;
+    esac
+    if ! grep -Fq -- "$want" <<<"$out"; then
+      echo "FAIL: mktemp $mode 가드 진단 누락 ('$want'): $out" >&2
+      exit 1
+    fi
+  done
 fi
 
 echo "test_check_abort_unit: ALL OK"
