@@ -29867,6 +29867,7 @@ fn fixture() {}
         assert!(bn2.mods.is_empty(), "corrupt manifest must not restore any modules");
         assert!(!bn2.emit_ran);
         assert!(bn2.rep.is_none());
+        assert!(bn2.gpu_sem_report.is_none(), "corrupt manifest must not restore gpu_sem_report");
         drop(bn2);
         let _ = fs::remove_dir_all(&f2.dir);
 
@@ -29890,6 +29891,7 @@ fn fixture() {}
         assert_eq!(bn3.mods, want3, "emit+tables restore must stay faithful when only sem blob is tampered");
         assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, "sem").unwrap(), false, "tampered sem blob must refuse the sem skip");
         assert!(bn3.rep.is_none(), "tampered sem blob must not restore coverage rep");
+        assert!(bn3.gpu_sem_report.is_none(), "tampered sem blob must not restore gpu_sem_report");
         let _ = fs::remove_dir_all(&f3.dir);
     }
 
