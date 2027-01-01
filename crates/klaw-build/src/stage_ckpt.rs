@@ -35,6 +35,11 @@ const MAX_SLICES: usize = 64;
 /// 유예 기간이 지난 것만 flush 시 매니페스트 잠금 아래에서 지운다. 따라서 블롭 디스크 사용량은
 /// `MAX_SLICES`개 슬라이스 + 유예 기간 안에 수정된 고아 디렉터리로 상한이 정해진다.
 const BLOB_GC_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+/// 미래 mtime 허용 오차(ms). 파일시스템 해상도 반올림·미세 클록 드리프트로 생긴
+/// 수십 초 미래까지 「믿을 수 없는 시계」로 접으면 방금 만든 블롭이 먼저 GC 된다.
+/// 이보다 먼 미래 mtime 은 시계가 앞으로 튄 순간의 값으로 보고 가장 오래된 것으로
+/// 취급한다(캐시 버전 GC 와 같은 60초 기준, #929).
+const BLOB_GC_FUTURE_SKEW_MS: u64 = 60 * 1000;
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2886,13 +2891,15 @@ fn is_slice_key_name(name: &str) -> bool {
 /// 디렉터리와 그 아래 항목들의 최신 mtime(ms). 블롭 파일 내용 수정은 디렉터리 자체
 /// mtime 을 갱신하지 않으므로 재귀로 봐야 오래 도는 다른 빌드의 블롭을 지우지 않는다.
 /// 심링크는 따라가지 않고 링크 자체 mtime 만 본다. 읽기 실패 시 `None`(보존 방향).
+/// epoch 이전 mtime 은 `None` 으로 접지 않고 가장 오래된 시각 `0` 으로 센다 — 접으면
+/// 호출부가 「방금 수정됨」으로 오인해 고아 디렉터리가 영원히 수거되지 않는다(#929).
 fn newest_mtime_ms(path: &Path) -> Option<u64> {
     let md = fs::symlink_metadata(path).ok()?;
-    let mut newest = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)?;
+    let mut newest = md.modified().ok().map(|t| {
+        t.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    })?;
     if md.is_dir() {
         for ent in fs::read_dir(path).ok()? {
             let ent = ent.ok()?;
@@ -2905,8 +2912,9 @@ fn newest_mtime_ms(path: &Path) -> Option<u64> {
 /// 매니페스트에 없는 블롭 디렉터리 중 유예 기간(`BLOB_GC_GRACE_MS`)이 지난 것을 지운다.
 /// 호출자는 매니페스트 배타 잠금을 쥐고 있어야 한다. 최근 수정된 고아는 다른 빌드가 쓰는
 /// 중일 수 있어 남기며, 다음 flush 에서 유예가 지나면 정리된다. 유예 판정은 디렉터리
-/// 자체가 아니라 재귀 최신 mtime 기준이다. 삭제 실패는 경고만 하고 빌드를 막지
-/// 않는다(다음 flush 에서 재시도된다).
+/// 자체가 아니라 재귀 최신 mtime 기준이다. `BLOB_GC_FUTURE_SKEW_MS` 를 넘는 미래 mtime 은
+/// 시계를 믿을 수 없으므로 가장 오래된 것으로 취급해 유예에 영구히 면제되지 않게
+/// 한다(#929). 삭제 실패는 경고만 하고 빌드를 막지 않는다(다음 flush 에서 재시도된다).
 fn gc_orphan_blob_dirs(
     ckpt_root: &Path,
     keep: &BTreeSet<String>,
@@ -2931,7 +2939,11 @@ fn gc_orphan_blob_dirs(
             continue;
         }
         let modified_ms = newest_mtime_ms(&path).unwrap_or(now_unix_ms);
-        if now_unix_ms.saturating_sub(modified_ms) < grace_ms {
+        // 시계가 앞으로 튄 순간 만들어진 미래 mtime 은 `now - modified` 를 0 으로 만들어
+        // 고아 디렉터리를 유예 기간 뒤에도 영원히 남긴다. 60초를 넘는 미래 시각은 믿을 수
+        // 없는 값이라 가장 오래된 것으로 취급해 수거한다(#929).
+        let far_future = modified_ms.saturating_sub(now_unix_ms) > BLOB_GC_FUTURE_SKEW_MS;
+        if !far_future && now_unix_ms.saturating_sub(modified_ms) < grace_ms {
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -4192,6 +4204,94 @@ mod tests {
             "orphan past grace by newest mtime must be collected"
         );
         assert!(!orphan_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #929: 고아 블롭 디렉터리의 유예 판정이 미래 mtime·epoch 이전 mtime 때문에
+    /// 영구히 면제되면 안 된다. 60초를 넘는 미래 mtime 은 믿을 수 없는 시계 값이라
+    /// 가장 오래된 것으로 보고 수거하고, 60초 안의 미세한 미래는 유예로 보호한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_blob_gc_future_and_pre_epoch_mtime_are_not_immortal_929() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_blob_gc_clock_929_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ckpt_root = dir.join("stage_ckpt");
+        let blobs_root = ckpt_root.join("blobs");
+        let keep_key = "a".repeat(64);
+        let far_future = "b".repeat(64);
+        let slight_future = "c".repeat(64);
+        let pre_epoch = "d".repeat(64);
+        let nested_future = "e".repeat(64);
+        let recent_orphan = "f".repeat(64);
+        for name in [
+            &keep_key,
+            &far_future,
+            &slight_future,
+            &pre_epoch,
+            &nested_future,
+            &recent_orphan,
+        ] {
+            let d = blobs_root.join(name);
+            fs::create_dir_all(d.join("resolve")).unwrap();
+            fs::write(d.join("resolve/laws.jsonl"), "{}\n").unwrap();
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let touch = |p: &Path, secs: i64| {
+            let st = std::process::Command::new("touch")
+                .arg("-d")
+                .arg(format!("@{secs}"))
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(st.success(), "touch must set mtime of {}", p.display());
+        };
+        touch(&blobs_root.join(&far_future), now_secs + 365 * 24 * 3600);
+        touch(&blobs_root.join(&slight_future), now_secs + 30);
+        // epoch 이전 mtime 은 트리 전체(디렉터리·안쪽 디렉터리·파일)에 걸쳐 있어야
+        // 재귀 최신 mtime 이 epoch 이전으로 남는다. 방금 쓴 안쪽 디렉터리 mtime 이
+        // 지금이면 최신 mtime 은 지금이 된다.
+        let pe = blobs_root.join(&pre_epoch);
+        touch(&pe.join("resolve/laws.jsonl"), -315_619_200);
+        touch(&pe.join("resolve"), -315_619_200);
+        touch(&pe, -315_619_200);
+        // 디렉터리 자체는 최근이지만 안쪽 블롭이 먼 미래다.
+        touch(
+            &blobs_root.join(&nested_future).join("resolve/laws.jsonl"),
+            now_secs + 365 * 24 * 3600,
+        );
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let keep: BTreeSet<String> = [keep_key.clone()].into_iter().collect();
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
+        assert!(
+            blobs_root.join(&keep_key).is_dir(),
+            "manifest slice blobs must survive GC"
+        );
+        assert!(
+            blobs_root.join(&slight_future).is_dir(),
+            "orphan only 30s in the future is within the skew tolerance and stays inside grace"
+        );
+        assert!(
+            blobs_root.join(&recent_orphan).is_dir(),
+            "recent orphan inside grace must survive GC"
+        );
+        assert_eq!(
+            removed, 3,
+            "far-future, pre-epoch and nested-future orphans must not be immortal"
+        );
+        assert!(!blobs_root.join(&far_future).exists());
+        assert!(!blobs_root.join(&pre_epoch).exists());
+        assert!(!blobs_root.join(&nested_future).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
