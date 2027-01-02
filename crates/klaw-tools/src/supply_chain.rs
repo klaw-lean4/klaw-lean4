@@ -27,8 +27,9 @@
 //! 11. `.github/workflows/*.{yml,yaml}`(및 로컬 액션/재사용 워크플로·루트 `Dockerfile`)의 모든 `uses:` 40자 소문자 SHA 고정과
 //!     `container`·`services.<svc>.image`·`docker://`·`Dockerfile FROM` 의 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다 (#1001).
 //! 12. 워크플로 `runs-on` 은 버전 고정 라벨(`ubuntu-24.04` 등)이나 `self-hosted` 목록만 허용하고
-//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543)는
-//!     `Cargo.lock` 재유입을 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
+//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543) 재유입과
+//!     취약한 `quick-xml < 0.41.0`(RUSTSEC-2026-0194/0195) 회귀 및 `quick-xml >= 0.41.0` 에서의
+//!     사문화된 `deny.toml` `ignore` 잔재를 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
 //!     `license-notices` 생성 명령과 Dockerfile 배포물 생성 단계를 강제한다 (#921).
 //! 13. `lean/`·`pilot/` Lake 프로젝트(`lean-toolchain`·`lake-manifest.json`·`lakefile.toml`)의
 //!     심볼릭 링크·중복 키·그늘 설정(`lakefile.lean`)·여분 `lean-toolchain` 금지,
@@ -1641,6 +1642,74 @@ fn parse_strict_iso_date(s: &str) -> Option<Date> {
     crate::datetime::parse_date(s)
 }
 
+fn parse_strict_semver_num(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn is_valid_semver_ident_list(s: &str, forbid_numeric_leading_zero: bool) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!forbid_numeric_leading_zero
+                    || !seg.bytes().all(|b| b.is_ascii_digit())
+                    || seg.len() == 1
+                    || !seg.starts_with('0'))
+        })
+}
+
+/// SemVer 2.0.0 버전이 최소 정식 기준(`min`) 이상인지 엄격히 검사한다.
+/// 동일 `(major, minor, patch)` 프리릴리스(`-alpha.1` 등)는 정식 릴리스보다 낮게 취급하고,
+/// 선행 0(`0.042.0`)이나 비정상 식별자는 `None`(fail-closed)을 돌려준다.
+fn parse_semver_release_at_least(ver: &str, min: (u64, u64, u64)) -> Option<bool> {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = match trimmed.split_once('+') {
+        Some((lhs, build)) => {
+            if !is_valid_semver_ident_list(build, false) {
+                return None;
+            }
+            lhs
+        }
+        None => trimmed,
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if !is_valid_semver_ident_list(pre, true) {
+                return None;
+            }
+            (c, Some(pre))
+        }
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_strict_semver_num(parts.next()?)?;
+    let minor = parse_strict_semver_num(parts.next()?)?;
+    let patch = parse_strict_semver_num(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let triple = (major, minor, patch);
+    let ok = if triple > min {
+        true
+    } else if triple == min {
+        prerelease.is_none()
+    } else {
+        false
+    };
+    Some(ok)
+}
+
 /// `deny.toml` 의 공급망·자문·라이선스·출처 거부 수준과 `Cargo.lock` 정합성을 검증한다 (#1108).
 fn check_deny_toml(
     root: &Path,
@@ -1820,6 +1889,18 @@ fn check_deny_toml(
         .filter(|p| !p.name.is_empty())
         .map(|p| p.name.as_str())
         .collect();
+    let quick_xml_pkgs: Vec<&LockPkg> = lock_pkgs
+        .iter()
+        .filter(|p| p.name == "quick-xml")
+        .collect();
+    let quick_xml_all_ge_0_41 = lock_exists
+        && !quick_xml_pkgs.is_empty()
+        && quick_xml_pkgs.iter().all(|p| {
+            p.version
+                .as_deref()
+                .and_then(|v| parse_semver_release_at_least(v, (0, 41, 0)))
+                == Some(true)
+        });
 
     if let Some(ignore_val) = doc.sections.get("advisories").and_then(|s| s.get("ignore")) {
         match ignore_val {
@@ -1846,6 +1927,13 @@ fn check_deny_toml(
                         ));
                     } else if !seen_ids.insert(id.to_string()) {
                         errs.push(format!("deny.toml [advisories] ignore 에 중복된 id: {id}"));
+                    }
+                    if quick_xml_all_ge_0_41
+                        && matches!(id, "RUSTSEC-2026-0194" | "RUSTSEC-2026-0195")
+                    {
+                        errs.push(format!(
+                            "deny.toml [advisories] {id} 는 Cargo.lock 의 quick-xml >= 0.41.0 에서 이미 해소된 사문화 예외임 (unused-ignored-advisory 정합 위반, ignore 에서 제거할 것, #921)"
+                        ));
                     }
                     let label = if id.is_empty() {
                         format!("ignore[{idx}]")
@@ -7035,6 +7123,22 @@ pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
         );
     }
 
+    // 2c. 취약한 quick-xml (< 0.41.0) 회귀 차단 (#921, RUSTSEC-2026-0194/RUSTSEC-2026-0195).
+    // klaw-ingest v0.1.2 갱신 뒤 deny.toml ignore 를 비웠으므로, lock 에 0.41.0 미만이나
+    // 파싱 불가 버전이 다시 들어오면 오프라인에서도 즉시 닫는다.
+    for pkg in lock_pkgs.iter().filter(|p| p.name == "quick-xml") {
+        let ver = pkg.version.as_deref().unwrap_or("").trim();
+        match parse_semver_release_at_least(ver, (0, 41, 0)) {
+            Some(true) => {}
+            Some(false) => errs.push(format!(
+                "Cargo.lock 에 취약한 quick-xml ({ver} < 0.41.0) 이 있음 (0.41.0 이상으로 고정할 것, RUSTSEC-2026-0194/RUSTSEC-2026-0195, #921)"
+            )),
+            None => errs.push(format!(
+                "Cargo.lock 의 quick-xml 버전({ver:?})이 유효한 SemVer 가 아님 (0.41.0 이상 고정 확인 불가, #921)"
+            )),
+        }
+    }
+
     // 3. rust-toolchain.toml 채널 고정.
     match fs::read_to_string(root.join("rust-toolchain.toml")) {
         Ok(text) => match parse_manifest(&text) {
@@ -11561,5 +11665,95 @@ mod tests {
                 "symlinked crates/klaw-emit/src must fail: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_921_quick_xml_regression_and_stale_advisory_ignore_are_rejected() {
+        let tree = valid_tree("quick_xml_921_r1");
+        let clean_deny = deny_toml().replace(
+            "ignore = [\n{ id = \"RUSTSEC-2026-0194\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" },\n]",
+            "ignore = []",
+        );
+        assert_ne!(clean_deny, deny_toml(), "clean_deny fixture replacement must apply");
+
+        let lock_with_quick_xml = |vers: &[&str]| -> String {
+            let mut lock = lockfile();
+            for v in vers {
+                lock.push_str(&format!(
+                    "\n[[package]]\nname = \"quick-xml\"\nversion = \"{v}\"\n\
+                     source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                ));
+            }
+            lock
+        };
+
+        // 1. 양성 대조: quick-xml >= 0.41.0 (경계 0.41.0 및 현행 0.42.0) + ignore = [] 는 정상 통과한다.
+        write(&tree.root, "deny.toml", &clean_deny);
+        for ok_ver in ["0.41.0", "0.42.0", "0.42.0+build.1", "1.0.0"] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&[ok_ver]));
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "quick-xml {ok_ver} with clean deny.toml must pass"
+            );
+        }
+
+        // 2. 음성 대조 A (M1 — 사문화된 ignore 잔재): quick-xml >= 0.41.0 상태에서
+        // RUSTSEC-2026-0194 또는 RUSTSEC-2026-0195 가 deny.toml ignore 에 남으면 즉시 거부된다.
+        write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&["0.42.0"]));
+        for adv_id in ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"] {
+            let stale_deny = clean_deny.replace(
+                "ignore = []",
+                &format!(
+                    "ignore = [\n  {{ id = \"{adv_id}\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"stale quick-xml ignore\" }},\n]"
+                ),
+            );
+            write(&tree.root, "deny.toml", &stale_deny);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &[adv_id, "unused-ignored-advisory", "#921"]),
+                "stale {adv_id} on quick-xml 0.42.0 must be rejected: {errs:?}"
+            );
+        }
+
+        // 3. 음성 대조 B (M2 — 취약 버전 회귀 및 중복 잠금·프리릴리스·비정상 SemVer fail-closed):
+        write(&tree.root, "deny.toml", &clean_deny);
+        for bad_vers in [
+            vec!["0.37.5"],
+            vec!["0.40.99"],
+            vec!["0.41.0-alpha.1"],
+            vec!["0.42.0", "0.37.5"],
+        ] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&bad_vers));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["quick-xml", "< 0.41.0", "RUSTSEC-2026-0194", "#921"]),
+                "vulnerable quick-xml {bad_vers:?} must be rejected: {errs:?}"
+            );
+        }
+        for malformed in [
+            "",
+            "0.42",
+            "0.42.0.1",
+            "00.42.0",
+            "0.042.0",
+            "0.42.0-",
+            "0.42.0-01",
+            "0.42.0+",
+            "0.42.0+a..b",
+            "0.42.0+bad space",
+            "not-semver",
+        ] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&[malformed]));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["quick-xml", "SemVer", "#921"]),
+                "malformed quick-xml version {malformed:?} must fail closed: {errs:?}"
+            );
+        }
+
+        // 4. 복원 후 양성 대조 재확인
+        write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&["0.42.0"]));
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 }
