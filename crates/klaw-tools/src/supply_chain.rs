@@ -27,8 +27,9 @@
 //! 11. `.github/workflows/*.{yml,yaml}`(및 로컬 액션/재사용 워크플로·루트 `Dockerfile`)의 모든 `uses:` 40자 소문자 SHA 고정과
 //!     `container`·`services.<svc>.image`·`docker://`·`Dockerfile FROM` 의 `@sha256:<64-lowercase-hex>` 다이제스트 고정을 강제한다 (#1001).
 //! 12. 워크플로 `runs-on` 은 버전 고정 라벨(`ubuntu-24.04` 등)이나 `self-hosted` 목록만 허용하고
-//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543)는
-//!     `Cargo.lock` 재유입을 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
+//!     `*-latest`·표현식 라벨을 거부한다. 유지보수 중단된 `chrono`(RUSTSEC-2026-0543) 재유입과
+//!     취약한 `quick-xml < 0.41.0`(RUSTSEC-2026-0194/0195) 회귀 및 `quick-xml >= 0.41.0` 에서의
+//!     사문화된 `deny.toml` `ignore` 잔재를 차단하고, `THIRD_PARTY_NOTICES.md` 정책이 있으면
 //!     `license-notices` 생성 명령과 Dockerfile 배포물 생성 단계를 강제한다 (#921).
 //! 13. `lean/`·`pilot/` Lake 프로젝트(`lean-toolchain`·`lake-manifest.json`·`lakefile.toml`)의
 //!     심볼릭 링크·중복 키·그늘 설정(`lakefile.lean`)·여분 `lean-toolchain` 금지,
@@ -858,43 +859,232 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
     Ok(doc)
 }
 
-fn parse_lock(text: &str) -> Vec<LockPkg> {
+fn parse_lock_key_segments(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("빈 Cargo.lock TOML 키".to_string());
+    }
+    let parts = split_toml_dotted_raw(trimmed);
+    if parts.is_empty() {
+        return Err("빈 Cargo.lock TOML 키".to_string());
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for seg in parts {
+        let t = seg.trim();
+        if t.is_empty() {
+            return Err("빈 Cargo.lock TOML 키 세그먼트".to_string());
+        }
+        if t.starts_with("\"\"\"") || t.starts_with("'''") {
+            return Err(format!("Cargo.lock TOML 키에 다중행 문자열 금지: {t}"));
+        }
+        if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+            || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+        {
+            let unquoted = parse_string(t)?;
+            if unquoted.is_empty() {
+                return Err("빈 따옴표 Cargo.lock TOML 키 세그먼트".to_string());
+            }
+            out.append(&mut vec![unquoted]);
+        } else {
+            if !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(format!("유효하지 않은 Cargo.lock 맨키 세그먼트: {t}"));
+            }
+            out.push(t.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_lock_checked(text: &str) -> Result<Vec<LockPkg>, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LockSec {
+        Top,
+        Package,
+        OtherTable,
+    }
+    let statements = split_toml_statements(text)?;
     let mut out: Vec<LockPkg> = Vec::new();
-    let mut in_package = false;
-    for raw in text.lines() {
-        let line = strip_comment(raw).trim();
-        if line == "[[package]]" {
-            out.push(LockPkg {
-                name: String::new(),
-                version: None,
-                source: None,
-            });
-            in_package = true;
-            continue;
-        } else if line.starts_with('[') {
-            // [metadata] 등 다른 섹션의 name/source 가 마지막 패키지를 덮지 않게 한다.
-            in_package = false;
+    let mut sec = LockSec::Top;
+    let mut top_keys: BTreeSet<String> = BTreeSet::new();
+    let mut cur_pkg_keys: BTreeSet<String> = BTreeSet::new();
+    let mut other_keys: BTreeSet<String> = BTreeSet::new();
+    let mut seen_tables: BTreeSet<String> = BTreeSet::new();
+
+    let ensure_prev_pkg_named = |sec: LockSec, out: &[LockPkg]| -> Result<(), String> {
+        if sec == LockSec::Package {
+            if let Some(last) = out.last() {
+                if last.name.trim().is_empty() {
+                    return Err(
+                        "Cargo.lock [[package]] 항목에 비어 있지 않은 name 이 없음 (#921)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for stmt in statements {
+        let line = stmt.trim();
+        if line.is_empty() {
             continue;
         }
-        if !in_package {
+        if line.starts_with("[[") {
+            ensure_prev_pkg_named(sec, &out)?;
+            if !line.ends_with("]]") || line.len() < 4 {
+                return Err(format!("Cargo.lock 배열 표제가 닫히지 않음: {line} (#921)"));
+            }
+            let segs = parse_lock_key_segments(line[2..line.len() - 2].trim())?;
+            match segs.as_slice() {
+                [p] if p == "package" => {
+                    if top_keys.contains("package") || seen_tables.contains("package") {
+                        return Err("Cargo.lock package 표제 충돌 (#921)".to_string());
+                    }
+                    out.push(LockPkg {
+                        name: String::new(),
+                        version: None,
+                        source: None,
+                    });
+                    cur_pkg_keys.clear();
+                    sec = LockSec::Package;
+                }
+                [p, u] if p == "patch" && u == "unused" => {
+                    other_keys.clear();
+                    sec = LockSec::OtherTable;
+                }
+                _ => {
+                    return Err(format!(
+                        "Cargo.lock 에 인식할 수 없는 배열 표제 `{line}` (#921)"
+                    ));
+                }
+            }
             continue;
         }
-        let Some(pkg) = out.last_mut() else {
+        if line.starts_with('[') {
+            ensure_prev_pkg_named(sec, &out)?;
+            if !line.ends_with(']') || line.len() < 2 {
+                return Err(format!("Cargo.lock 표제가 닫히지 않음: {line} (#921)"));
+            }
+            let segs = parse_lock_key_segments(line[1..line.len() - 1].trim())?;
+            let canon = segs.join(".");
+            match segs.as_slice() {
+                [m] if m == "metadata" || m == "patch" => {
+                    if !seen_tables.insert(canon.clone()) {
+                        return Err(format!("Cargo.lock 에 중복된 표제 `[{canon}]` (#921)"));
+                    }
+                    other_keys.clear();
+                    sec = LockSec::OtherTable;
+                }
+                _ => {
+                    return Err(format!("Cargo.lock 에 인식할 수 없는 표제 `{line}` (#921)"));
+                }
+            }
             continue;
+        }
+        let Some((k_raw, v_raw)) = split_key_val(line) else {
+            return Err(format!("Cargo.lock 문장이 key = value 가 아님: {line} (#921)"));
         };
-        let Some((key, val)) = split_key_val(line) else {
-            continue;
-        };
-        if let Ok(s) = parse_string(val.trim()) {
-            match key.trim() {
-                "name" => pkg.name = s,
-                "version" => pkg.version = Some(s),
-                "source" => pkg.source = Some(s),
-                _ => {}
+        let k_segs = parse_lock_key_segments(k_raw.trim())?;
+        let val = parse_value(v_raw.trim())?;
+        match sec {
+            LockSec::Top => {
+                if k_segs.as_slice() != ["version"] {
+                    return Err(format!(
+                        "Cargo.lock 최상위에 허용되지 않은 키 `{}` (#921)",
+                        k_segs.join(".")
+                    ));
+                }
+                if !matches!(val, TomlVal::Int(_)) {
+                    return Err("Cargo.lock 최상위 version 은 정수여야 함 (#921)".to_string());
+                }
+                if !top_keys.insert("version".to_string()) {
+                    return Err("Cargo.lock 최상위에 중복된 version 키 (#921)".to_string());
+                }
+            }
+            LockSec::Package => {
+                if k_segs.len() != 1 {
+                    return Err(format!(
+                        "Cargo.lock [[package]] 에 점 표기 키 금지: `{}` (#921)",
+                        k_segs.join(".")
+                    ));
+                }
+                let key = &k_segs[0];
+                if !cur_pkg_keys.insert(key.clone()) {
+                    return Err(format!(
+                        "Cargo.lock [[package]] 에 중복된 키 `{key}` (#921)"
+                    ));
+                }
+                let pkg = out.last_mut().expect("in package section");
+                match key.as_str() {
+                    "name" => match val {
+                        TomlVal::Str(s) if !s.trim().is_empty() => pkg.name = s,
+                        _ => {
+                            return Err(
+                                "Cargo.lock [[package]] name 은 비어 있지 않은 문자열이어야 함 (#921)"
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    "version" => match val {
+                        TomlVal::Str(s) => pkg.version = Some(s),
+                        _ => {
+                            return Err(
+                                "Cargo.lock [[package]] version 은 문자열이어야 함 (#921)"
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    "source" => match val {
+                        TomlVal::Str(s) => pkg.source = Some(s),
+                        _ => {
+                            return Err(
+                                "Cargo.lock [[package]] source 는 문자열이어야 함 (#921)"
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    "checksum" | "replace" => {
+                        if !matches!(val, TomlVal::Str(_)) {
+                            return Err(format!(
+                                "Cargo.lock [[package]] {key} 는 문자열이어야 함 (#921)"
+                            ));
+                        }
+                    }
+                    "dependencies" => {
+                        if !matches!(val, TomlVal::Array(_)) {
+                            return Err(
+                                "Cargo.lock [[package]] dependencies 는 배열이어야 함 (#921)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "Cargo.lock [[package]] 에 인식할 수 없는 키 `{other}` (#921)"
+                        ));
+                    }
+                }
+            }
+            LockSec::OtherTable => {
+                let canon = k_segs.join(".");
+                if !other_keys.insert(canon.clone()) {
+                    return Err(format!(
+                        "Cargo.lock 섹션에 중복된 키 `{canon}` (#921)"
+                    ));
+                }
             }
         }
     }
-    out
+    ensure_prev_pkg_named(sec, &out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn parse_lock(text: &str) -> Vec<LockPkg> {
+    parse_lock_checked(text).expect("valid Cargo.lock in parse_lock")
 }
 
 fn val_str(v: &TomlVal) -> Option<&str> {
@@ -1641,10 +1831,79 @@ fn parse_strict_iso_date(s: &str) -> Option<Date> {
     crate::datetime::parse_date(s)
 }
 
+fn parse_strict_semver_num(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn is_valid_semver_ident_list(s: &str, forbid_numeric_leading_zero: bool) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!forbid_numeric_leading_zero
+                    || !seg.bytes().all(|b| b.is_ascii_digit())
+                    || seg.len() == 1
+                    || !seg.starts_with('0'))
+        })
+}
+
+/// SemVer 2.0.0 버전이 최소 정식 기준(`min`) 이상인지 엄격히 검사한다.
+/// 동일 `(major, minor, patch)` 프리릴리스(`-alpha.1` 등)는 정식 릴리스보다 낮게 취급하고,
+/// 선행 0(`0.042.0`)이나 비정상 식별자는 `None`(fail-closed)을 돌려준다.
+fn parse_semver_release_at_least(ver: &str, min: (u64, u64, u64)) -> Option<bool> {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = match trimmed.split_once('+') {
+        Some((lhs, build)) => {
+            if !is_valid_semver_ident_list(build, false) {
+                return None;
+            }
+            lhs
+        }
+        None => trimmed,
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if !is_valid_semver_ident_list(pre, true) {
+                return None;
+            }
+            (c, Some(pre))
+        }
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_strict_semver_num(parts.next()?)?;
+    let minor = parse_strict_semver_num(parts.next()?)?;
+    let patch = parse_strict_semver_num(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let triple = (major, minor, patch);
+    let ok = if triple > min {
+        true
+    } else if triple == min {
+        prerelease.is_none()
+    } else {
+        false
+    };
+    Some(ok)
+}
+
 /// `deny.toml` 의 공급망·자문·라이선스·출처 거부 수준과 `Cargo.lock` 정합성을 검증한다 (#1108).
 fn check_deny_toml(
     root: &Path,
     lock_exists: bool,
+    lock_parse_ok: bool,
     lock_pkgs: &[LockPkg],
     today: Option<Date>,
     errs: &mut Vec<String>,
@@ -1820,6 +2079,18 @@ fn check_deny_toml(
         .filter(|p| !p.name.is_empty())
         .map(|p| p.name.as_str())
         .collect();
+    let quick_xml_pkgs: Vec<&LockPkg> = lock_pkgs
+        .iter()
+        .filter(|p| p.name == "quick-xml")
+        .collect();
+    let quick_xml_absent_or_all_ge_0_41 = lock_exists
+        && lock_parse_ok
+        && quick_xml_pkgs.iter().all(|p| {
+            p.version
+                .as_deref()
+                .and_then(|v| parse_semver_release_at_least(v, (0, 41, 0)))
+                == Some(true)
+        });
 
     if let Some(ignore_val) = doc.sections.get("advisories").and_then(|s| s.get("ignore")) {
         match ignore_val {
@@ -1846,6 +2117,13 @@ fn check_deny_toml(
                         ));
                     } else if !seen_ids.insert(id.to_string()) {
                         errs.push(format!("deny.toml [advisories] ignore 에 중복된 id: {id}"));
+                    }
+                    if quick_xml_absent_or_all_ge_0_41
+                        && matches!(id, "RUSTSEC-2026-0194" | "RUSTSEC-2026-0195")
+                    {
+                        errs.push(format!(
+                            "deny.toml [advisories] {id} 는 Cargo.lock 에 취약한 quick-xml (< 0.41.0) 이 없는 상태(부재 또는 >= 0.41.0)에서 이미 해소된 사문화 예외임 (unused-ignored-advisory 정합 위반, ignore 에서 제거할 것, #921, #1267)"
+                        ));
                     }
                     let label = if id.is_empty() {
                         format!("ignore[{idx}]")
@@ -7018,11 +7296,18 @@ pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
     }
 
     // 2. 루트 Cargo.lock 과 멤버의 죽은 Cargo.lock.
-    let (lock_exists, lock_pkgs) = match fs::read_to_string(root.join("Cargo.lock")) {
-        Ok(text) => (true, parse_lock(&text)),
+    let (lock_exists, lock_parse_ok, lock_pkgs) = match fs::read_to_string(root.join("Cargo.lock"))
+    {
+        Ok(text) => match parse_lock_checked(&text) {
+            Ok(pkgs) => (true, true, pkgs),
+            Err(e) => {
+                errs.push(format!("워크스페이스 루트 Cargo.lock 파싱 실패: {e}"));
+                (true, false, Vec::new())
+            }
+        },
         Err(_) => {
             errs.push("워크스페이스 루트 Cargo.lock 이 없음".to_string());
-            (false, Vec::new())
+            (false, false, Vec::new())
         }
     };
 
@@ -7033,6 +7318,22 @@ pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
             "Cargo.lock 에 유지보수 중단된 chrono 가 있음 (time 으로 전환할 것, RUSTSEC-2026-0543, #921)"
                 .to_string(),
         );
+    }
+
+    // 2c. 취약한 quick-xml (< 0.41.0) 회귀 차단 (#921, RUSTSEC-2026-0194/RUSTSEC-2026-0195).
+    // klaw-ingest v0.1.2 갱신 뒤 deny.toml ignore 를 비웠으므로, lock 에 0.41.0 미만이나
+    // 파싱 불가 버전이 다시 들어오면 오프라인에서도 즉시 닫는다.
+    for pkg in lock_pkgs.iter().filter(|p| p.name == "quick-xml") {
+        let ver = pkg.version.as_deref().unwrap_or("").trim();
+        match parse_semver_release_at_least(ver, (0, 41, 0)) {
+            Some(true) => {}
+            Some(false) => errs.push(format!(
+                "Cargo.lock 에 취약한 quick-xml ({ver} < 0.41.0) 이 있음 (0.41.0 이상으로 고정할 것, RUSTSEC-2026-0194/RUSTSEC-2026-0195, #921)"
+            )),
+            None => errs.push(format!(
+                "Cargo.lock 의 quick-xml 버전({ver:?})이 유효한 SemVer 가 아님 (0.41.0 이상 고정 확인 불가, #921)"
+            )),
+        }
     }
 
     // 3. rust-toolchain.toml 채널 고정.
@@ -7572,7 +7873,9 @@ pub fn check_root_with_today(root: &Path, today: Option<Date>) -> Vec<String> {
     }
 
     // 9. deny.toml 거부 수준·만료일·출처 정합 검사 (#1108).
-    check_deny_toml(root, lock_exists, &lock_pkgs, today, &mut errs);
+    if !lock_exists || lock_parse_ok {
+        check_deny_toml(root, lock_exists, lock_parse_ok, &lock_pkgs, today, &mut errs);
+    }
 
     errs
 }
@@ -7706,7 +8009,7 @@ mod tests {
              unsound = \"all\"\n\
              unused-ignored-advisory = \"deny\"\n\
              ignore = [\n\
-               {{ id = \"RUSTSEC-2026-0194\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" }},\n\
+               {{ id = \"RUSTSEC-2099-0001\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" }},\n\
              ]\n\n\
              [licenses]\n\
              unused-allowed-license = \"deny\"\n\
@@ -8707,7 +9010,7 @@ mod tests {
         // 1. 만료 익일(2027-03-22) 경과 시 즉시 거부
         let errs = check_root_with_today(&tree.root, Some(expired));
         assert!(
-            has_err(&errs, &["RUSTSEC-2026-0194", "2027-03-21", "경과"]),
+            has_err(&errs, &["RUSTSEC-2099-0001", "2027-03-21", "경과"]),
             "만료 경과 advisory 를 잡아야 한다: {errs:?}"
         );
 
@@ -11561,5 +11864,187 @@ mod tests {
                 "symlinked crates/klaw-emit/src must fail: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_921_quick_xml_regression_and_stale_advisory_ignore_are_rejected() {
+        let tree = valid_tree("quick_xml_921_r1");
+        let clean_deny = deny_toml().replace(
+            "ignore = [\n{ id = \"RUSTSEC-2099-0001\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" },\n]",
+            "ignore = []",
+        );
+        assert_ne!(clean_deny, deny_toml(), "clean_deny fixture replacement must apply");
+
+        let lock_with_quick_xml = |vers: &[&str]| -> String {
+            let mut lock = lockfile();
+            for v in vers {
+                lock.push_str(&format!(
+                    "\n[[package]]\nname = \"quick-xml\"\nversion = \"{v}\"\n\
+                     source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                ));
+            }
+            lock
+        };
+
+        // 1. 양성 대조: quick-xml 부재(#1267) 및 quick-xml >= 0.41.0 (0.41.0 경계, 0.41.0+build.1, 0.42.0, 1.0.0) + ignore = [] 통과.
+        write(&tree.root, "deny.toml", &clean_deny);
+        write(&tree.root, "Cargo.lock", &lockfile());
+        assert_eq!(
+            check_root(&tree.root),
+            Vec::<String>::new(),
+            "quick-xml absent with clean deny.toml must pass (#1267 positive control)"
+        );
+        for ok_ver in ["0.41.0", "0.41.0+build.1", "0.42.0", "0.42.0+build.1", "1.0.0"] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&[ok_ver]));
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "quick-xml {ok_ver} with clean deny.toml must pass"
+            );
+        }
+
+        // 2. 음성 대조 A (사문화 ignore 잔재 — pickle validNB-1 >=0.41.0 경계 핀 + Muse validNB-1 #1267 부재 시 차단):
+        for lock_case in [
+            ("absent", lockfile()),
+            ("0.41.0", lock_with_quick_xml(&["0.41.0"])),
+            ("0.41.0+build.1", lock_with_quick_xml(&["0.41.0+build.1"])),
+            ("0.42.0", lock_with_quick_xml(&["0.42.0"])),
+        ] {
+            write(&tree.root, "Cargo.lock", &lock_case.1);
+            for adv_id in ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"] {
+                let stale_deny = clean_deny.replace(
+                    "ignore = []",
+                    &format!(
+                        "ignore = [\n  {{ id = \"{adv_id}\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"stale quick-xml ignore\" }},\n]"
+                    ),
+                );
+                write(&tree.root, "deny.toml", &stale_deny);
+                let errs = check_root(&tree.root);
+                assert!(
+                    has_err(&errs, &[adv_id, "unused-ignored-advisory", "#921"]),
+                    "stale {adv_id} on quick-xml {} must be rejected: {errs:?}",
+                    lock_case.0
+                );
+            }
+        }
+
+        // 3. 음성 대조 B (취약 버전 회귀 및 중복 잠금·프리릴리스·비정상 SemVer fail-closed):
+        write(&tree.root, "deny.toml", &clean_deny);
+        for bad_vers in [
+            vec!["0.37.5"],
+            vec!["0.40.99"],
+            vec!["0.41.0-alpha.1"],
+            vec!["0.42.0", "0.37.5"],
+        ] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&bad_vers));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["quick-xml", "< 0.41.0", "RUSTSEC-2026-0194", "#921"]),
+                "vulnerable quick-xml {bad_vers:?} must be rejected: {errs:?}"
+            );
+        }
+        for malformed in [
+            "",
+            "0.42",
+            "0.42.0.1",
+            "00.42.0",
+            "0.042.0",
+            "0.42.0-",
+            "0.42.0-01",
+            "0.42.0+",
+            "0.42.0+a..b",
+            "0.42.0+bad space",
+            "not-semver",
+        ] {
+            write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&[malformed]));
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["quick-xml", "SemVer", "#921"]),
+                "malformed quick-xml version {malformed:?} must fail closed: {errs:?}"
+            );
+        }
+
+        // 4. INV-10 대조 C (Muse blk-1 — Cargo.lock TOML 표제·키·다중행 문자열 변형 표기 양성/음성 쌍 및 chrono 동시 방어):
+        let variant_blocks: &[(&str, &str, &str)] = &[
+            ("spaced_hdr", "[[ package ]]", "name = \"quick-xml\""),
+            ("tab_hdr", "[[\tpackage\t]]", "name = \"quick-xml\""),
+            ("dquoted_hdr", "[[\"package\"]]", "name = \"quick-xml\""),
+            ("squoted_hdr", "[['package']]", "name = \"quick-xml\""),
+            ("unicode_hdr", "[[ \"\\u0070ackage\" ]]", "name = \"quick-xml\""),
+            ("dquoted_key", "[[package]]", "\"name\" = \"quick-xml\""),
+            ("squoted_key", "[[package]]", "'name' = 'quick-xml'"),
+            ("unicode_key", "[[package]]", "\"\\u006eame\" = \"\\u0071uick-xml\""),
+            ("multiline_val", "[[ package ]]", "\"name\" = \"\"\"quick-xml\"\"\""),
+            ("multiline_lit_val", "[['package']]", "'name' = '''quick-xml'''"),
+        ];
+        for (label, hdr, name_line) in variant_blocks {
+            // 양성: 변형 표기 + 안전 버전(0.42.0) => 통과
+            let ok_lock = format!(
+                "{}\n{hdr}\n{name_line}\n\"version\" = '0.42.0'\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                lockfile()
+            );
+            write(&tree.root, "Cargo.lock", &ok_lock);
+            assert_eq!(
+                check_root(&tree.root),
+                Vec::<String>::new(),
+                "variant {label} with safe quick-xml 0.42.0 must pass"
+            );
+
+            // 음성: 동일 변형 표기 + 취약 버전(0.37.5) => 거부
+            let bad_lock = format!(
+                "{}\n{hdr}\n{name_line}\n'version' = \"\"\"0.37.5\"\"\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                lockfile()
+            );
+            write(&tree.root, "Cargo.lock", &bad_lock);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["quick-xml", "0.37.5 < 0.41.0", "#921"]),
+                "variant {label} with vulnerable quick-xml 0.37.5 must be rejected: {errs:?}"
+            );
+        }
+
+        // chrono 재유입 가드도 동일한 변형 표기([[ package ]] + "name" = 'chrono')에서 우회 불가 확인
+        let chrono_variant = format!(
+            "{}\n[[ package ]]\n\"name\" = 'chrono'\n'version' = \"0.4.38\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            lockfile()
+        );
+        write(&tree.root, "Cargo.lock", &chrono_variant);
+        assert!(
+            has_err(&check_root(&tree.root), &["chrono", "RUSTSEC-2026-0543", "#921"]),
+            "variant chrono block must be rejected"
+        );
+
+        // 5. 음성 대조 D (인식 불가 헤더·인라인 배열 밀수·중복 키·누락 name fail-closed):
+        for (bad_label, bad_tail) in [
+            ("unknown_array_hdr", "[[packages]]\nname = \"quick-xml\"\nversion = \"0.37.5\"\n"),
+            ("nested_array_hdr", "[[package.sub]]\nname = \"quick-xml\"\n"),
+            ("single_bracket_pkg", "[package]\nname = \"quick-xml\"\nversion = \"0.37.5\"\n"),
+            ("spaced_double_bracket", "[ [package] ]\nname = \"quick-xml\"\nversion = \"0.37.5\"\n"),
+            ("unknown_table_hdr", "[unknown]\nfoo = \"bar\"\n"),
+            ("dup_name_key", "[[package]]\nname = \"quick-xml\"\n\"name\" = \"safe\"\nversion = \"0.37.5\"\n"),
+            ("dup_ver_key", "[[package]]\nname = \"quick-xml\"\nversion = \"0.37.5\"\n'version' = \"0.42.0\"\n"),
+            ("missing_pkg_name", "[[package]]\nversion = \"0.37.5\"\n"),
+            ("unknown_pkg_key", "[[package]]\nname = \"quick-xml\"\nversion = \"0.42.0\"\nextra = \"1\"\n"),
+        ] {
+            let bad_lock = format!("{}\n{bad_tail}", lockfile());
+            write(&tree.root, "Cargo.lock", &bad_lock);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["Cargo.lock 파싱 실패"]),
+                "malformed/unrecognized Cargo.lock case {bad_label} must fail closed: {errs:?}"
+            );
+        }
+        let inline_pkg_smuggle = format!(
+            "version = 4\npackage = [{{ name = \"quick-xml\", version = \"0.37.5\" }}]\n"
+        );
+        write(&tree.root, "Cargo.lock", &inline_pkg_smuggle);
+        assert!(
+            has_err(&check_root(&tree.root), &["Cargo.lock 파싱 실패", "최상위"]),
+            "top-level inline package array smuggling must fail closed"
+        );
+
+        // 6. 복원 후 양성 대조 재확인
+        write(&tree.root, "Cargo.lock", &lock_with_quick_xml(&["0.42.0"]));
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 }
