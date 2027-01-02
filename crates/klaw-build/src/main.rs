@@ -6474,6 +6474,26 @@ struct FaultGK {
     kind: Value,
 }
 
+/// 문서 종류 빌드에서 klaw-check 에 생산자 행 수를 명시한다.
+///
+/// 결정례·판례·해석례 같은 문서 종류는 인용·위임이 원래 0건일 수 있어,
+/// klaw-check 의 빈 입력 하드 실패(INV-03)가 정상 빌드를 막는다. resolve
+/// 산출물을 여기서 세어 `--expect-refs`·`--expect-deleg` 로 넘기면
+/// klaw-check 가 실제 행 수와 대조해 정상 0건과 절단을 구분한다.
+/// 법령(doc 없음)·자치법규(ordin)는 위임이 반드시 있어야 하므로 명시하지
+/// 않아 종전 하드 실패를 그대로 유지한다.
+fn check_expect_args(doc: &str, refs_p: &Path, deleg_p: &Path) -> R<Vec<String>> {
+    if doc.is_empty() || doc == "ordin" {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        "--expect-refs".into(),
+        count_lines(refs_p)?.to_string(),
+        "--expect-deleg".into(),
+        count_lines(deleg_p)?.to_string(),
+    ])
+}
+
 fn stage_check(b: &mut Build) -> R<bool> {
     invalidate_state_file(&b.state_path())?;
     let d = b.tmp()?;
@@ -6489,6 +6509,11 @@ fn stage_check(b: &mut Build) -> R<bool> {
         "--refs".into(), ps(&rd.join("refs.jsonl")), "--deleg".into(), ps(&rd.join("deleg.jsonl")), "--junyong-idx".into(), ps(&jidx_p),
         "--annex".into(), ps(&rd.join("annex.jsonl")), "--faults-out".into(), ps(&faults_p), "--refs-out".into(), ps(&refs2),
         "--stats-out".into(), ps(&stats_p), "--jobs".into(), b.jobs_s()];
+    cmd.extend(check_expect_args(
+        &b.a.doc,
+        &rd.join("refs.jsonl"),
+        &rd.join("deleg.jsonl"),
+    )?);
     if !b.a.date.is_empty() {
         cmd.extend(["--date".into(), b.a.date.clone()]);
     }
@@ -15903,6 +15928,40 @@ mod tests {
         )
         .unwrap();
         assert!(load_files_sha(&sp0.to_string_lossy(), &wanted, false).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_expect_args_only_for_doc_kinds_with_legit_zero_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_build_expect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let refs_p = dir.join("refs.jsonl");
+        let deleg_p = dir.join("deleg.jsonl");
+        // 결정례: 인용 2건·위임 0건이 정상이라 생산자 행 수를 명시한다.
+        fs::write(&refs_p, "{}\n{}\n").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        assert_eq!(
+            check_expect_args("detc", &refs_p, &deleg_p).unwrap(),
+            vec!["--expect-refs", "2", "--expect-deleg", "0"]
+        );
+        // 해석례처럼 인용까지 0건인 종류도 0건을 명시한다.
+        fs::write(&refs_p, "").unwrap();
+        assert_eq!(
+            check_expect_args("ntsCgmExpc", &refs_p, &deleg_p).unwrap(),
+            vec!["--expect-refs", "0", "--expect-deleg", "0"]
+        );
+        // 법령·자치법규는 명시하지 않아 빈 입력 하드 실패를 유지한다.
+        assert!(check_expect_args("", &refs_p, &deleg_p).unwrap().is_empty());
+        assert!(check_expect_args("ordin", &refs_p, &deleg_p)
+            .unwrap()
+            .is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
