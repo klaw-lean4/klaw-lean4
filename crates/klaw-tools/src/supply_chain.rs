@@ -108,6 +108,8 @@ struct LockPkg {
     source: Option<String>,
 }
 
+/// 단일 행 TOML 주석 제거 시험 보조(`parse_manifest`·`parse_lock_checked` 본경로는 `split_toml_statements` 사용, #1269).
+#[cfg(test)]
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -8334,6 +8336,123 @@ mod tests {
         assert_eq!(strip_comment("name = 'a' # 주석"), "name = 'a' ");
         assert!(parse_string("'a'b'").is_err());
         assert!(!balanced("['a]"));
+    }
+
+    #[test]
+    fn inv10_issue1269_strip_comment_cfg_test_and_toml_comment_controls() {
+        fn is_cfg_test_only_without_dead_code_allow(src: &str, fn_name: &str) -> bool {
+            let needle = format!("fn {fn_name}(");
+            let lines: Vec<&str> = src.lines().collect();
+            let mut matched = false;
+            for (idx, raw) in lines.iter().enumerate() {
+                let t = raw.trim();
+                if !(t.starts_with(&needle) || t.starts_with(&format!("pub {needle}"))) {
+                    continue;
+                }
+                matched = true;
+                let mut has_cfg_test = false;
+                let mut has_dead_code_suppression = false;
+                let mut j = idx;
+                while j > 0 {
+                    j -= 1;
+                    let prev = lines[j].trim();
+                    if prev.starts_with("//") {
+                        continue;
+                    }
+                    if prev.starts_with("#[") {
+                        if prev == "#[cfg(test)]" {
+                            has_cfg_test = true;
+                        }
+                        if prev.contains("allow(dead_code)") || prev.contains("expect(dead_code)") {
+                            has_dead_code_suppression = true;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if !has_cfg_test || has_dead_code_suppression {
+                    return false;
+                }
+            }
+            matched
+        }
+
+        let live_src = include_str!("supply_chain.rs");
+        // 1. 정적 계약 양성/음성 대조(#1269): strip_comment(및 parse_lock)는 #[cfg(test)] 한정이어야 하며
+        //    #[allow(dead_code)] 억제로 비테스트 dead_code 를 숨기거나 무속성으로 노출할 수 없다.
+        assert!(
+            is_cfg_test_only_without_dead_code_allow(live_src, "strip_comment"),
+            "strip_comment must be gated with #[cfg(test)] without allow(dead_code)"
+        );
+        assert!(
+            is_cfg_test_only_without_dead_code_allow(live_src, "parse_lock"),
+            "parse_lock must remain #[cfg(test)]-gated"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(live_src, "balanced"),
+            "production helper `balanced` must serve as negative control (not #[cfg(test)])"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(
+                "fn strip_comment(line: &str) -> &str { line }\n",
+                "strip_comment"
+            ),
+            "ungated strip_comment snippet must fail #[cfg(test)] contract"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(
+                "#[cfg(test)]\n#[allow(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+                "strip_comment"
+            ),
+            "allow(dead_code) suppression must fail #[cfg(test)] contract"
+        );
+
+        // 2. strip_comment 및 본경로 split_toml_statements / parse_lock_checked 양·음성 대조(INV-10):
+        //    기본 문자열의 \" 이스케이프 뒤 # 는 보존하고, 리터럴 문자열의 \ 뒤 닫는 ' 이후 # 는 주석으로 제거한다.
+        assert_eq!(
+            strip_comment("name = \"a\\\"#b\" # trailing"),
+            "name = \"a\\\"#b\" "
+        );
+        assert_eq!(strip_comment("name = 'a\\'#주석'"), "name = 'a\\'");
+        assert_eq!(
+            split_toml_statements("name = \"a\\\"#b\" # trailing\n").unwrap(),
+            vec!["name = \"a\\\"#b\"".to_string()]
+        );
+        assert_eq!(
+            split_toml_statements("name = 'a\\'#주석\n").unwrap(),
+            vec!["name = 'a\\'".to_string()]
+        );
+        assert!(
+            split_toml_statements("name = \"unclosed # not comment\n").is_err(),
+            "unclosed basic string containing # must fail closed"
+        );
+
+        let tree = valid_tree("strip_comment_cfg_1269");
+        let clean_deny = deny_toml().replace(
+            "ignore = [\n{ id = \"RUSTSEC-2099-0001\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" },\n]",
+            "ignore = []",
+        );
+        assert_ne!(clean_deny, deny_toml());
+        write(&tree.root, "deny.toml", &clean_deny);
+
+        // 양성: 주석 처리된 취약 quick-xml 블록과 빌드 메타 안의 문자가 섞이지 않은 정상 lock + 주석은 통과.
+        let commented_out_vuln = format!(
+            "{}\n# [[package]]\n# name = \"quick-xml\"\n# version = \"0.37.5\"\n[[package]] # pkg comment\nname = 'quick-xml' # literal name\nversion = \"0.42.0\" # safe\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            lockfile()
+        );
+        write(&tree.root, "Cargo.lock", &commented_out_vuln);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성: 인라인 주석이 붙은 실제 취약 quick-xml 블록은 주석 제거 뒤에도 정확히 거부된다.
+        let inline_comment_vuln = format!(
+            "{}\n[[package]] # pkg comment\nname = 'quick-xml' # literal name\nversion = \"0.37.5\" # vulnerable\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            lockfile()
+        );
+        write(&tree.root, "Cargo.lock", &inline_comment_vuln);
+        assert!(
+            has_err(&check_root(&tree.root), &["quick-xml", "0.37.5 < 0.41.0", "#921"]),
+            "vulnerable quick-xml with trailing TOML comments must be rejected"
+        );
     }
 
     #[test]
