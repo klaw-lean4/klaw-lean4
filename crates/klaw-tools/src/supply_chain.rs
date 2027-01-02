@@ -12230,4 +12230,132 @@ mod tests {
         write(&tree.root, "deny.toml", &deny_toml());
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
+
+    #[test]
+    fn inv10_issue1268_check_deny_toml_skip_when_lock_unparseable() {
+        let tree = valid_tree("deny_skip_unparseable_lock_1268");
+        let base_deny = deny_toml();
+        let base_lock = lockfile();
+
+        // 1. 양성 대조(lock_exists=true, lock_parse_ok=true): 정상 lock + 정상 deny.toml 은 오류 0건 통과.
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 2. 핵심 계약(lock_exists=true, lock_parse_ok=false — qwen M5 / pickle N6 사살):
+        //    Cargo.lock 이 존재하나 파싱에 실패하면, 루트 Cargo.lock 파싱 실패 오류로 fail-closed(INV-03)를
+        //    유지하되 빈 lock_pkgs 에 대해 check_deny_toml 을 실행해 가짜 deny.toml 연쇄 오류를 내지 않아야 한다.
+        let unparseable_locks: &[(&str, &str)] = &[
+            ("unknown_array_hdr", "[[packages]]\nname = \"klaw-xml\"\n"),
+            ("unclosed_array_hdr", "[[package]\nname = \"klaw-xml\"\n"),
+            (
+                "duplicate_pkg_key",
+                "version = 4\n[[package]]\nname = \"klaw-xml\"\n\"name\" = \"dup\"\n",
+            ),
+            (
+                "top_inline_pkg_smuggle",
+                "version = 4\npackage = [{ name = \"klaw-xml\", version = \"0.1.0\" }]\n",
+            ),
+        ];
+        for (label, bad_lock) in unparseable_locks {
+            write(&tree.root, "deny.toml", &base_deny);
+            write(&tree.root, "Cargo.lock", bad_lock);
+            let errs = check_root(&tree.root);
+            assert!(
+                has_err(&errs, &["워크스페이스 루트 Cargo.lock 파싱 실패"]),
+                "unparseable Cargo.lock `{label}` must fail closed: {errs:?}"
+            );
+            assert!(
+                !errs.iter().any(|e| e.contains("deny.toml")),
+                "check_deny_toml must be skipped when Cargo.lock exists but fails to parse (`{label}`): {errs:?}"
+            );
+        }
+
+        // deny.toml 자체에 정책 위반(wildcards = "warn", 사문화 RUSTSEC-2026-0194)이 함께 있더라도
+        // lock_exists && !lock_parse_ok 구간에서는 L7876 가드가 check_deny_toml 호출 자체를 건너뜀을 고정한다.
+        let broken_deny = base_deny
+            .replace("wildcards = \"deny\"", "wildcards = \"warn\"")
+            .replace("id = \"RUSTSEC-2099-0001\"", "id = \"RUSTSEC-2026-0194\"");
+        assert_ne!(broken_deny, base_deny);
+        write(&tree.root, "deny.toml", &broken_deny);
+        write(&tree.root, "Cargo.lock", "[[packages]]\nname = \"klaw-xml\"\n");
+        let errs_broken_deny_bad_lock = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs_broken_deny_bad_lock,
+                &["워크스페이스 루트 Cargo.lock 파싱 실패"]
+            ),
+            "unparseable lock with broken deny.toml must still fail closed on lock parse: {errs_broken_deny_bad_lock:?}"
+        );
+        assert!(
+            !errs_broken_deny_bad_lock.iter().any(|e| e.contains("deny.toml")),
+            "L7876 `!lock_exists || lock_parse_ok` must skip check_deny_toml when lock exists and parse failed: {errs_broken_deny_bad_lock:?}"
+        );
+
+        // 3. 음성 대조 A(lock_exists=false, lock_parse_ok=false — `!lock_exists` 분기 고정):
+        //    Cargo.lock 이 아예 없을 때는 check_deny_toml 이 실행되어 deny.toml 위반을 함께 차단해야 한다.
+        fs::remove_file(tree.root.join("Cargo.lock")).unwrap();
+        let absent_lock_bad_deny = broken_deny.replace(
+            "allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]",
+            "allow-registry = []",
+        );
+        write(&tree.root, "deny.toml", &absent_lock_bad_deny);
+        let errs_absent_lock = check_root(&tree.root);
+        assert!(
+            has_err(&errs_absent_lock, &["워크스페이스 루트 Cargo.lock 이 없음"]),
+            "missing Cargo.lock must be reported: {errs_absent_lock:?}"
+        );
+        assert!(
+            has_err(
+                &errs_absent_lock,
+                &["deny.toml [bans] 에 wildcards = \"deny\" 가 없음"]
+            ),
+            "check_deny_toml must run when Cargo.lock is absent (`!lock_exists`): {errs_absent_lock:?}"
+        );
+        assert!(
+            has_err(
+                &errs_absent_lock,
+                &["Cargo.lock 이 없을 때 deny.toml [sources] 에 비어 있지 않은 allow-registry 가 없음"]
+            ),
+            "absent-lock allow-registry guard must fire: {errs_absent_lock:?}"
+        );
+
+        // 4. 음성 대조 B(lock_exists=true, lock_parse_ok=true — `lock_parse_ok` 분기 고정):
+        //    유효한 Cargo.lock 복원 시 check_deny_toml 이 즉시 재활성화되어 정책 위반과 사문화 예외를 모두 거부한다.
+        write(&tree.root, "Cargo.lock", &base_lock);
+        write(&tree.root, "deny.toml", &broken_deny);
+        let errs_valid_lock_bad_deny = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs_valid_lock_bad_deny,
+                &["deny.toml [bans] 에 wildcards = \"deny\" 가 없음"]
+            ),
+            "valid Cargo.lock must run check_deny_toml policy checks: {errs_valid_lock_bad_deny:?}"
+        );
+        assert!(
+            has_err(
+                &errs_valid_lock_bad_deny,
+                &["RUSTSEC-2026-0194", "unused-ignored-advisory", "#921"]
+            ),
+            "valid Cargo.lock must reject stale RUSTSEC-2026-0194 ignore: {errs_valid_lock_bad_deny:?}"
+        );
+
+        // 5. check_deny_toml 내부 `lock_exists && lock_parse_ok` 방어선(L2086-2087) 직접 대조:
+        //    직접 호출 시에도 lock_parse_ok=false 면 quick-xml 사문화 오판을 내지 않고, lock_parse_ok=true 면 거부한다.
+        let mut direct_unparsed_errs = Vec::new();
+        check_deny_toml(&tree.root, true, false, &[], None, &mut direct_unparsed_errs);
+        assert!(
+            !has_err(&direct_unparsed_errs, &["RUSTSEC-2026-0194", "사문화 예외"]),
+            "direct check_deny_toml with lock_parse_ok=false must not claim quick-xml advisory is stale: {direct_unparsed_errs:?}"
+        );
+        let mut direct_parsed_errs = Vec::new();
+        check_deny_toml(&tree.root, true, true, &[], None, &mut direct_parsed_errs);
+        assert!(
+            has_err(&direct_parsed_errs, &["RUSTSEC-2026-0194", "사문화 예외"]),
+            "direct check_deny_toml with lock_parse_ok=true and absent quick-xml must reject stale advisory: {direct_parsed_errs:?}"
+        );
+
+        // 6. 복원 후 양성 대조 재확인
+        write(&tree.root, "deny.toml", &base_deny);
+        write(&tree.root, "Cargo.lock", &base_lock);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
 }
