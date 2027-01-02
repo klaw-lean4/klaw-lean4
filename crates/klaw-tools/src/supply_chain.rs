@@ -8732,7 +8732,14 @@ mod tests {
             Some(stripped.to_string())
         }
         fn parse_meta_item(raw: &str) -> Option<MetaItem> {
-            let t = raw.trim();
+            let trimmed = raw.trim();
+            // #1271 validNB-1: Rust accepts a trailing comma in meta-item lists
+            // (`#[cfg(test,)]`, `#[cfg(any(test,),)]`). Strip exactly one trailing
+            // comma (never more, so `test,,` stays rejected).
+            let t = match trimmed.strip_suffix(',') {
+                Some(s) => s.trim_end(),
+                None => trimmed,
+            };
             if t.is_empty() {
                 return None;
             }
@@ -8966,6 +8973,13 @@ mod tests {
             "#![allow(dead_code)]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(test)]\n#[allow(r#dead_code, reason = \"suppressed\")]\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) fn strip_comment(line: &str) -> &str { line }\n",
+            // #1271 validNB-1: a single trailing comma is normalized only where Rust allows it;
+            // it must never turn a non-test-only gate or suppression into a pass, and a double
+            // comma (`test,,`, invalid Rust) stays rejected.
+            "#[cfg(not(test),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test, feature = \"x\"),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test,,)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test,)]\n#[allow(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
         ] {
             assert!(
                 !is_cfg_test_only_without_dead_code_allow(suppressed, "strip_comment"),
@@ -8980,6 +8994,10 @@ mod tests {
             "#[ cfg ( test ) ]\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(all(test, feature = \"x,y)z\"))]\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(any(test,))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            // #1271 validNB-1: valid Rust trailing-comma spellings (`rustc --cfg test` accepts).
+            "#[cfg(test,)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test,),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, unix),)]\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(test)] // trailing comment\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(test)]\n\nfn strip_comment(line: &str) -> &str { line }\n",
             "#[cfg(test)]\n// doc comment between\nfn strip_comment(line: &str) -> &str { line }\n",
