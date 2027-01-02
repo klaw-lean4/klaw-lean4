@@ -108,6 +108,8 @@ struct LockPkg {
     source: Option<String>,
 }
 
+/// 단일 행 TOML 주석 제거 시험 보조(`parse_manifest`·`parse_lock_checked` 본경로는 `split_toml_statements` 사용, #1269).
+#[cfg(test)]
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -8334,6 +8336,726 @@ mod tests {
         assert_eq!(strip_comment("name = 'a' # 주석"), "name = 'a' ");
         assert!(parse_string("'a'b'").is_err());
         assert!(!balanced("['a]"));
+    }
+
+    #[test]
+    fn inv10_issue1269_strip_comment_cfg_test_and_toml_comment_controls() {
+        // #1271 validNB1+2 fix: lexer-based Rust outer/inner attribute scanner.
+        // Handles line & nested block comments, raw/cooked strings & char literals,
+        // multi-line and same-line multi-attribute blocks, paren-less (`#[inline]`) and
+        // name-value (`#[doc = "..."]`) attributes, `pub(...)`/fn qualifiers, inner
+        // `#![allow(...)]` attributes, and `dead_code` | `unused` | `warnings` lint groups.
+        enum AttrTok {
+            OuterAttr(String),
+            InnerAttr(String),
+            Ident(String),
+            StrLit,
+            Other,
+        }
+        fn raw_str_hashes(chars: &[char], idx: usize) -> Option<(usize, usize)> {
+            let start = if chars.get(idx) == Some(&'b') && chars.get(idx + 1) == Some(&'r') {
+                idx + 2
+            } else if chars.get(idx) == Some(&'r') {
+                idx + 1
+            } else {
+                return None;
+            };
+            let mut hashes = 0usize;
+            while chars.get(start + hashes) == Some(&'#') {
+                hashes += 1;
+            }
+            if chars.get(start + hashes) == Some(&'"') {
+                Some((start + hashes + 1, hashes))
+            } else {
+                None
+            }
+        }
+        fn skip_raw_str(
+            chars: &[char],
+            mut i: usize,
+            hashes: usize,
+            mut out: Option<&mut String>,
+        ) -> Option<usize> {
+            while i < chars.len() {
+                let c = chars[i];
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(c);
+                }
+                i += 1;
+                if c == '"' {
+                    let mut ok = true;
+                    for h in 0..hashes {
+                        if chars.get(i + h) != Some(&'#') {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(buf) = out.as_deref_mut() {
+                            for _ in 0..hashes {
+                                buf.push('#');
+                            }
+                        }
+                        return Some(i + hashes);
+                    }
+                }
+            }
+            None
+        }
+        fn skip_cooked_str(
+            chars: &[char],
+            mut i: usize,
+            mut out: Option<&mut String>,
+        ) -> Option<usize> {
+            let mut escaped = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(c);
+                }
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    return Some(i);
+                }
+            }
+            None
+        }
+        fn try_skip_char_lit(
+            chars: &[char],
+            i: usize,
+            mut out: Option<&mut String>,
+        ) -> Option<usize> {
+            if chars.get(i) != Some(&'\'') {
+                return None;
+            }
+            if chars.get(i + 1) == Some(&'\\') {
+                let mut k = i + 2;
+                while k < chars.len() && chars[k] != '\n' {
+                    if chars[k] == '\'' {
+                        if let Some(buf) = out.as_deref_mut() {
+                            for &ch in &chars[i..=k] {
+                                buf.push(ch);
+                            }
+                        }
+                        return Some(k + 1);
+                    }
+                    k += 1;
+                }
+                return None;
+            }
+            if let Some(&body) = chars.get(i + 1) {
+                if body != '\'' && body != '\n' && chars.get(i + 2) == Some(&'\'') {
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.push('\'');
+                        buf.push(body);
+                        buf.push('\'');
+                    }
+                    return Some(i + 3);
+                }
+            }
+            None
+        }
+        fn skip_ws_and_comments(chars: &[char], mut i: usize) -> Option<usize> {
+            while i < chars.len() {
+                if chars[i].is_whitespace() {
+                    i += 1;
+                } else if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < chars.len() && depth > 0 {
+                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth != 0 {
+                        return None;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Some(i)
+        }
+        fn consume_balanced_group(
+            chars: &[char],
+            open_idx: usize,
+            open_ch: char,
+            close_ch: char,
+        ) -> Option<(String, usize)> {
+            let mut i = open_idx + 1;
+            let mut depth = 1usize;
+            let mut out = String::new();
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+                    out.push(' ');
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    out.push(' ');
+                    i = skip_ws_and_comments(chars, i)?;
+                    continue;
+                }
+                if let Some((after_open, hashes)) = raw_str_hashes(chars, i) {
+                    for &ch in &chars[i..after_open] {
+                        out.push(ch);
+                    }
+                    i = skip_raw_str(chars, after_open, hashes, Some(&mut out))?;
+                    continue;
+                }
+                if chars[i] == 'b' && chars.get(i + 1) == Some(&'"') {
+                    out.push('b');
+                    out.push('"');
+                    i = skip_cooked_str(chars, i + 2, Some(&mut out))?;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    out.push('"');
+                    i = skip_cooked_str(chars, i + 1, Some(&mut out))?;
+                    continue;
+                }
+                if let Some(after_char) = try_skip_char_lit(chars, i, Some(&mut out)) {
+                    i = after_char;
+                    continue;
+                }
+                let c = chars[i];
+                i += 1;
+                if c == open_ch {
+                    depth += 1;
+                    out.push(c);
+                } else if c == close_ch {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((out, i));
+                    }
+                    out.push(c);
+                } else {
+                    out.push(c);
+                }
+            }
+            None
+        }
+        fn tokenize_rust_items(src: &str) -> Option<Vec<AttrTok>> {
+            let chars: Vec<char> = src.chars().collect();
+            let mut toks = Vec::new();
+            let mut i = 0usize;
+            while i < chars.len() {
+                i = skip_ws_and_comments(&chars, i)?;
+                if i >= chars.len() {
+                    break;
+                }
+                if let Some((after_open, hashes)) = raw_str_hashes(&chars, i) {
+                    i = skip_raw_str(&chars, after_open, hashes, None)?;
+                    toks.push(AttrTok::StrLit);
+                    continue;
+                }
+                if chars[i] == 'b' && chars.get(i + 1) == Some(&'"') {
+                    i = skip_cooked_str(&chars, i + 2, None)?;
+                    toks.push(AttrTok::StrLit);
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i = skip_cooked_str(&chars, i + 1, None)?;
+                    toks.push(AttrTok::StrLit);
+                    continue;
+                }
+                if let Some(after_char) = try_skip_char_lit(&chars, i, None) {
+                    i = after_char;
+                    toks.push(AttrTok::Other);
+                    continue;
+                }
+                if chars[i] == '#' {
+                    let after_hash = skip_ws_and_comments(&chars, i + 1)?;
+                    if chars.get(after_hash) == Some(&'[') {
+                        let (inner, next_i) =
+                            consume_balanced_group(&chars, after_hash, '[', ']')?;
+                        toks.push(AttrTok::OuterAttr(inner));
+                        i = next_i;
+                        continue;
+                    }
+                    if chars.get(after_hash) == Some(&'!') {
+                        let after_bang = skip_ws_and_comments(&chars, after_hash + 1)?;
+                        if chars.get(after_bang) == Some(&'[') {
+                            let (inner, next_i) =
+                                consume_balanced_group(&chars, after_bang, '[', ']')?;
+                            toks.push(AttrTok::InnerAttr(inner));
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    toks.push(AttrTok::Other);
+                    i += 1;
+                    continue;
+                }
+                if chars[i] == 'r'
+                    && chars.get(i + 1) == Some(&'#')
+                    && chars
+                        .get(i + 2)
+                        .map(|c| c.is_ascii_alphabetic() || *c == '_')
+                        .unwrap_or(false)
+                {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    let id: String = chars[start..end].iter().collect();
+                    toks.push(AttrTok::Ident(id));
+                    i = end;
+                    continue;
+                }
+                if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+                    let start = i;
+                    let mut end = i;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    let id: String = chars[start..end].iter().collect();
+                    i = end;
+                    if id == "pub" {
+                        let look = skip_ws_and_comments(&chars, i)?;
+                        if chars.get(look) == Some(&'(') {
+                            let (_, after_vis) =
+                                consume_balanced_group(&chars, look, '(', ')')?;
+                            i = after_vis;
+                        }
+                    }
+                    toks.push(AttrTok::Ident(id));
+                    continue;
+                }
+                toks.push(AttrTok::Other);
+                i += 1;
+            }
+            Some(toks)
+        }
+        fn split_top_level(s: &str) -> Option<Vec<String>> {
+            let chars: Vec<char> = s.chars().collect();
+            let mut parts = Vec::new();
+            let mut depth = 0i32;
+            let mut cur = String::new();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if let Some((after_open, hashes)) = raw_str_hashes(&chars, i) {
+                    for &ch in &chars[i..after_open] {
+                        cur.push(ch);
+                    }
+                    i = skip_raw_str(&chars, after_open, hashes, Some(&mut cur))?;
+                    continue;
+                }
+                if chars[i] == 'b' && chars.get(i + 1) == Some(&'"') {
+                    cur.push('b');
+                    cur.push('"');
+                    i = skip_cooked_str(&chars, i + 2, Some(&mut cur))?;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    cur.push('"');
+                    i = skip_cooked_str(&chars, i + 1, Some(&mut cur))?;
+                    continue;
+                }
+                if let Some(after_char) = try_skip_char_lit(&chars, i, Some(&mut cur)) {
+                    i = after_char;
+                    continue;
+                }
+                let c = chars[i];
+                i += 1;
+                match c {
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return None;
+                        }
+                        cur.push(c);
+                    }
+                    ',' if depth == 0 => {
+                        let item = cur.trim().to_string();
+                        if item.is_empty() {
+                            return None;
+                        }
+                        parts.push(item);
+                        cur.clear();
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            let tail = cur.trim().to_string();
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
+            Some(parts)
+        }
+        enum MetaItem {
+            Word(String),
+            NameValue,
+            List(String, String),
+        }
+        fn normalize_attr_path(raw_path: &str) -> Option<String> {
+            let compact: String = raw_path.chars().filter(|c| !c.is_whitespace()).collect();
+            let stripped = compact.strip_prefix("::").unwrap_or(&compact);
+            let stripped = stripped.strip_prefix("r#").unwrap_or(stripped);
+            if stripped.is_empty()
+                || !stripped
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            {
+                return None;
+            }
+            Some(stripped.to_string())
+        }
+        fn parse_meta_item(raw: &str) -> Option<MetaItem> {
+            let trimmed = raw.trim();
+            // #1271 validNB-1: Rust accepts a trailing comma in meta-item lists
+            // (`#[cfg(test,)]`, `#[cfg(any(test,),)]`). Strip exactly one trailing
+            // comma (never more, so `test,,` stays rejected).
+            let t = match trimmed.strip_suffix(',') {
+                Some(s) => s.trim_end(),
+                None => trimmed,
+            };
+            if t.is_empty() {
+                return None;
+            }
+            let chars: Vec<char> = t.chars().collect();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if let Some((after_open, hashes)) = raw_str_hashes(&chars, i) {
+                    i = skip_raw_str(&chars, after_open, hashes, None)?;
+                    continue;
+                }
+                if chars[i] == 'b' && chars.get(i + 1) == Some(&'"') {
+                    i = skip_cooked_str(&chars, i + 2, None)?;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i = skip_cooked_str(&chars, i + 1, None)?;
+                    continue;
+                }
+                if let Some(after_char) = try_skip_char_lit(&chars, i, None) {
+                    i = after_char;
+                    continue;
+                }
+                if chars[i] == '(' {
+                    let path_raw: String = chars[..i].iter().collect();
+                    let path = normalize_attr_path(&path_raw)?;
+                    let (inner, after_close) = consume_balanced_group(&chars, i, '(', ')')?;
+                    if !chars[after_close..].iter().all(|c| c.is_whitespace()) {
+                        return None;
+                    }
+                    return Some(MetaItem::List(path, inner));
+                }
+                if chars[i] == '=' {
+                    let path_raw: String = chars[..i].iter().collect();
+                    let path = normalize_attr_path(&path_raw)?;
+                    let rhs: String = chars[i + 1..].iter().collect();
+                    if rhs.trim().is_empty() {
+                        return None;
+                    }
+                    let _ = path;
+                    return Some(MetaItem::NameValue);
+                }
+                i += 1;
+            }
+            normalize_attr_path(t).map(MetaItem::Word)
+        }
+        // True when the cfg expression is false in non-test builds (test-only gate).
+        fn cfg_requires_test(raw_pred: &str) -> bool {
+            let Some(meta) = parse_meta_item(raw_pred) else {
+                return false;
+            };
+            match meta {
+                MetaItem::Word(path) => path == "test",
+                MetaItem::NameValue => false,
+                MetaItem::List(path, inner) => {
+                    let Some(items) = split_top_level(&inner) else {
+                        return false;
+                    };
+                    match path.as_str() {
+                        "all" => items.iter().any(|p| cfg_requires_test(p)),
+                        "any" => !items.is_empty() && items.iter().all(|p| cfg_requires_test(p)),
+                        _ => false,
+                    }
+                }
+            }
+        }
+        fn meta_is_dead_code_suppression(meta: &MetaItem) -> bool {
+            match meta {
+                MetaItem::Word(_) | MetaItem::NameValue => false,
+                MetaItem::List(path, inner) => match path.as_str() {
+                    "allow" | "expect" => {
+                        let Some(items) = split_top_level(inner) else {
+                            return true;
+                        };
+                        items.iter().any(|item| match parse_meta_item(item) {
+                            Some(MetaItem::Word(lint)) => {
+                                matches!(lint.as_str(), "dead_code" | "unused" | "warnings")
+                            }
+                            Some(MetaItem::NameValue) => false,
+                            Some(MetaItem::List(_, _)) | None => true,
+                        })
+                    }
+                    "cfg_attr" => {
+                        let Some(items) = split_top_level(inner) else {
+                            return true;
+                        };
+                        if items.len() < 2 {
+                            return true;
+                        }
+                        items.iter().skip(1).any(|nested| match parse_meta_item(nested) {
+                            Some(m) => meta_is_dead_code_suppression(&m),
+                            None => true,
+                        })
+                    }
+                    _ => false,
+                },
+            }
+        }
+        fn is_cfg_test_only_without_dead_code_allow(src: &str, fn_name: &str) -> bool {
+            let Some(toks) = tokenize_rust_items(src) else {
+                return false;
+            };
+            for tok in &toks {
+                if let AttrTok::InnerAttr(body) = tok {
+                    let Some(meta) = parse_meta_item(body) else {
+                        return false;
+                    };
+                    if meta_is_dead_code_suppression(&meta) {
+                        return false;
+                    }
+                }
+            }
+            let mut matched = false;
+            let mut pending_attrs: Vec<&str> = Vec::new();
+            let mut in_qualifiers = false;
+            let mut k = 0usize;
+            while k < toks.len() {
+                match &toks[k] {
+                    AttrTok::OuterAttr(body) => {
+                        if in_qualifiers {
+                            pending_attrs.clear();
+                            in_qualifiers = false;
+                        }
+                        pending_attrs.push(body.as_str());
+                        k += 1;
+                    }
+                    AttrTok::InnerAttr(_) => {
+                        k += 1;
+                    }
+                    AttrTok::Ident(id)
+                        if matches!(
+                            id.as_str(),
+                            "pub" | "const" | "async" | "unsafe" | "extern"
+                        ) =>
+                    {
+                        in_qualifiers = true;
+                        if id == "extern" && matches!(toks.get(k + 1), Some(AttrTok::StrLit)) {
+                            k += 2;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    AttrTok::Ident(id) if id == "fn" => {
+                        if let Some(AttrTok::Ident(name)) = toks.get(k + 1) {
+                            if name == fn_name {
+                                matched = true;
+                                let mut has_cfg_test = false;
+                                let mut has_suppression = false;
+                                for attr_body in &pending_attrs {
+                                    let Some(meta) = parse_meta_item(attr_body) else {
+                                        return false;
+                                    };
+                                    if let MetaItem::List(path, inner) = &meta {
+                                        if path == "cfg" && cfg_requires_test(inner) {
+                                            has_cfg_test = true;
+                                        }
+                                    }
+                                    if meta_is_dead_code_suppression(&meta) {
+                                        has_suppression = true;
+                                    }
+                                }
+                                if !has_cfg_test || has_suppression {
+                                    return false;
+                                }
+                            }
+                        }
+                        pending_attrs.clear();
+                        in_qualifiers = false;
+                        k += 2;
+                    }
+                    _ => {
+                        pending_attrs.clear();
+                        in_qualifiers = false;
+                        k += 1;
+                    }
+                }
+            }
+            matched
+        }
+
+        let live_src = include_str!("supply_chain.rs");
+        // 1. 정적 계약 양성/음성 대조(#1269): strip_comment(및 parse_lock)는 #[cfg(test)] 한정이어야 하며
+        //    #[allow(dead_code)] 억제로 비테스트 dead_code 를 숨기거나 무속성으로 노출할 수 없다.
+        assert!(
+            is_cfg_test_only_without_dead_code_allow(live_src, "strip_comment"),
+            "strip_comment must be gated with #[cfg(test)] without allow(dead_code)"
+        );
+        assert!(
+            is_cfg_test_only_without_dead_code_allow(live_src, "parse_lock"),
+            "parse_lock must remain #[cfg(test)]-gated"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(live_src, "balanced"),
+            "production helper `balanced` must serve as negative control (not #[cfg(test)])"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(
+                "fn strip_comment(line: &str) -> &str { line }\n",
+                "strip_comment"
+            ),
+            "ungated strip_comment snippet must fail #[cfg(test)] contract"
+        );
+        assert!(
+            !is_cfg_test_only_without_dead_code_allow(
+                "#[cfg(test)]\n#[allow(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+                "strip_comment"
+            ),
+            "allow(dead_code) suppression must fail #[cfg(test)] contract"
+        );
+
+        // #1271 validNB negative controls: suppression spellings (whitespace
+        // `allow (dead_code)`, `allow(unused)`, `expect(dead_code)`, cfg_attr,
+        // `not(test)` gate, `any(test, feature)`) must all fail the contract.
+        for suppressed in [
+            "#[cfg(test)]\n#[allow (dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[allow(unused)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[expect(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[cfg_attr(not(test), allow(dead_code))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[ allow ( dead_code ) ]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(not(test))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test, feature = \"x\"))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any())]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[allow(warnings)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[expect(warnings)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[allow(\n    dead_code\n)]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[allow(dead_code)]\n#[inline]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[allow(dead_code)]\n#[doc = \"helper\"]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, unix))] #[allow(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, unix))] #[cfg_attr(not(test), allow(dead_code))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[allow(dead_code)] /* trailing block comment */\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[allow(/* nested /* block */ */ dead_code)]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#![allow(dead_code)]\n#[cfg(test)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[allow(r#dead_code, reason = \"suppressed\")]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) fn strip_comment(line: &str) -> &str { line }\n",
+            // #1271 validNB-1: a single trailing comma is normalized only where Rust allows it;
+            // it must never turn a non-test-only gate or suppression into a pass, and a double
+            // comma (`test,,`, invalid Rust) stays rejected.
+            "#[cfg(not(test),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test, feature = \"x\"),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test,,)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test,)]\n#[allow(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+        ] {
+            assert!(
+                !is_cfg_test_only_without_dead_code_allow(suppressed, "strip_comment"),
+                "suppressed/ungated spelling must fail contract: {suppressed:?}"
+            );
+        }
+        // #1271 validNB positive controls: whitespace-normalized `cfg(test)`,
+        // `cfg(all(test, ..))`, trailing line/block comments, multi-line `#[cfg(\n test\n)]`,
+        // paren-less (`#[inline]`, `#[must_use]`) and name-value (`#[doc = "..."]`) attributes,
+        // and `pub(crate)` / `const` qualifiers must pass the contract.
+        for gated in [
+            "#[ cfg ( test ) ]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, feature = \"x,y)z\"))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test,))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            // #1271 validNB-1: valid Rust trailing-comma spellings (`rustc --cfg test` accepts).
+            "#[cfg(test,)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test,),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, unix),)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)] // trailing comment\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n// doc comment between\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(\n    test\n)]\n/* nested /* block */ comment */\n#[inline]\n#[doc = \"helper\"]\npub(crate) const fn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(r#test)]\n#[r#inline]\nfn strip_comment(line: &str) -> &str { line }\n",
+        ] {
+            assert!(
+                is_cfg_test_only_without_dead_code_allow(gated, "strip_comment"),
+                "gated spelling must pass contract: {gated:?}"
+            );
+        }
+
+        // 2. strip_comment 및 본경로 split_toml_statements / parse_lock_checked 양·음성 대조(INV-10):
+        //    기본 문자열의 \" 이스케이프 뒤 # 는 보존하고, 리터럴 문자열의 \ 뒤 닫는 ' 이후 # 는 주석으로 제거한다.
+        assert_eq!(
+            strip_comment("name = \"a\\\"#b\" # trailing"),
+            "name = \"a\\\"#b\" "
+        );
+        assert_eq!(strip_comment("name = 'a\\'#주석'"), "name = 'a\\'");
+        assert_eq!(
+            split_toml_statements("name = \"a\\\"#b\" # trailing\n").unwrap(),
+            vec!["name = \"a\\\"#b\"".to_string()]
+        );
+        assert_eq!(
+            split_toml_statements("name = 'a\\'#주석\n").unwrap(),
+            vec!["name = 'a\\'".to_string()]
+        );
+        assert!(
+            split_toml_statements("name = \"unclosed # not comment\n").is_err(),
+            "unclosed basic string containing # must fail closed"
+        );
+
+        let tree = valid_tree("strip_comment_cfg_1269");
+        let clean_deny = deny_toml().replace(
+            "ignore = [\n{ id = \"RUSTSEC-2099-0001\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" },\n]",
+            "ignore = []",
+        );
+        assert_ne!(clean_deny, deny_toml());
+        write(&tree.root, "deny.toml", &clean_deny);
+
+        // 양성: 주석 처리된 취약 quick-xml 블록과 빌드 메타 안의 문자가 섞이지 않은 정상 lock + 주석은 통과.
+        let commented_out_vuln = format!(
+            "{}\n# [[package]]\n# name = \"quick-xml\"\n# version = \"0.37.5\"\n[[package]] # pkg comment\nname = 'quick-xml' # literal name\nversion = \"0.42.0\" # safe\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            lockfile()
+        );
+        write(&tree.root, "Cargo.lock", &commented_out_vuln);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 음성: 인라인 주석이 붙은 실제 취약 quick-xml 블록은 주석 제거 뒤에도 정확히 거부된다.
+        let inline_comment_vuln = format!(
+            "{}\n[[package]] # pkg comment\nname = 'quick-xml' # literal name\nversion = \"0.37.5\" # vulnerable\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            lockfile()
+        );
+        write(&tree.root, "Cargo.lock", &inline_comment_vuln);
+        assert!(
+            has_err(&check_root(&tree.root), &["quick-xml", "0.37.5 < 0.41.0", "#921"]),
+            "vulnerable quick-xml with trailing TOML comments must be rejected"
+        );
     }
 
     #[test]

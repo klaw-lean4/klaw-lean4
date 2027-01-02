@@ -196,6 +196,8 @@ pub fn check_commit_with_committer(
     out
 }
 
+// 테스트 전용 헬퍼(비테스트 호출자 없음): 비테스트 빌드 dead_code 경고 제거를 위해 cfg(test)로 한정한다 (#1272).
+#[cfg(test)]
 pub fn check_commit(commit: &str, author_email: &str, subject: &str, body: &str) -> Vec<Violation> {
     check_commit_with_committer(commit, author_email, "noreply@github.com", subject, body)
 }
