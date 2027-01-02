@@ -8340,6 +8340,103 @@ mod tests {
 
     #[test]
     fn inv10_issue1269_strip_comment_cfg_test_and_toml_comment_controls() {
+        // #1271 validNB fix: attribute parsing robustness. Normalizes whitespace and
+        // trailing comments, then parses cfg/allow/expect/cfg_attr attributes so that
+        // spellings like `#[allow (dead_code)]`, `#[allow(unused)]`, `#[cfg(all(test, ..))]`,
+        // `#[cfg(not(test))]` and blank lines between attribute and fn are handled.
+        fn strip_line_comment(line: &str) -> String {
+            let mut out = String::new();
+            let mut in_str = false;
+            let mut escaped = false;
+            let chars: Vec<char> = line.chars().collect();
+            for (i, &c) in chars.iter().enumerate() {
+                if in_str {
+                    out.push(c);
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if c == '"' {
+                    in_str = true;
+                    out.push(c);
+                } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            out.trim().to_string()
+        }
+        fn split_top_level(s: &str) -> Vec<String> {
+            let mut parts = Vec::new();
+            let mut depth = 0i32;
+            let mut cur = String::new();
+            for c in s.chars() {
+                match c {
+                    '(' | '[' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' | ']' => {
+                        depth -= 1;
+                        cur.push(c);
+                    }
+                    ',' if depth == 0 => {
+                        parts.push(std::mem::take(&mut cur));
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            parts.push(cur);
+            parts
+        }
+        fn parse_attr(line: &str) -> Option<(String, String)> {
+            let t = line.trim();
+            let rest = t.strip_prefix("#[")?.strip_suffix(']')?;
+            let open = rest.find('(')?;
+            let close = rest.rfind(')')?;
+            if close < open {
+                return None;
+            }
+            let path: String = rest[..open].chars().filter(|c| !c.is_whitespace()).collect();
+            let args: String = rest[open + 1..close].chars().filter(|c| !c.is_whitespace()).collect();
+            if path.is_empty() {
+                return None;
+            }
+            Some((path, args))
+        }
+        // True when the cfg expression is false in non-test builds (test-only gate).
+        fn cfg_requires_test(args: &str) -> bool {
+            if args == "test" {
+                return true;
+            }
+            if let Some(inner) = args.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+                return split_top_level(inner).iter().any(|p| cfg_requires_test(p));
+            }
+            if let Some(inner) = args.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+                return split_top_level(inner).iter().all(|p| cfg_requires_test(p));
+            }
+            false
+        }
+        fn is_dead_code_suppression(path: &str, args: &str) -> bool {
+            match path {
+                "allow" | "expect" => split_top_level(args)
+                    .iter()
+                    .any(|p| p == "dead_code" || p == "unused"),
+                "cfg_attr" => split_top_level(args)
+                    .iter()
+                    .skip(1)
+                    .any(|nested| {
+                        parse_attr(&format!("#[{nested}]"))
+                            .map(|(p2, a2)| is_dead_code_suppression(&p2, &a2))
+                            .unwrap_or(false)
+                    }),
+                _ => false,
+            }
+        }
         fn is_cfg_test_only_without_dead_code_allow(src: &str, fn_name: &str) -> bool {
             let needle = format!("fn {fn_name}(");
             let lines: Vec<&str> = src.lines().collect();
@@ -8355,15 +8452,15 @@ mod tests {
                 let mut j = idx;
                 while j > 0 {
                     j -= 1;
-                    let prev = lines[j].trim();
-                    if prev.starts_with("//") {
+                    let prev = strip_line_comment(lines[j]);
+                    if prev.is_empty() || prev.starts_with("//") {
                         continue;
                     }
-                    if prev.starts_with("#[") {
-                        if prev == "#[cfg(test)]" {
+                    if let Some((path, args)) = parse_attr(&prev) {
+                        if path == "cfg" && cfg_requires_test(&args) {
                             has_cfg_test = true;
                         }
-                        if prev.contains("allow(dead_code)") || prev.contains("expect(dead_code)") {
+                        if is_dead_code_suppression(&path, &args) {
                             has_dead_code_suppression = true;
                         }
                         continue;
@@ -8406,6 +8503,39 @@ mod tests {
             ),
             "allow(dead_code) suppression must fail #[cfg(test)] contract"
         );
+
+        // #1271 validNB negative controls: suppression spellings (whitespace
+        // `allow (dead_code)`, `allow(unused)`, `expect(dead_code)`, cfg_attr,
+        // `not(test)` gate, `any(test, feature)`) must all fail the contract.
+        for suppressed in [
+            "#[cfg(test)]\n#[allow (dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[allow(unused)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[expect(dead_code)]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[cfg_attr(not(test), allow(dead_code))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n#[ allow ( dead_code ) ]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(not(test))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(any(test, feature = \"x\"))]\nfn strip_comment(line: &str) -> &str { line }\n",
+        ] {
+            assert!(
+                !is_cfg_test_only_without_dead_code_allow(suppressed, "strip_comment"),
+                "suppressed/ungated spelling must fail contract: {suppressed:?}"
+            );
+        }
+        // #1271 validNB positive controls: whitespace-normalized `cfg(test)`,
+        // `cfg(all(test, ..))`, trailing comment on the attribute line, and a
+        // blank line or comment between attribute and fn must pass the contract.
+        for gated in [
+            "#[ cfg ( test ) ]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(all(test, feature = \"x\"))]\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)] // trailing comment\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n\nfn strip_comment(line: &str) -> &str { line }\n",
+            "#[cfg(test)]\n// doc comment between\nfn strip_comment(line: &str) -> &str { line }\n",
+        ] {
+            assert!(
+                is_cfg_test_only_without_dead_code_allow(gated, "strip_comment"),
+                "gated spelling must pass contract: {gated:?}"
+            );
+        }
 
         // 2. strip_comment 및 본경로 split_toml_statements / parse_lock_checked 양·음성 대조(INV-10):
         //    기본 문자열의 \" 이스케이프 뒤 # 는 보존하고, 리터럴 문자열의 \ 뒤 닫는 ' 이후 # 는 주석으로 제거한다.
