@@ -29818,14 +29818,17 @@ fn fixture() {}
         // 없으면 복원이 `b.out` 원본 경로를 가리키는 뮤턴트가 통과해 버린다.
         let blobs_dir = f.cache_dir.join("stage_ckpt").join("blobs").join(&f.slice_key);
         assert_eq!(
-            tp.parent(),
-            Some(blobs_dir.as_path()),
-            "restored typing_path must live under the checkpoint blobs dir (#1262 validNB2)"
+            tp.as_path(),
+            blobs_dir.join("sem_typing.jsonl").as_path(),
+            "restored typing_path must bind exact sem_typing.jsonl under blobs dir (#1263 NB-1)"
         );
         assert_eq!(
-            (pt.parent(), ps.parent()),
-            (Some(blobs_dir.as_path()), Some(blobs_dir.as_path())),
-            "restored penalty paths must live under the checkpoint blobs dir (#1262 validNB2)"
+            (pt.as_path(), ps.as_path()),
+            (
+                blobs_dir.join("sem_penalty_targets.jsonl").as_path(),
+                blobs_dir.join("sem_penalty_stats.json").as_path(),
+            ),
+            "restored penalty paths must bind exact targets/stats filenames under blobs dir (#1263 NB-1)"
         );
         assert_eq!(
             b2.ckpt.skipped_stages,
@@ -29855,16 +29858,26 @@ fn fixture() {}
             .penalty
             .as_ref()
             .expect("second restart must set penalty paths");
+        assert_eq!(
+            fs::read(b3_tp).unwrap(),
+            f.typing_bytes,
+            "second restart must preserve restored typing blob bytes (#1263 NB-2)"
+        );
+        assert_eq!(fs::read(b3_pt).unwrap(), f.penalty_targets_bytes);
+        assert_eq!(fs::read(b3_ps).unwrap(), f.penalty_stats_bytes);
         let blobs_dir3 = f.cache_dir.join("stage_ckpt").join("blobs").join(&f.slice_key);
         assert_eq!(
-            b3_tp.parent(),
-            Some(blobs_dir3.as_path()),
-            "second restart must bind typing_path under the checkpoint blobs dir (#1262 validNB2)"
+            b3_tp.as_path(),
+            blobs_dir3.join("sem_typing.jsonl").as_path(),
+            "second restart must bind exact sem_typing.jsonl under blobs dir (#1263 NB-1)"
         );
         assert_eq!(
-            (b3_pt.parent(), b3_ps.parent()),
-            (Some(blobs_dir3.as_path()), Some(blobs_dir3.as_path())),
-            "second restart must bind penalty paths under the checkpoint blobs dir (#1262 validNB2)"
+            (b3_pt.as_path(), b3_ps.as_path()),
+            (
+                blobs_dir3.join("sem_penalty_targets.jsonl").as_path(),
+                blobs_dir3.join("sem_penalty_stats.json").as_path(),
+            ),
+            "second restart must bind exact penalty filenames under blobs dir (#1263 NB-1/NB-2)"
         );
         let _ = fs::remove_dir_all(&f.dir);
     }
@@ -29902,8 +29915,60 @@ fn fixture() {}
         );
         assert!(bn1.mods.is_empty(), "rejected emit record must not restore modules");
         assert!(!bn1.emit_ran, "rejected emit record must not restore emit_ran");
+        assert!(bn1.rep.is_none(), "pre-sem stages must not populate coverage rep");
+        assert!(
+            bn1.gpu_sem_report.is_none(),
+            "pre-sem stages must not populate gpu_sem_report"
+        );
+        assert!(bn1.typing_path.is_none(), "pre-sem stages must not populate typing_path");
+        assert!(bn1.penalty.is_none(), "pre-sem stages must not populate penalty paths");
         drop(bn1);
         let _ = fs::remove_dir_all(&f1.dir);
+
+        // 1b) 매니페스트 sem 레코드 서명 변조 → 선행 6단계는 스킵되되 sem 스킵만 거부되고 4필드 비복원(#1263 NB-4).
+        let f1s = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_sem_sig");
+        let mp1s = f1s.cache_dir.join("stage_ckpt").join("manifest.json");
+        let mut mf1s: Value = serde_json::from_str(&fs::read_to_string(&mp1s).unwrap()).unwrap();
+        let sem_rec1s = mf1s
+            .get_mut("slices")
+            .unwrap()
+            .get_mut(f1s.slice_key.as_str())
+            .unwrap()
+            .get_mut("stages")
+            .unwrap()
+            .get_mut("sem")
+            .unwrap();
+        let orig_sem_sig = sem_rec1s.get("sig").and_then(|v| v.as_str()).unwrap().to_string();
+        let bad_sem_sig = if orig_sem_sig == "f".repeat(64) {
+            "0".repeat(64)
+        } else {
+            "f".repeat(64)
+        };
+        *sem_rec1s.get_mut("sig").unwrap() = Value::String(bad_sem_sig);
+        fs::write(&mp1s, serde_json::to_vec_pretty(&mf1s).unwrap()).unwrap();
+        let mut bn1s = ckpt_3way_roundtrip_make_build(&f1s);
+        stage_ckpt::init_runtime(&mut bn1s);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn1s, st).unwrap(),
+                true,
+                "{st} must still skip when only sem sig is tampered"
+            );
+        }
+        assert_eq!(
+            stage_ckpt::try_skip_stage(&mut bn1s, "sem").unwrap(),
+            false,
+            "tampered sem signature on disk must refuse the sem skip (#1263 NB-4)"
+        );
+        assert!(bn1s.rep.is_none(), "rejected sem sig must not restore coverage rep");
+        assert!(
+            bn1s.gpu_sem_report.is_none(),
+            "rejected sem sig must not restore gpu_sem_report"
+        );
+        assert!(bn1s.typing_path.is_none(), "rejected sem sig must not restore typing_path");
+        assert!(bn1s.penalty.is_none(), "rejected sem sig must not restore penalty paths");
+        drop(bn1s);
+        let _ = fs::remove_dir_all(&f1s.dir);
 
         // 2) 손상된 매니페스트(비-JSON) → 어떤 단계도 복원하지 않는다(fail-closed).
         let f2 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_corrupt");
@@ -29983,14 +30048,17 @@ fn fixture() {}
         assert_eq!(fs::read(bp_ps).unwrap(), f2.penalty_stats_bytes);
         let blobs_dir2 = f2.cache_dir.join("stage_ckpt").join("blobs").join(&f2.slice_key);
         assert_eq!(
-            bp_tp.parent(),
-            Some(blobs_dir2.as_path()),
-            "restore path must bind typing_path under the checkpoint blobs dir (#1262 validNB2)"
+            bp_tp.as_path(),
+            blobs_dir2.join("sem_typing.jsonl").as_path(),
+            "restore path must bind exact sem_typing.jsonl under blobs dir (#1263 NB-1)"
         );
         assert_eq!(
-            (bp_pt.parent(), bp_ps.parent()),
-            (Some(blobs_dir2.as_path()), Some(blobs_dir2.as_path())),
-            "restore path must bind penalty paths under the checkpoint blobs dir (#1262 validNB2)"
+            (bp_pt.as_path(), bp_ps.as_path()),
+            (
+                blobs_dir2.join("sem_penalty_targets.jsonl").as_path(),
+                blobs_dir2.join("sem_penalty_stats.json").as_path(),
+            ),
+            "restore path must bind exact penalty filenames under blobs dir (#1263 NB-1)"
         );
         drop(bp);
         // 2b) 손상 매니페스트: 2a)와 동일한 픽스처이므로 복원 경로가 불가능한 것이 아니라
@@ -30010,30 +30078,84 @@ fn fixture() {}
         drop(bn2);
         let _ = fs::remove_dir_all(&f2.dir);
 
-        // 3) sem 블롭 변조 → sem 만 스킵 거부(rep 비복원), emit·tables 는 정상 복원(양성 대조 유지).
-        let f3 = setup_ckpt_3way_roundtrip_fixture("inv10_1248_manifest_roundtrip_neg_blob");
-        let blob_cov = f3
-            .cache_dir
-            .join("stage_ckpt")
-            .join("blobs")
-            .join(&f3.slice_key)
-            .join("sem_coverage.json");
-        assert!(blob_cov.is_file(), "sem coverage blob must exist on disk");
-        fs::write(&blob_cov, b"{\"laws\":999}\n").unwrap();
-        let mut bn3 = ckpt_3way_roundtrip_make_build(&f3);
-        stage_ckpt::init_runtime(&mut bn3);
-        for st in ["parse", "resolve", "incremental", "check", "emit", "tables"] {
-            assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, st).unwrap(), true, "{st} must still skip with intact blob");
+        // 3) sem 4개 블롭 각각 단독 변조 → BTreeMap 첫 원소(sem_coverage.json)뿐만 아니라
+        //    나머지 typing·penalty 블롭 변조도 모두 sem 스킵을 거부하고 4필드를 비복원해야 한다(#1263 NB-3).
+        let sem_blob_tampers: [(&str, &[u8]); 4] = [
+            ("sem_coverage.json", b"{\"laws\":999}\n"),
+            ("sem_typing.jsonl", b"{\"tampered\":true}\n"),
+            ("sem_penalty_targets.jsonl", b"{\"tampered\":true}\n"),
+            ("sem_penalty_stats.json", b"{\"tampered\":1}\n"),
+        ];
+        for (idx, (blob_name, bad_bytes)) in sem_blob_tampers.iter().enumerate() {
+            let tag = format!("inv10_1248_manifest_roundtrip_neg_blob_{idx}");
+            let f3 = setup_ckpt_3way_roundtrip_fixture(&tag);
+            let blob_p = f3
+                .cache_dir
+                .join("stage_ckpt")
+                .join("blobs")
+                .join(&f3.slice_key)
+                .join(blob_name);
+            assert!(blob_p.is_file(), "sem blob {blob_name} must exist on disk");
+            fs::write(&blob_p, bad_bytes).unwrap();
+            let mut bn3 = ckpt_3way_roundtrip_make_build(&f3);
+            stage_ckpt::init_runtime(&mut bn3);
+            for st in ["parse", "resolve", "incremental", "check", "emit", "tables"] {
+                assert_eq!(
+                    stage_ckpt::try_skip_stage(&mut bn3, st).unwrap(),
+                    true,
+                    "{st} must still skip when only {blob_name} is tampered"
+                );
+            }
+            let mut want3 = f3.emods.clone();
+            want3.extend(f3.tmods.clone());
+            assert_eq!(
+                bn3.mods, want3,
+                "emit+tables restore must stay faithful when only {blob_name} is tampered"
+            );
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn3, "sem").unwrap(),
+                false,
+                "tampered {blob_name} must refuse the sem skip (#1263 NB-3)"
+            );
+            assert!(bn3.rep.is_none(), "tampered {blob_name} must not restore coverage rep");
+            assert!(
+                bn3.gpu_sem_report.is_none(),
+                "tampered {blob_name} must not restore gpu_sem_report"
+            );
+            assert!(
+                bn3.typing_path.is_none(),
+                "tampered {blob_name} must not restore typing_path"
+            );
+            assert!(
+                bn3.penalty.is_none(),
+                "tampered {blob_name} must not restore penalty paths"
+            );
+            let _ = fs::remove_dir_all(&f3.dir);
         }
-        let mut want3 = f3.emods.clone();
-        want3.extend(f3.tmods.clone());
-        assert_eq!(bn3.mods, want3, "emit+tables restore must stay faithful when only sem blob is tampered");
-        assert_eq!(stage_ckpt::try_skip_stage(&mut bn3, "sem").unwrap(), false, "tampered sem blob must refuse the sem skip");
-        assert!(bn3.rep.is_none(), "tampered sem blob must not restore coverage rep");
-        assert!(bn3.gpu_sem_report.is_none(), "tampered sem blob must not restore gpu_sem_report");
-        assert!(bn3.typing_path.is_none(), "tampered sem blob must not restore typing_path");
-        assert!(bn3.penalty.is_none(), "tampered sem blob must not restore penalty paths");
-        let _ = fs::remove_dir_all(&f3.dir);
+
+        // 4) --no-sem 왕복 복원 가드: inv10_1248_ 필터 단독 실행에서도 stage_ckpt.rs:1738
+        //    `if !sm.no_sem` 가드 무시 변이(P6)가 사살되도록 sem 4필드 부재를 고정한다(#1263 NB-5).
+        let f4 =
+            setup_ckpt_3way_roundtrip_fixture_with("inv10_1248_manifest_roundtrip_neg_nosem", true);
+        let blobs_dir4 = f4.cache_dir.join("stage_ckpt").join("blobs").join(&f4.slice_key);
+        fs::write(blobs_dir4.join("sem_coverage.json"), b"{\"planted\":1}\n").unwrap();
+        let mut bn4 = ckpt_3way_roundtrip_make_build_with(&f4, true);
+        stage_ckpt::init_runtime(&mut bn4);
+        for st in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"] {
+            assert_eq!(
+                stage_ckpt::try_skip_stage(&mut bn4, st).unwrap(),
+                true,
+                "{st} must skip on --no-sem roundtrip restart"
+            );
+        }
+        assert!(bn4.rep.is_none(), "--no-sem roundtrip must not restore coverage rep");
+        assert!(
+            bn4.gpu_sem_report.is_none(),
+            "--no-sem roundtrip must not restore gpu_sem_report"
+        );
+        assert!(bn4.typing_path.is_none(), "--no-sem roundtrip must not restore typing_path");
+        assert!(bn4.penalty.is_none(), "--no-sem roundtrip must not restore penalty paths");
+        let _ = fs::remove_dir_all(&f4.dir);
     }
 
     /// #1257 validNB2: `--no-sem` 경로는 sem 레코드가 `absent_outputs` 3건 + `dir_counts` 2건으로
@@ -30200,6 +30322,18 @@ fn fixture() {}
         assert!(
             bn_stale.rep.is_none(),
             "refused sem skip must not reinstate the coverage rep"
+        );
+        assert!(
+            bn_stale.gpu_sem_report.is_none(),
+            "refused sem skip must not reinstate gpu_sem_report"
+        );
+        assert!(
+            bn_stale.typing_path.is_none(),
+            "refused sem skip must not reinstate typing_path"
+        );
+        assert!(
+            bn_stale.penalty.is_none(),
+            "refused sem skip must not reinstate penalty paths"
         );
         let _ = fs::remove_dir_all(&f.dir);
     }
@@ -30397,6 +30531,10 @@ fn fixture() {}
             b_pos.rep.is_none() && b_pos.gpu_sem_report.is_none(),
             "--no-sem sem skip must not restore coverage rep or gpu_sem_report"
         );
+        assert!(
+            b_pos.typing_path.is_none() && b_pos.penalty.is_none(),
+            "--no-sem sem skip must not restore typing_path or penalty paths"
+        );
         drop(b_pos);
 
         // 음성 대조: 같은 매니페스트 그대로 두고 out 에 잔재 coverage.json 만 남기면
@@ -30427,6 +30565,10 @@ fn fixture() {}
         assert!(
             b_neg.gpu_sem_report.is_none(),
             "refused sem skip must not restore gpu_sem_report"
+        );
+        assert!(
+            b_neg.typing_path.is_none() && b_neg.penalty.is_none(),
+            "refused sem skip must not restore typing_path or penalty paths"
         );
         drop(b_neg);
         let _ = fs::remove_dir_all(&f.dir);
@@ -30488,6 +30630,13 @@ fn fixture() {}
                 "{st} must skip on --no-sem restart with clean out dir (positive contrast)"
             );
         }
+        assert!(
+            b_pos.rep.is_none()
+                && b_pos.gpu_sem_report.is_none()
+                && b_pos.typing_path.is_none()
+                && b_pos.penalty.is_none(),
+            "--no-sem positive skip must leave all 4 sem outputs None"
+        );
         drop(b_pos);
 
         // 음성 대조(INV-10 쌍): 같은 매니페스트 그대로 두고 out 에 잔재를 한 번에 하나씩만
@@ -30538,6 +30687,10 @@ fn fixture() {}
             assert!(
                 b_neg.gpu_sem_report.is_none(),
                 "refused sem skip must not restore gpu_sem_report (residue {rel})"
+            );
+            assert!(
+                b_neg.typing_path.is_none() && b_neg.penalty.is_none(),
+                "refused sem skip must not restore typing_path or penalty paths (residue {rel})"
             );
             drop(b_neg);
             // 다음 잔재 대조가 정확히 1개 잔재 차이만 되도록 이 잔재(와 우리가 만든 shards 디렉터리)만
