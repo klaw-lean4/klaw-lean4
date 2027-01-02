@@ -3803,6 +3803,7 @@ struct Build {
     resolve_dir: Option<PathBuf>,
     junyong_idx: Vec<usize>,
     nrefs: usize,
+    resolve_counts: Option<(usize, usize)>,
     edges: Vec<(String, String)>,
     refs_checked: Option<PathBuf>,
     faults_n: usize,
@@ -4176,7 +4177,7 @@ impl Build {
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
-            resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
+            resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, resolve_counts: None, edges: Vec::new(),
             refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, gpu_remote_sem_snapshot: None, gpu_worker_error: None, typing_path: None, penalty: None, mods: Vec::new(), emit_ran: false,
             timings: Vec::new(), tmp: None, cache_dir, _cache_lease: cache_lease, a, env,
         })
@@ -6401,6 +6402,7 @@ fn stage_resolve(b: &mut Build) -> R<bool> {
     println!("[2 resolve] 인용 {nrefs}개 (코퍼스 밖 {n_out}), 위임 문구 {ndeleg}, 준용 {}", jidx.len());
     b.junyong_idx = jidx;
     b.nrefs = nrefs;
+    b.resolve_counts = Some((nrefs, ndeleg));
     b.edges = edges.into_iter().collect();
     b.resolve_dir = Some(d);
     Ok(false)
@@ -6474,6 +6476,43 @@ struct FaultGK {
     kind: Value,
 }
 
+/// 문서 종류 빌드에서 klaw-check 에 생산자 행 수를 명시한다.
+///
+/// 결정례·판례·해석례 같은 문서 종류는 인용·위임이 원래 0건일 수 있어,
+/// klaw-check 의 빈 입력 하드 실패(INV-03)가 정상 빌드를 막는다. resolve
+/// 산출물을 여기서 세어 `--expect-refs`·`--expect-deleg` 로 넘기면
+/// klaw-check 가 실제 행 수와 대조해 정상 0건과 절단을 구분한다.
+/// 법령(doc 없음)·자치법규(ordin)는 위임이 반드시 있어야 하므로 명시하지
+/// 않아 종전 하드 실패를 그대로 유지한다.
+fn check_expect_args_with_resolved(
+    doc: &str,
+    resolved: Option<(usize, usize)>,
+    refs_p: &Path,
+    deleg_p: &Path,
+) -> R<Vec<String>> {
+    // 법령(`doc == ""`) 및 `run_full` 자치법규 자식 빌드(`doc == ""`)는 빈 입력 하드 실패(INV-03)를 유지한다.
+    // 현행 CLI `--doc` 은 `klaw_xml::kdocs::KINDS` 외 `"ordin"` 을 거부하지만, 직접 호출·향후 경로에 대한
+    // 심층 방어(defense-in-depth)로 `doc == "ordin"` 가드도 함께 유지한다.
+    if doc.is_empty() || doc == "ordin" {
+        return Ok(Vec::new());
+    }
+    let (nrefs, ndeleg) = match resolved {
+        Some(counts) => counts,
+        None => (count_lines(refs_p)?, count_lines(deleg_p)?),
+    };
+    Ok(vec![
+        "--expect-refs".into(),
+        nrefs.to_string(),
+        "--expect-deleg".into(),
+        ndeleg.to_string(),
+    ])
+}
+
+#[cfg(test)]
+fn check_expect_args(doc: &str, refs_p: &Path, deleg_p: &Path) -> R<Vec<String>> {
+    check_expect_args_with_resolved(doc, None, refs_p, deleg_p)
+}
+
 fn stage_check(b: &mut Build) -> R<bool> {
     invalidate_state_file(&b.state_path())?;
     let d = b.tmp()?;
@@ -6489,6 +6528,12 @@ fn stage_check(b: &mut Build) -> R<bool> {
         "--refs".into(), ps(&rd.join("refs.jsonl")), "--deleg".into(), ps(&rd.join("deleg.jsonl")), "--junyong-idx".into(), ps(&jidx_p),
         "--annex".into(), ps(&rd.join("annex.jsonl")), "--faults-out".into(), ps(&faults_p), "--refs-out".into(), ps(&refs2),
         "--stats-out".into(), ps(&stats_p), "--jobs".into(), b.jobs_s()];
+    cmd.extend(check_expect_args_with_resolved(
+        &b.a.doc,
+        b.resolve_counts,
+        &rd.join("refs.jsonl"),
+        &rd.join("deleg.jsonl"),
+    )?);
     if !b.a.date.is_empty() {
         cmd.extend(["--date".into(), b.a.date.clone()]);
     }
@@ -15903,6 +15948,293 @@ mod tests {
         )
         .unwrap();
         assert!(load_files_sha(&sp0.to_string_lossy(), &wanted, false).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_expect_args_only_for_doc_kinds_with_legit_zero_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_build_expect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let refs_p = dir.join("refs.jsonl");
+        let deleg_p = dir.join("deleg.jsonl");
+        // 결정례: 인용 2건·위임 0건이 정상이라 생산자 행 수를 명시한다.
+        fs::write(&refs_p, "{}\n{}\n").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        assert_eq!(
+            check_expect_args("detc", &refs_p, &deleg_p).unwrap(),
+            vec!["--expect-refs", "2", "--expect-deleg", "0"]
+        );
+        // 해석례처럼 인용까지 0건인 종류도 0건을 명시한다.
+        fs::write(&refs_p, "").unwrap();
+        assert_eq!(
+            check_expect_args("ntsCgmExpc", &refs_p, &deleg_p).unwrap(),
+            vec!["--expect-refs", "0", "--expect-deleg", "0"]
+        );
+        // 법령·자치법규는 명시하지 않아 빈 입력 하드 실패를 유지한다.
+        assert!(!klaw_xml::kdocs::is_valid_doc("ordin"));
+        assert!(check_expect_args("", &refs_p, &deleg_p).unwrap().is_empty());
+        assert!(check_expect_args("ordin", &refs_p, &deleg_p)
+            .unwrap()
+            .is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_stage_check_wires_expect_counts_for_doc_kinds_and_omits_for_statutes() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_build_stage_check_expect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        fs::write(
+            raw_dir.join("001.xml"),
+            "<법령><기본정보><법령ID>001</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+        fs::write(
+            ctx_dir.join("ctx.xml"),
+            "<법령><기본정보><법령ID>999</법령ID></기본정보></법령>\n",
+        )
+        .unwrap();
+
+        let argv_log = dir.join("check_argv.log");
+        let stub_src = dir.join("stub_bins.rs");
+        fs::write(
+            &stub_src,
+            r####"
+use std::{env, fs};
+use std::path::PathBuf;
+
+fn arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn main() {
+    let exe = env::current_exe().unwrap();
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--cache-sig") {
+        println!("{{\"bin\":\"{stem}\",\"schema\":1,\"code_sem_hash\":\"{stem}_1274_v1\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}");
+        return;
+    }
+    match stem {
+        "klaw-resolve" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            fs::write(
+                out_d.join("refs.jsonl"),
+                b"{\"src\":\"001\",\"dst\":\"999\"}\n{\"src\":\"001\",\"dst\":null}\n",
+            )
+            .unwrap();
+            fs::write(out_d.join("deleg.jsonl"), b"{\"src\":\"001\"}\n").unwrap();
+            fs::write(out_d.join("junyong.jsonl"), b"").unwrap();
+            fs::write(out_d.join("annex.jsonl"), b"").unwrap();
+        }
+        "klaw-check" => {
+            let log_p = fs::read_to_string(format!("{}.logpath", exe.display())).unwrap();
+            fs::write(log_p.trim(), args.join("\n")).unwrap();
+            fs::write(arg_val(&args, "--faults-out").unwrap(), b"").unwrap();
+            fs::write(arg_val(&args, "--refs-out").unwrap(), b"").unwrap();
+            fs::write(
+                arg_val(&args, "--stats-out").unwrap(),
+                br#"{"laws":1,"refs":0,"refs_ok":0,"refs_external":0,"refs_fault":0,"refs_unverifiable":0,"refs_ambig":0,"junyong":0,"check_faults":0,"deleg":{"rows":0}}"#,
+            )
+            .unwrap();
+        }
+        _ => {}
+    }
+}
+"####,
+        )
+        .unwrap();
+
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let stub_bin = dir.join(format!("stub_bin{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            Command::new(&rustc)
+                .args(["--edition=2021"])
+                .arg(&stub_src)
+                .arg("-o")
+                .arg(&stub_bin)
+                .status()
+                .unwrap()
+                .success(),
+            "compile stub_bins.rs failed"
+        );
+        let rel_dir = dir.join("rust_root").join("target").join("release");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let mut bins = HashMap::new();
+        for tool in ["klaw-resolve", "klaw-check"] {
+            let dst = rel_dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(&stub_bin, &dst).unwrap();
+            if tool == "klaw-check" {
+                fs::write(
+                    format!("{}.logpath", dst.display()),
+                    argv_log.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            }
+            let leak: &'static str = Box::leak(tool.to_string().into_boxed_str());
+            bins.insert(leak, dst.to_string_lossy().into_owned());
+        }
+        let mk_env = || Env {
+            rust_root: dir.join("rust_root"),
+            bins: bins.clone(),
+            probe: json!({
+                "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                "sem_version": SEM_VER_BASE,
+            }),
+        };
+
+        let run_direct_stage_check =
+            |tag: &str, doc: Option<&str>, refs_body: &str, deleg_body: &str| -> Vec<String> {
+                let out_d = dir.join(format!("out_{tag}"));
+                let cache_d = dir.join(format!("cache_{tag}"));
+                let mut argv: Vec<String> = vec![
+                    "all".into(),
+                    "--raw".into(),
+                    raw_dir.to_string_lossy().into(),
+                    "--out".into(),
+                    out_d.to_string_lossy().into(),
+                    "--cache-dir".into(),
+                    cache_d.to_string_lossy().into(),
+                    "--no-lean".into(),
+                    "--no-sem".into(),
+                ];
+                if let Some(dk) = doc {
+                    argv.extend([
+                        "--doc".into(),
+                        dk.into(),
+                        "--context".into(),
+                        ctx_dir.to_string_lossy().into(),
+                    ]);
+                }
+                let mut b = Build::new(parse_args(&argv), mk_env()).unwrap();
+                fs::create_dir_all(&out_d).unwrap();
+                let laws_p = out_d.join("laws.jsonl");
+                fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+                b.laws_path = Some(laws_p);
+                let res_d = out_d.join("resolve_in");
+                fs::create_dir_all(&res_d).unwrap();
+                fs::write(res_d.join("refs.jsonl"), refs_body.as_bytes()).unwrap();
+                fs::write(res_d.join("deleg.jsonl"), deleg_body.as_bytes()).unwrap();
+                fs::write(res_d.join("junyong.jsonl"), b"").unwrap();
+                fs::write(res_d.join("annex.jsonl"), b"").unwrap();
+                b.resolve_dir = Some(res_d);
+                let _ = fs::remove_file(&argv_log);
+                stage_check(&mut b).unwrap();
+                fs::read_to_string(&argv_log)
+                    .unwrap()
+                    .lines()
+                    .map(String::from)
+                    .collect()
+            };
+
+        let expect_pair = |captured: &[String]| -> (Option<String>, Option<String>) {
+            let er = captured
+                .windows(2)
+                .find(|w| w[0] == "--expect-refs")
+                .map(|w| w[1].clone());
+            let ed = captured
+                .windows(2)
+                .find(|w| w[0] == "--expect-deleg")
+                .map(|w| w[1].clone());
+            (er, ed)
+        };
+
+        // 1) 양성(호출부 배선 및 비대칭 경로 구분: M6/M12/M13 차단): detc (2, 0) 및 (1, 3), ntsCgmExpc (0, 0).
+        assert_eq!(
+            expect_pair(&run_direct_stage_check("detc_2_0", Some("detc"), "{}\n{}\n", "")),
+            (Some("2".into()), Some("0".into()))
+        );
+        assert_eq!(
+            expect_pair(&run_direct_stage_check(
+                "detc_1_3",
+                Some("detc"),
+                "{}\n",
+                "{}\n{}\n{}\n"
+            )),
+            (Some("1".into()), Some("3".into()))
+        );
+        assert_eq!(
+            expect_pair(&run_direct_stage_check("expc_0_0", Some("ntsCgmExpc"), "", "")),
+            (Some("0".into()), Some("0".into()))
+        );
+
+        // 2) 음성 대조(INV-03/INV-10): 법령(doc == "")은 resolve_counts 유무와 무관하게 --expect-* 를 전달하지 않는다.
+        let law_args = run_direct_stage_check("law_empty", None, "", "");
+        assert!(!law_args.iter().any(|a| a.starts_with("--expect-")));
+
+        // 3) 양성(stage_resolve -> ResolveCkptMeta 영속화 -> 단계 간 절단 방어):
+        //    resolve 시점에 관측·기록된 (2, 1) 은 체크포인트 복원 뒤 check 직전에 refs.jsonl 이 빈 파일로
+        //    절단되더라도 그대로 klaw-check 에 전달되어 재스캔 기반 0건 오인 통과를 막는다.
+        let ck_out = dir.join("out_ckpt");
+        let ck_cache = dir.join("cache_ckpt");
+        let mk_ckpt_build = || {
+            let argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                ck_out.to_string_lossy().into(),
+                "--cache-dir".into(),
+                ck_cache.to_string_lossy().into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--doc".into(),
+                "detc".into(),
+                "--context".into(),
+                ctx_dir.to_string_lossy().into(),
+            ];
+            Build::new(parse_args(&argv), mk_env()).unwrap()
+        };
+        fs::create_dir_all(&ck_out).unwrap();
+        let mut b_rec = mk_ckpt_build();
+        stage_ckpt::init_runtime(&mut b_rec);
+        let laws_p = ck_out.join("laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b_rec.laws_path = Some(laws_p);
+        stage_ckpt::record_stage_after_exec(&mut b_rec, "parse", &[]).unwrap();
+        stage_resolve(&mut b_rec).unwrap();
+        assert_eq!(b_rec.resolve_counts, Some((2, 1)));
+        stage_ckpt::record_stage_after_exec(&mut b_rec, "resolve", &[]).unwrap();
+        flush_manifest_after_stage(&mut b_rec, "resolve").unwrap();
+
+        let mut b_hit = mk_ckpt_build();
+        stage_ckpt::init_runtime(&mut b_hit);
+        assert!(stage_ckpt::try_skip_stage(&mut b_hit, "parse").unwrap());
+        assert!(stage_ckpt::try_skip_stage(&mut b_hit, "resolve").unwrap());
+        assert_eq!(b_hit.resolve_counts, Some((2, 1)));
+        fs::write(b_hit.resolve_dir.as_ref().unwrap().join("refs.jsonl"), b"").unwrap();
+        let _ = fs::remove_file(&argv_log);
+        stage_check(&mut b_hit).unwrap();
+        let hit_captured: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            expect_pair(&hit_captured),
+            (Some("2".into()), Some("1".into()))
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

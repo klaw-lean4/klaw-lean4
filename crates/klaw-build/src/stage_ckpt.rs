@@ -1041,6 +1041,8 @@ struct ParseCkptMeta {
 struct ResolveCkptMeta {
     junyong_idx: Vec<usize>,
     nrefs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ndeleg: Option<usize>,
     edges: Vec<(String, String)>,
 }
 
@@ -1706,6 +1708,7 @@ fn restore_stage_into_build(
                 serde_json::from_value(rec.meta.clone()).map_err(e("ckpt resolve meta"))?;
             b.junyong_idx = rm.junyong_idx;
             b.nrefs = rm.nrefs;
+            b.resolve_counts = rm.ndeleg.map(|nd| (rm.nrefs, nd));
             b.edges = rm.edges;
             b.resolve_dir = Some(blobs_dir.join("resolve"));
         }
@@ -2404,6 +2407,7 @@ fn record_stage_after_exec_inner(
             let rm = ResolveCkptMeta {
                 junyong_idx: b.junyong_idx.clone(),
                 nrefs: b.nrefs,
+                ndeleg: b.resolve_counts.map(|(_, nd)| nd),
                 edges: b.edges.clone(),
             };
             rec.meta = serde_json::to_value(rm).map_err(e("resolve meta to_value"))?;
